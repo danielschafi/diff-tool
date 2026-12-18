@@ -109,6 +109,32 @@ test('commit diff uses parent by default and accepts an explicit base', async ()
   }
 });
 
+test('submodule files use reviewable root-relative paths and respect comparison endpoints', async () => {
+  const parent = await fixture();
+  const child = await fixture();
+  try {
+    await writeFile(join(child, 'file.txt'), 'one\n');
+    git(child, 'add', '.'); git(child, 'commit', '-m', 'one');
+    git(parent, '-c', 'protocol.file.allow=always', 'submodule', 'add', child, 'lib');
+    git(parent, 'commit', '-am', 'add module');
+    const checkout = join(parent, 'lib');
+    await writeFile(join(checkout, 'file.txt'), 'two\n');
+    const dirty = await getDiff(parent, { source: 'worktree' });
+    assert.equal(dirty.files[0]?.submodulePath, 'lib');
+    assert.equal(dirty.files[0]?.newPath, 'lib/file.txt');
+    git(checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'two');
+    git(parent, 'commit', '-am', 'bump');
+    await writeFile(join(checkout, 'file.txt'), 'three\n');
+    const pinned = await getDiff(parent, { source: 'commit' });
+    assert.deepEqual(pinned.files.map(f => f.newPath), ['lib', 'lib/file.txt']);
+    assert.equal(pinned.files[1].hunks[0].lines.find(l => l.type === 'add')?.text, 'two');
+    git(parent, 'submodule', 'deinit', '-f', '--', 'lib');
+    assert.deepEqual((await getDiff(parent, { source: 'commit' })).files.map(f => f.newPath), ['lib']);
+  } finally {
+    for (const path of [parent, child]) await rm(path, { recursive: true, force: true });
+  }
+});
+
 test('parser handles renamed files and numbered hunk lines', () => {
   const files = parsePatch(`diff --git a/old.ts b/new.ts\n${'similarity index 70%'}\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -2,2 +2,2 @@\n old\n-before\n+after\n`);
   assert.equal(files[0].status, 'renamed');

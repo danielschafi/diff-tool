@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdtemp, rm, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -57,9 +57,10 @@ async function modifiedAt(path: string) {
 async function changedPathTime(root: string, path: string, deleted: boolean) {
   // For a deletion, the nearest surviving parent is the only filesystem timestamp left.
   if (!deleted) return modifiedAt(path);
-  while (path !== root) {
-    path = dirname(path);
-    const time = await modifiedAt(path);
+  let parent = path;
+  while (parent !== root) {
+    parent = dirname(parent);
+    const time = await modifiedAt(parent);
     if (time) return time;
   }
   return 0;
@@ -220,7 +221,7 @@ export function parsePatch(patch: string): DiffFile[] {
     if (line.startsWith('diff --git ')) {
       const paths = headerPaths(line);
       file = {
-        id: createHash('sha1').update(paths.oldPath + '\0' + paths.newPath).digest('hex').slice(0, 16),
+        id: createHash('sha1').update(`${paths.oldPath}\0${paths.newPath}`).digest('hex').slice(0, 16),
         ...paths,
         status: 'modified', additions: 0, deletions: 0, hunks: [],
       };
@@ -288,6 +289,55 @@ export interface DiffSelection {
   afterTree?: string;
 }
 
+async function gitlinks(repo: string, tree: string) {
+  const entries = await git(repo, ['ls-tree', '-rz', tree]);
+  const links = new Map<string, string>();
+  for (const entry of entries.split('\0')) {
+    const match = /^160000 commit ([0-9a-f]+)\t([\s\S]+)$/.exec(entry);
+    if (match) links.set(match[2], match[1]);
+  }
+  return links;
+}
+
+async function reviewFiles(repo: string, base: string, target: string, live: boolean, prefix = '', oldPrefix = prefix): Promise<DiffFile[]> {
+  const [patch, before, after] = await Promise.all([
+    git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--find-renames', '--submodule=short', '--ignore-submodules=none', '--unified=3', base, target, '--']),
+    gitlinks(repo, base), gitlinks(repo, target),
+  ]);
+  const files = parsePatch(patch);
+  const pointers = new Map(files.map(file => [file.newPath, file]));
+  const renamed = new Set(files.filter(f => f.status === 'renamed').map(f => f.oldPath));
+  const children: DiffFile[] = [];
+  for (const path of new Set([...after.keys(), ...before.keys()])) {
+    if (!after.has(path) && renamed.has(path)) continue;
+    const pointer = pointers.get(path);
+    const oldPath = pointer?.status === 'renamed' ? pointer.oldPath : path;
+    const from = before.get(oldPath), to = after.get(path);
+    const modulePath = prefix + path;
+    if (pointer) pointer.submodulePath = modulePath;
+    if (from === to && !live) continue;
+    try {
+      // Git otherwise discovers the superproject from an uninitialized module.
+      const dir = join(repo, path);
+      if (resolve(await realpath(dir)) !== resolve(await realpath(repo), path) || resolve(await findRepo(dir)) !== resolve(dir)) continue;
+      const childBase = from ?? await emptyTree(dir);
+      const childLive = live && !!to;
+      const childTarget = childLive ? await snapshotWorktree(dir) : to ?? await emptyTree(dir);
+      if (!childLive && childBase === childTarget) continue;
+      children.push(...await reviewFiles(dir, childBase, childTarget, childLive, `${modulePath}/`, `${oldPrefix}${oldPath}/`));
+    } catch {
+      // A local checkout may lack one of the recorded commits. Keep its pointer diff.
+    }
+  }
+  if (prefix) for (const file of files) {
+    file.submodulePath ??= prefix.slice(0, -1);
+    file.newPath = prefix + file.newPath;
+    file.oldPath = oldPrefix + file.oldPath;
+    file.id = stableId([file.oldPath, file.newPath]);
+  }
+  return files.concat(children);
+}
+
 export async function getDiff(repo: string, selection: DiffSelection): Promise<DiffResponse> {
   const source = selection.source;
   let base: string;
@@ -323,14 +373,10 @@ export async function getDiff(repo: string, selection: DiffSelection): Promise<D
     idParts = [repo, source, base, target];
   } else throw new Error('Unsupported diff source');
 
-  const patch = await git(repo, [
-    '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--find-renames',
-    '--unified=3', base, target, '--',
-  ]);
-  const files = parsePatch(patch);
+  const files = await reviewFiles(repo, base, target, source === 'worktree');
   return {
     id: stableId(idParts),
-    revision: createHash('sha256').update(patch).digest('hex'),
+    revision: createHash('sha256').update(JSON.stringify(files)).digest('hex'),
     source, label, base, target, files,
     summary: {
       files: files.length,

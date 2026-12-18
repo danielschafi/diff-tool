@@ -99,6 +99,18 @@ For worktree, commit, and branch comparisons, open either ref field to choose a 
 
 Pull requests and opening files in an editor are deferred. The current build also leaves isolated reviewer agents, question follow-ups, syntax highlighting, and lazy loading of very large diffs for later. The [product spec](PRODUCT_SPEC.md) records the desired behavior, and the [architecture](ARCHITECTURE.md) explains the design and integration boundaries.
 
+## Update Diff Tool on Nitrogen
+
+Finish any open reviews before you update. The update stops old review servers.
+
+From this checkout in Git Bash on Windows, run:
+
+```sh
+bash scripts/update-nitrogen.sh
+```
+
+The script builds your local changes and installs them through the `nitrogen` SSH alias. It leaves Herdr, Pi, and the desktop watcher running. In your Herdr Pi session on Nitrogen, run `/reload`, then `/diff-tool`.
+
 ## Build a release
 
 ```sh

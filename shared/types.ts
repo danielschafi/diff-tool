@@ -16,6 +16,8 @@ export interface DiffHunk {
 
 export interface DiffFile {
   id: string;
+  /** Superproject-relative browser group; equals newPath for a gitlink entry. */
+  submodulePath?: string;
   oldPath: string;
   newPath: string;
   status: 'added' | 'modified' | 'deleted' | 'renamed' | 'binary';
