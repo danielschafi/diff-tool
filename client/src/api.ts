@@ -10,6 +10,14 @@ export interface Session {
   status?: string
 }
 
+export interface Worktree {
+  path: string
+  name: string
+  branch: string
+  current: boolean
+  changes: number | null
+}
+
 export interface Bootstrap {
   repo: RepoInfo
   turns: Turn[]
@@ -61,10 +69,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
+  worktrees: () => request<{ worktrees: Worktree[] }>('/api/worktrees'),
   refs: (query = '') => request<{ refs: GitRefSuggestion[] }>(`/api/refs?q=${encodeURIComponent(query)}`),
   diff: (query: { source: Source; target?: string; base?: string; turnId?: string }) => {
     const params = new URLSearchParams()
     params.set('source', query.source)
+    const worktree = pageParams.get('worktree')
+    if (worktree) params.set('worktree', worktree)
     if (query.target) params.set('target', query.target)
     if (query.base) params.set('base', query.base)
     if (query.turnId) params.set('turnId', query.turnId)

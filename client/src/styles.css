@@ -34,6 +34,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .repo-identity { display: flex; align-items: center; min-width: 0; gap: 9px; font-size: 13px; }
 .repo-identity strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .repo-identity span { max-width: 180px; color: #697a74; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: #f2f5f2; border: 1px solid #e7ebe8; border-radius: 6px; padding: 4px 7px; font-family: var(--code); font-size: 11px; }
+.tree-picker, .tree-link { color: var(--accent); border: 1px solid var(--line); background: var(--accent-soft); border-radius: 6px; padding: 5px 8px; font: 12px var(--code); cursor: pointer; }
+.tree-picker { min-width: 0; max-width: min(38vw, 480px); text-overflow: ellipsis; }
+.tree-link { display: block; margin: 8px auto; max-width: 100%; overflow-wrap: anywhere; }
+.tree-link:hover { border-color: var(--accent); }
+@media (max-width: 800px) { .repo-identity:has(.tree-picker) strong { display: none; } }
 .topbar-spacer, .toolbar-spacer { flex: 1; }
 .session-control { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 7px 10px; background: #f6f8f6; border: 1px solid #e7ece8; border-radius: 8px; color: #4f6259; }
 .session-control select { width: 145px; color: #44564e; border: 0; outline: 0; background: transparent; font-size: 12px; font-weight: 600; appearance: none; cursor: pointer; text-overflow: ellipsis; }

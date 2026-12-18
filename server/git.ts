@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { DiffFile, DiffHunk, DiffLine, DiffResponse, DiffSource, RepoInfo } from '../shared/types.js';
 
@@ -25,6 +25,41 @@ async function tryGit(cwd: string, args: string[]): Promise<string | null> {
 
 export async function findRepo(cwd: string): Promise<string> {
   return git(cwd, ['rev-parse', '--show-toplevel']);
+}
+
+async function registeredTrees(repo: string) {
+  const raw = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
+  return raw.split('\0\0').flatMap(record => {
+    const [first, ...fields] = record.split('\0');
+    if (!first.startsWith('worktree ') || fields.some(f => f === 'bare' || f.startsWith('prunable'))) return [];
+    const path = first.slice(9);
+    const branch = fields.find(f => f.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '');
+    const head = fields.find(f => f.startsWith('HEAD '))?.slice(5, 13);
+    return [{ path, branch: branch || `Detached ${head}`, name: basename(path), current: resolve(path) === resolve(repo) }];
+  });
+}
+
+export async function reviewTree(repo: string, path?: string) {
+  if (!path || path === repo) return repo;
+  const entry = (await registeredTrees(repo)).find(tree => tree.path === path);
+  if (!entry) throw new Error('Worktree is no longer registered. Choose another worktree.');
+  const common = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
+  const [home, target, top] = await Promise.all([git(repo, common), git(path, common), findRepo(path)]);
+  if (home !== target || resolve(top) !== resolve(path)) throw new Error('Worktree does not belong to this repository');
+  return path;
+}
+
+export async function listWorktrees(repo: string) {
+  return Promise.all((await registeredTrees(repo)).map(async tree => {
+    const status = await tryGit(tree.path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']);
+    const records = status?.split('\0') || [];
+    let changes = 0;
+    for (let i = 0; i < records.length && records[i]; i++) {
+      changes++;
+      if (/[RC]/.test(records[i].slice(0, 2))) i++;
+    }
+    return { ...tree, changes: status === null ? null : changes };
+  }));
 }
 
 export async function repoInfo(repo: string): Promise<RepoInfo> {

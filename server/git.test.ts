@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { getDiff, listRefSuggestions, parsePatch } from './git.js';
+import { getDiff, listRefSuggestions, listWorktrees, reviewTree, parsePatch } from './git.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -38,6 +38,25 @@ test('worktree diff includes staged, unstaged, and untracked content without cha
     assert.equal(diff.id, (await getDiff(dir, { source: 'worktree' })).id);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('linked worktrees expose their own changes and reject unrelated paths', async () => {
+  const dir = await fixture();
+  const sibling = `${dir} linked`;
+  try {
+    git(dir, 'commit', '--allow-empty', '-m', 'base');
+    git(dir, 'worktree', 'add', '-b', 'agent/task', sibling);
+    await writeFile(join(sibling, 'agent.txt'), 'new');
+    const trees = await listWorktrees(dir);
+    assert.equal(trees.find(tree => tree.current)?.changes, 0);
+    const linked = trees.find(tree => tree.branch === 'agent/task');
+    assert.equal(linked?.changes, 1);
+    const target = await reviewTree(dir, linked.path);
+    assert.equal((await getDiff(target, { source: 'worktree' })).files[0].newPath, 'agent.txt');
+    await assert.rejects(reviewTree(dir, tmpdir()), /registered/);
+  } finally {
+    for (const path of [dir, sibling]) await rm(path, { recursive: true, force: true });
   }
 });
 

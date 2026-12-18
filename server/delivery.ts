@@ -23,6 +23,7 @@ export function feedbackPayload(notes: Note[]): string {
       ? `\nReturn the answer through the configured Diff Tool answer hook using question ID ${note.id}.`
       : `\nReturn the result through the configured Diff Tool reply hook using request ID ${note.id}.`;
     if (note.sessionId?.startsWith('pi:')) response = `\nUse diff_tool_reply with noteId ${note.id}.`;
-    return `[${kind} ${note.id}] ${anchorLabel(note)}\n${note.body}${original}${marker}${revision}${response}`;
+    const location = note.anchor.worktree ? `\nReview worktree: ${note.anchor.worktree}. Use this folder for this item.` : '';
+    return `[${kind} ${note.id}] ${anchorLabel(note)}${location}\n${note.body}${original}${marker}${revision}${response}`;
   }).join('\n\n');
 }
