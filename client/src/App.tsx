@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { api, type Anchor, type Bootstrap, type DiffFile, type DiffHunk, type DiffLine, type DiffResponse, type Note, type NoteMode, type Source } from './api'
+import { api, type Worktree, type Anchor, type Bootstrap, type DiffFile, type DiffHunk, type DiffLine, type DiffResponse, type Note, type NoteMode, type Source } from './api'
 import { RefPicker } from './RefPicker'
 
 type ViewMode = 'file' | 'stream'
@@ -270,6 +270,9 @@ function FileDiff({ file, notes, composer, onOpenComposer, onComposerMode, onCom
 }
 
 export default function App() {
+  const worktree = new URLSearchParams(window.location.search).get('worktree') || ''
+  const [trees, setTrees] = useState<Worktree[]>([])
+  const currentTree = trees.find(tree => worktree ? tree.path === worktree : tree.current)
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null)
   const [source, setSource] = useState<Source>('worktree')
   const [targetInput, setTargetInput] = useState('')
@@ -340,6 +343,28 @@ export default function App() {
       }
     }).catch((e) => setError(e.message))
   }, [])
+
+  useEffect(() => {
+    let active = true
+    const refresh = () => api.worktrees().then(data => {
+      if (active) setTrees(data.worktrees)
+    }).catch(() => { /* Keep the current review available if discovery fails. */ })
+    void refresh()
+    window.addEventListener('focus', refresh)
+    return () => { active = false; window.removeEventListener('focus', refresh) }
+  }, [])
+
+  async function switchTree(path: string) {
+    if (saving || !(await stashComposer())) return
+    const url = new URL(window.location.href)
+    if (path) url.searchParams.set('worktree', path)
+    else url.searchParams.delete('worktree')
+    url.searchParams.set('source', 'worktree')
+    url.searchParams.delete('turnId')
+    url.searchParams.delete('base')
+    if (sessionId) url.searchParams.set('session', sessionId === MANUAL_TARGET ? 'local' : sessionId)
+    window.location.assign(url)
+  }
 
   const loadDiff = useCallback(async (silent = false) => {
     if (!bootstrap) return
@@ -589,7 +614,7 @@ export default function App() {
     if (targetRequired) { setMessage('Choose an agent session or Copy prompt first.'); return false }
     setSaving(true)
     try {
-      const result = await api.createNote({ reviewId: diff.id, mode: composer.mode, body: composer.body.trim(), anchor: composer.anchor, sessionId: noteSessionId || undefined })
+      const result = await api.createNote({ reviewId: diff.id, mode: composer.mode, body: composer.body.trim(), anchor: worktree ? { ...composer.anchor, worktree } : composer.anchor, sessionId: noteSessionId || undefined })
       setComposer(null)
       await reloadNotes(diff.id)
       if (send) await sendExisting(result.note)
@@ -640,7 +665,11 @@ export default function App() {
     <header className="topbar">
       <div className="brand"><div className="brand-symbol"><span /><span /><span /><span /></div><strong>diff tool</strong></div>
       <div className="topbar-divider" />
-      <div className="repo-identity"><strong>{bootstrap?.repo.name || 'Repository'}</strong><span>{bootstrap?.repo.branch || 'Loading…'}</span></div>
+      <div className="repo-identity"><strong>{bootstrap?.repo.name || 'Repository'}</strong>{trees.length > 1 || worktree ? <select className="tree-picker" aria-label="Review worktree" title={currentTree?.path || worktree} value={worktree} onChange={event => void switchTree(event.target.value)}>
+        {worktree && !currentTree && <option value={worktree}>{worktree}</option>}
+        {!trees.length && <option value="">Original worktree</option>}
+        {trees.map(tree => <option key={tree.path} value={tree.current ? '' : tree.path}>{tree.changes === null ? '?' : tree.changes || 'Clean'} · {tree.branch} · {tree.name}{tree.current ? ' (chat)' : ''}</option>)}
+      </select> : <span>{bootstrap?.repo.branch || 'Loading…'}</span>}</div>
       <div className="topbar-spacer" />
       <div className="session-control"><span className="connection-dot" /><select aria-label="Agent session" value={sessionId} onChange={(e) => { void selectSession(e.target.value) }}>
         {bootstrap?.sessions.length ? <><option value="">Select agent session</option>{bootstrap.sessions.map((session) => <option key={session.id} value={session.id}>{session.name || session.id}</option>)}<option value={MANUAL_TARGET}>Copy prompt manually</option></> : <option value={MANUAL_TARGET}>Copy prompt manually</option>}
@@ -671,13 +700,13 @@ export default function App() {
         <div className="review-toolbar">
           <div className="toolbar-row">
             <button className="mobile-files icon-button" aria-label="Show changed files" onClick={() => setSidebarOpen(true)}><Icon name="menu" size={19} /></button>
-            <div className="source-tabs" role="tablist" aria-label="Review source">{(['turn', 'worktree', 'commit', 'branch'] as Source[]).map((item) => <button key={item} role="tab" aria-selected={source === item} className={source === item ? 'active' : ''} onClick={() => { void selectSource(item) }}>{sourceLabels[item]}</button>)}</div>
+            <div className="source-tabs" role="tablist" aria-label="Review source">{(['turn', 'worktree', 'commit', 'branch'] as Source[]).map((item) => <button type="button" key={item} role="tab" disabled={item === 'turn' && !!worktree} title={item === 'turn' && worktree ? 'Return to the original worktree for captured turns' : undefined} aria-selected={source === item} className={source === item ? 'active' : ''} onClick={() => { void selectSource(item) }}>{sourceLabels[item]}</button>)}</div>
             <div className="toolbar-spacer" />
             <button className={`toolbar-button updated-button ${updated ? 'has-update' : ''}`} onClick={() => { void loadDiff(); setUpdated(false) }} title="Refresh diff"><Icon name="refresh" size={16} /><span>{updated ? 'Updated' : 'Refresh'}</span></button>
           </div>
           <div className="toolbar-row toolbar-subrow">
             {source === 'turn' ? <div className="scope-select"><span>Reviewing</span><select value={turnId} onChange={(e) => { void selectTurn(e.target.value) }} aria-label="Agent turn">{readyTurns.map((turn, index) => <option key={turn.id} value={turn.id}>{turn.label || `Turn ${index + 1}`}{turn.sessionId === 'local' ? ' · Local capture' : ''}</option>)}</select></div> : <form className="compare-form" onSubmit={(e) => { e.preventDefault(); void applyComparison() }}>
-              {source !== 'worktree' && <div className="compare-field"><span>{source === 'commit' ? 'Commit' : 'Branch'}</span><RefPicker source={source} role="target" value={targetInput} onChange={setTargetInput} onSelect={(value) => { void applyComparison(value, baseInput.trim()) }} placeholder={source === 'commit' ? 'HEAD' : bootstrap?.repo.branch || 'current'} /></div>}
+              {source !== 'worktree' && <div className="compare-field"><span>{source === 'commit' ? 'Commit' : 'Branch'}</span><RefPicker source={source} role="target" value={targetInput} onChange={setTargetInput} onSelect={(value) => { void applyComparison(value, baseInput.trim()) }} placeholder={source === 'commit' ? 'HEAD' : currentTree?.branch || bootstrap?.repo.branch || 'current'} /></div>}
               <div className="compare-field"><span>Compare to</span><RefPicker source={source} role="base" value={baseInput} onChange={setBaseInput} onSelect={(value) => { void applyComparison(targetInput.trim(), value) }} placeholder={source === 'worktree' ? 'HEAD' : source === 'commit' ? 'Parent' : 'Merge base'} /></div>
               <button className="compare-go" type="submit" title="Apply comparison"><Icon name="arrow" size={16} /></button>
             </form>}
@@ -691,7 +720,7 @@ export default function App() {
           <div className="review-intro"><div className="eyebrow">REVIEW WORKSPACE <span className="eyebrow-line" /></div><div className="review-title-row"><div><h1>{source === 'turn' ? 'Latest changes' : source === 'worktree' ? 'Working tree' : `${sourceLabels[source]} comparison`}</h1><p>{diff?.label || (loading ? 'Loading changes…' : 'Choose a source to begin reviewing.')}</p></div>{diff && <div className="review-totals"><span>{diff.summary.files} files</span><b>+{diff.summary.additions}</b><em>−{diff.summary.deletions}</em></div>}</div></div>
           {error && <div className="error-banner"><strong>Couldn’t load review</strong><span>{error}</span><button onClick={() => setError('')} aria-label="Dismiss error"><Icon name="close" size={16} /></button></div>}
           {loading && !diff && <div className="loading-state"><div className="loading-ring" /><p>Preparing the review…</p></div>}
-          {!loading && diff && !diff.files.length && <div className="empty-state"><div className="empty-icon"><Icon name="file" size={28} /></div><h2>Nothing to review here</h2><p>This comparison has no changed files. Choose another source or wait for the agent’s next turn.</p></div>}
+          {!loading && diff && !diff.files.length && <div className="empty-state"><div className="empty-icon"><Icon name="file" size={28} /></div><h2>Nothing to review here</h2><p>This comparison has no changed files.</p>{trees.filter(tree => tree !== currentTree && tree.changes).map(tree => <button type="button" key={tree.path} className="tree-link" title={tree.path} onClick={() => void switchTree(tree.current ? '' : tree.path)}>{tree.branch} · {tree.changes} changed</button>)}</div>}
           {diff && (viewMode === 'stream' ? diff.files : selectedFile ? [selectedFile] : []).map((file) => <FileDiff key={file.id} file={file} notes={notes} composer={composer} onOpenComposer={(nextFile, line, key, extendRange) => { void openComposer(nextFile, line, key, extendRange) }} onComposerMode={(mode) => setComposer((previous) => previous && ({ ...previous, mode }))} onComposerBody={(body) => setComposer((previous) => previous && ({ ...previous, body }))} onComposerClose={() => { void stashComposer() }} onComposerSave={(send) => { void saveComposer(send) }} onSendNote={(note) => void sendExisting(note)} onCancelNote={(note) => void cancelQueued(note)} busy={saving} targetRequired={targetRequired} reviewed={reviewed.includes(file.id)} onReviewed={() => toggleReviewed(file)} layout={layout} />)}
           {diff && diff.files.length > 0 && <div className="end-of-review"><Icon name="check" size={17} /> End of changes <span>·</span> {diff.summary.files} files reviewed at your pace</div>}
         </div>

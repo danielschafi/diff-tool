@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { feedbackPayload } from './delivery.js';
-import { findRepo, getDiff, listRefSuggestions, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
+import { findRepo, getDiff, listRefSuggestions, listWorktrees, reviewTree, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
 import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches } from './herdr.js';
 import { openStore } from './store.js';
 import { registerPi } from './pi.js';
@@ -48,6 +48,8 @@ app.get('/api/bootstrap', async request => {
 
 app.get('/api/sessions', async () => herdrSessions(repo));
 
+app.get('/api/worktrees', async () => ({ worktrees: await listWorktrees(repo) }));
+
 app.get('/api/refs', async (request, reply) => {
   const { q } = request.query as { q?: unknown };
   if (q !== undefined && (typeof q !== 'string' || q.length > 120)) {
@@ -65,7 +67,9 @@ app.get('/api/diff', async (request, reply) => {
   try {
     const turn = source === 'turn' && q.turnId ? store.getTurn(q.turnId) : null;
     if (turn && !pi.canAccess(request, turn)) return reply.code(404).send({ error: 'Turn not found' });
-    return await getDiff(repo, {
+    const selected = await reviewTree(repo, q.worktree);
+    if (source === 'turn' && selected !== repo) return reply.code(400).send({ error: 'Agent turns belong to the original worktree' });
+    return await getDiff(selected, {
       source, target: q.target, base: q.base, turnId: q.turnId,
       beforeTree: turn?.beforeTree, afterTree: turn?.afterTree ?? undefined,
     });
