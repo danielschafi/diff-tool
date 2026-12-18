@@ -19,9 +19,10 @@ export function feedbackPayload(notes: Note[]): string {
       : null;
     const marker = line != null && hash ? `\nLine check: ${line}#${hash} (SHA-256 of exact selected text; verify before editing)` : '';
     const revision = note.anchor.revision ? `\nDiff revision: ${note.anchor.revision}` : '';
-    const response = note.mode === 'ask'
+    let response = note.mode === 'ask'
       ? `\nReturn the answer through the configured Diff Tool answer hook using question ID ${note.id}.`
       : `\nReturn the result through the configured Diff Tool reply hook using request ID ${note.id}.`;
+    if (note.sessionId?.startsWith('pi:')) response = `\nUse diff_tool_reply with noteId ${note.id}.`;
     return `[${kind} ${note.id}] ${anchorLabel(note)}\n${note.body}${original}${marker}${revision}${response}`;
   }).join('\n\n');
 }

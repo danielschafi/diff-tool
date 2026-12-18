@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 
-import { execFileSync, spawn } from 'node:child_process';
 import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { launch, openBrowser, runningServer, worktree } from './launch.ts';
+import type { Turn } from '../shared/types.ts';
 
 type Json = Record<string, unknown>;
 
 const help = `Diff Tool agent hook
 
 Usage:
+  diff-tool [open] [all | branch | last | REF] [--no-open]
   diff-tool health
   diff-tool turn start [--session ID] [--label TEXT]
   diff-tool turn ready TURN_ID
@@ -68,30 +70,11 @@ function browserReviewUrl(turnId: string): string {
   return url.toString();
 }
 
-function announceReview(turnId: string): void {
-  const url = browserReviewUrl(turnId);
+function announceReview(url: string, noOpen = false): void {
   const overSsh = Boolean(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY);
-  process.stdout.write(overSsh
-    ? `Review link (open through your SSH port forward): ${url}\n`
-    : `Review: ${url}\n`);
-
-  if (overSsh || process.env.DIFF_TOOL_NO_OPEN === '1') return;
-  let opener: string;
-  let args: string[];
-  if (process.platform === 'darwin') {
-    opener = 'open'; args = [url];
-  } else if (process.platform === 'linux' && (process.env.DISPLAY || process.env.WAYLAND_DISPLAY)) {
-    opener = 'xdg-open'; args = [url];
-  } else {
-    return;
-  }
-  try {
-    const child = spawn(opener, args, { detached: true, stdio: 'ignore' });
-    child.on('error', () => { /* The review is captured even if no browser can open. */ });
-    child.unref();
-  } catch {
-    // Browser launch is best effort; the printed link remains usable.
-  }
+  process.stdout.write(`${url}\n`);
+  if (overSsh) process.stderr.write(`Forward server port ${endpoint().port || '80'} over SSH to open this link locally.\n`);
+  if (!noOpen) openBrowser(new URL(url));
 }
 
 async function api(path: string, method = 'GET', body?: Json): Promise<Json> {
@@ -103,7 +86,7 @@ async function api(path: string, method = 'GET', body?: Json): Promise<Json> {
       ...(process.env.DIFF_TOOL_TOKEN ? { 'x-diff-tool-token': process.env.DIFF_TOOL_TOKEN } : {}),
     },
     body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(path.startsWith('/api/turns/') ? 60_000 : 10_000),
   });
   const raw = await response.text();
   let data: Json;
@@ -118,19 +101,10 @@ async function api(path: string, method = 'GET', body?: Json): Promise<Json> {
   return data;
 }
 
-async function checkRepo(): Promise<void> {
-  let localRoot: string;
-  try {
-    localRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], {
-      cwd: process.cwd(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    throw new Error('Run this command inside the Git repository being reviewed');
-  }
-  const bootstrap = await api('/api/bootstrap');
-  const repo = bootstrap.repo as { path?: string } | undefined;
-  if (!repo?.path || realpathSync(repo.path) !== realpathSync(localRoot)) {
-    throw new Error(`This Diff Tool service is reviewing ${repo?.path || 'another repository'}, not ${localRoot}`);
+async function checkRepo(localRoot = worktree().repo): Promise<void> {
+  const { repo } = await api('/api/health');
+  if (typeof repo !== 'string' || realpathSync(repo) !== localRoot) {
+    throw new Error(`This Diff Tool service is reviewing ${repo || 'another repository'}, not ${localRoot}`);
   }
 }
 
@@ -143,12 +117,11 @@ async function inputText(options: Map<string, string>): Promise<string> {
     value = options.get('--text')!;
   } else if (options.has('--file')) {
     value = readFileSync(resolve(options.get('--file')!), 'utf8');
-  } else if (!process.stdin.isTTY) {
+  } else {
+    if (process.stdin.isTTY) throw new Error('Provide --text, --file, or pipe text on stdin');
     const chunks: Uint8Array[] = [];
     for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
     value = Buffer.concat(chunks).toString('utf8');
-  } else {
-    throw new Error('Provide --text, --file, or pipe text on stdin');
   }
   if (!value.trim()) throw new Error('Answer or reply must contain text');
   if (Buffer.byteLength(value, 'utf8') > 1_000_000) throw new Error('Answer or reply is too large (maximum 1 MB)');
@@ -163,12 +136,45 @@ function field(data: Json, key: string): Json {
   return value as Json;
 }
 
+async function openReview(args: string[]) {
+  const modes = args.filter(arg => arg !== '--no-open');
+  if (modes.length > 1 || modes[0]?.startsWith('-')) throw new Error(help);
+  const mode = modes[0];
+  const tree = worktree();
+  if (process.env.DIFF_TOOL_URL) await checkRepo(tree.repo);
+  else process.env.DIFF_TOOL_URL = await launch(tree);
+  const url = new URL(process.env.DIFF_TOOL_BROWSER_URL || endpoint().origin);
+  if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP browser URL');
+  const terminal = process.env.HC_TERMINAL_ID;
+  url.searchParams.set('session', terminal || 'local');
+  url.searchParams.set('source', mode === 'branch' ? 'branch' : 'worktree');
+  if (mode && !['all', 'last', 'branch'].includes(mode)) url.searchParams.set('base', mode);
+  if (mode === 'last' || (!mode && terminal)) {
+    const { turns } = await api('/api/turns');
+    const turn = (turns as Turn[]).find(t => t.status === 'ready' && t.sessionId === (terminal || 'local'));
+    if (turn) {
+      url.searchParams.set('source', 'turn');
+      url.searchParams.set('turnId', turn.id);
+    } else if (mode === 'last') process.stderr.write('No captured turn. Showing the worktree.\n');
+  }
+  announceReview(url.toString(), args.includes('--no-open'));
+}
+
 async function main(args: string[]): Promise<void> {
-  if (args.length === 0 || args[0] === '--help' || args[0] === 'help') {
+  if (args[0] === '--help' || args[0] === 'help') {
     process.stdout.write(help);
     return;
   }
   const command = args[0];
+  if (!['health', 'turn', 'answer', 'reply'].includes(command)) {
+    return openReview(command === 'open' ? args.slice(1) : args);
+  }
+  if (!process.env.DIFF_TOOL_URL) {
+    try {
+      const running = await runningServer(worktree());
+      if (running) process.env.DIFF_TOOL_URL = running;
+    } catch { /* Preserve the standalone health check outside Git. */ }
+  }
   if (command === 'health') {
     const result = await api('/api/health');
     process.stdout.write(`${JSON.stringify(result)}\n`);
@@ -180,7 +186,7 @@ async function main(args: string[]): Promise<void> {
     if (positional.length) throw new Error('turn start takes no positional arguments');
     await checkRepo();
     const result = await api('/api/turns/start', 'POST', {
-      ...(options.has('--session') ? { sessionId: options.get('--session') } : {}),
+      sessionId: options.get('--session') || process.env.HC_TERMINAL_ID,
       ...(options.has('--label') ? { label: options.get('--label') } : {}),
     });
     const turn = field(result, 'turn');
@@ -196,7 +202,7 @@ async function main(args: string[]): Promise<void> {
     const turn = field(result, 'turn');
     process.stdout.write(`${turn.id || positional[0]} ready\n`);
     try {
-      announceReview(String(turn.id || positional[0]));
+      announceReview(browserReviewUrl(String(turn.id || positional[0])));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       process.stderr.write(`Review link unavailable: ${message}\n`);

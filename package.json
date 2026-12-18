@@ -1,29 +1,46 @@
 {
   "name": "diff-tool",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
+  "description": "Review Git changes and send inline feedback to your current Pi session.",
+  "keywords": ["pi-package", "git", "diff"],
+  "files": ["dist", "README.md", "integrations/agent-hook/AGENT_INSTRUCTIONS.md"],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-coding-agent": { "optional": true },
+    "typebox": { "optional": true }
+  },
   "bin": {
-    "diff-tool": "bin/diff-tool.ts"
+    "diff-tool": "dist/bin/diff-tool.js"
+  },
+  "pi": {
+    "extensions": ["./dist/integrations/pi/index.js"]
   },
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "dev": "concurrently -k \"tsx watch server/index.ts\" \"vite --config client/vite.config.ts --host 0.0.0.0\"",
-    "build": "vite build --config client/vite.config.ts && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
+    "build": "vite build --config client/vite.config.ts && tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json && node scripts/build-release.mjs",
+    "prepack": "npm run build",
+    "install:pi": "npm run build && pi install .",
     "start": "tsx server/index.ts",
     "hook": "node bin/diff-tool.ts",
-    "test": "tsx --test server/*.test.ts integrations/herdr/*.test.ts"
+    "test": "tsx --test server/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
   },
   "dependencies": {
     "@fastify/static": "^8.2.0",
-    "fastify": "^5.6.0",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "tsx": "^4.20.0"
+    "fastify": "^5.6.0"
   },
   "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.10.0",
+    "typebox": "1.3.27",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "tsx": "^4.20.0",
     "@types/node": "^24.0.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",

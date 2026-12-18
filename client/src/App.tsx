@@ -299,6 +299,11 @@ export default function App() {
   const [saving, setSaving] = useState(false)
   const [updated, setUpdated] = useState(false)
   const [sessionId, setSessionId] = useState('')
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => loadPreference('diff-tool-theme', 'dark'))
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    localStorage.setItem('diff-tool-theme', JSON.stringify(theme))
+  }, [theme])
   const diffRevisionRef = useRef('')
 
   useEffect(() => {
@@ -307,11 +312,26 @@ export default function App() {
       const savedSession = loadPreference<string>(`diff-tool-session:${data.repo.path}`, '')
       let initialSession = savedSession === MANUAL_TARGET || data.sessions.some((session) => session.id === savedSession)
         ? savedSession : data.sessions.length === 1 ? data.sessions[0].id : data.sessions.length === 0 ? MANUAL_TARGET : ''
-      const requestedTurnId = new URLSearchParams(window.location.search).get('turnId')
+      const params = new URLSearchParams(window.location.search)
+      const requestedTurnId = params.get('turnId')
       const requested = data.turns.find((turn) => turn.id === requestedTurnId && turn.status === 'ready')
       if (requested && data.sessions.some((session) => session.id === requested.sessionId)) initialSession = requested.sessionId
       else if (requested && requested.sessionId !== 'local') initialSession = ''
+      const pinned = params.get('session')
+      if (pinned) {
+        const connected = data.sessions.some(session => session.id === pinned)
+        initialSession = connected ? pinned : MANUAL_TARGET
+        if (!connected && pinned !== 'local') setMessage('Agent unavailable. Copy feedback or choose a session.')
+      }
       setSessionId(initialSession)
+      const requestedSource = params.get('source')
+      if (requestedSource === 'worktree' || requestedSource === 'branch') {
+        const ref = params.get('base') || ''
+        setSource(requestedSource)
+        setBaseInput(ref)
+        setBase(ref)
+        return
+      }
       const latest = requested || (data.sessions.length > 1 && !initialSession ? undefined
         : data.turns.find((turn) => turn.status === 'ready' && (data.sessions.length === 0 || !initialSession || turn.sessionId === initialSession || turn.sessionId === 'local')))
       if (latest) {
@@ -625,6 +645,7 @@ export default function App() {
       <div className="session-control"><span className="connection-dot" /><select aria-label="Agent session" value={sessionId} onChange={(e) => { void selectSession(e.target.value) }}>
         {bootstrap?.sessions.length ? <><option value="">Select agent session</option>{bootstrap.sessions.map((session) => <option key={session.id} value={session.id}>{session.name || session.id}</option>)}<option value={MANUAL_TARGET}>Copy prompt manually</option></> : <option value={MANUAL_TARGET}>Copy prompt manually</option>}
       </select><Icon name="chevron" size={13} /></div>
+      <button className="theme-toggle" type="button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`} title={`Switch to ${theme === 'dark' ? 'light' : 'dark'} mode`}>{theme === 'dark' ? '☼' : '☾'}<span>{theme === 'dark' ? 'Light' : 'Dark'}</span></button>
       <button className="batch-trigger" onClick={openBatch}><Icon name="layers" size={17} /><span>Batch</span><b>{draftNotes.length}</b></button>
     </header>
 

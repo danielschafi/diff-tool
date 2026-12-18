@@ -23,6 +23,15 @@ export interface GitRefSuggestion {
 }
 
 const pageParams = new URLSearchParams(window.location.search)
+const session = pageParams.get('session')
+const reviewKey = `diff-tool-review:${session}`
+const fragment = new URLSearchParams(window.location.hash.slice(1))
+const access = fragment.get('review')
+if (access && session?.startsWith('pi:')) {
+  sessionStorage.setItem(reviewKey, access)
+  window.history.replaceState(null, '', window.location.pathname + window.location.search)
+}
+const reviewToken = session?.startsWith('pi:') ? sessionStorage.getItem(reviewKey) : null
 const urlToken = pageParams.get('token')
 if (urlToken) {
   sessionStorage.setItem('diff-tool-token', urlToken)
@@ -35,7 +44,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const token = sessionStorage.getItem('diff-tool-token')
   const response = await fetch(url, {
     ...init,
-    headers: { ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-Diff-Tool-Token': token } : {}), ...init?.headers },
+    headers: { ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...(token ? { 'X-Diff-Tool-Token': token } : {}), ...(reviewToken ? { 'X-Diff-Tool-Review': reviewToken } : {}), ...init?.headers },
   })
   let value: unknown
   try {

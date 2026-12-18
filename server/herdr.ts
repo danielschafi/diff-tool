@@ -1,4 +1,4 @@
-import { resolve, sep } from 'node:path';
+import { isAbsolute, relative, sep } from 'node:path';
 import { HerdrClient, HerdrRpcError, type HerdrTerminal } from '../integrations/herdr/client.js';
 import type { Note } from '../shared/types.js';
 import { feedbackPayload } from './delivery.js';
@@ -7,14 +7,14 @@ import type { Dispatch, Store } from './store.js';
 const client = new HerdrClient({ command: process.env.DIFF_TOOL_HC_COMMAND || 'hc' });
 
 function inRepo(cwd: string, repo: string): boolean {
-  const path = resolve(cwd);
-  return path === repo || path.startsWith(repo + sep);
+  const path = relative(repo, cwd);
+  return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
 }
 
 export async function herdrSessions(repo: string): Promise<{ sessions: HerdrTerminal[]; available: boolean; error?: string }> {
   try {
     const terminals = await client.listTerminals();
-    return { sessions: terminals.filter(t => t.cwd && inRepo(t.cwd, repo)), available: true };
+    return { sessions: terminals.filter(t => t.status?.state && t.cwd && inRepo(t.cwd, repo)), available: true };
   } catch (error) {
     return { sessions: [], available: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -33,6 +33,10 @@ export async function deliverNotes(notes: Note[], store: Store, repo: string): P
       error: 'One or more items were already sent or queued' };
   }
   try {
+    if (sessionId.startsWith('pi:')) {
+      store.enqueueDispatch(notes, sessionId, payload);
+      return { notes: notes.map(note => store.getNote(note.id) || note), payload, delivered: false };
+    }
     const available = await herdrSessions(repo);
     const session = available.sessions.find(s => s.address === sessionId);
     if (!session) {
@@ -60,7 +64,8 @@ async function sendDispatch(dispatch: Dispatch, store: Store, repo: string, know
     store.finishDispatch(dispatch.id, 'sent');
     return 'sent';
   } catch (error) {
-    if (error instanceof HerdrRpcError && error.rpc.data?.kind === 'precondition') {
+    const kind = error instanceof HerdrRpcError ? error.rpc.data?.kind : undefined;
+    if (kind === 'status_mismatch' || kind === 'precondition') {
       store.finishDispatch(dispatch.id, 'queued');
       return 'queued';
     }
@@ -71,7 +76,7 @@ async function sendDispatch(dispatch: Dispatch, store: Store, repo: string, know
 
 /** Retry only items the user explicitly sent, preserving their pinned session and batch grouping. */
 export async function retryQueuedDispatches(store: Store, repo: string): Promise<void> {
-  const queued = store.listQueuedDispatches();
+  const queued = store.listQueuedDispatches().filter(item => !item.sessionId.startsWith('pi:'));
   if (!queued.length) return;
   const available = await herdrSessions(repo);
   if (!available.available) return;
