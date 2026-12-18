@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -57,6 +57,36 @@ test('linked worktrees expose their own changes and reject unrelated paths', asy
     await assert.rejects(reviewTree(dir, tmpdir()), /registered/);
   } finally {
     for (const path of [dir, sibling]) await rm(path, { recursive: true, force: true });
+  }
+});
+
+test('worktrees are listed by latest edits or Git activity, with creation as the fallback', async () => {
+  const dir = await fixture();
+  const older = `${dir}-a-older`;
+  const newer = `${dir}-z-newer`;
+  try {
+    git(dir, 'config', 'core.logAllRefUpdates', 'true');
+    await writeFile(join(dir, 'tracked.txt'), 'base\n');
+    git(dir, 'add', 'tracked.txt');
+    git(dir, 'commit', '-m', 'base');
+    await mkdir(newer);
+    git(dir, 'worktree', 'add', '-b', 'older', older);
+    git(dir, 'worktree', 'add', '-b', 'newer', newer);
+
+    const trees = await listWorktrees(older);
+    assert.deepEqual(trees.map(tree => tree.branch), ['newer', 'older', 'main']);
+    assert.equal(trees.find(tree => tree.current)?.branch, 'older');
+
+    git(older, 'commit', '--allow-empty', '-m', 'new commit');
+    assert.deepEqual((await listWorktrees(older)).map(tree => tree.branch), ['older', 'newer', 'main']);
+
+    const edited = join(newer, 'tracked.txt');
+    await writeFile(edited, 'edited\n');
+    const later = new Date(Date.now() + 60_000);
+    await utimes(edited, later, later);
+    assert.deepEqual((await listWorktrees(older)).map(tree => tree.branch), ['newer', 'older', 'main']);
+  } finally {
+    for (const path of [dir, older, newer]) await rm(path, { recursive: true, force: true });
   }
 });
 
