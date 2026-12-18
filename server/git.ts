@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { lstat, mkdtemp, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { DiffFile, DiffHunk, DiffLine, DiffResponse, DiffSource, RepoInfo } from '../shared/types.js';
 
@@ -49,17 +49,59 @@ export async function reviewTree(repo: string, path?: string) {
   return path;
 }
 
+async function modifiedAt(path: string) {
+  const metadata = await lstat(path).catch(() => null);
+  return metadata?.mtimeMs ?? 0;
+}
+
+async function changedPathTime(root: string, path: string, deleted: boolean) {
+  // For a deletion, the nearest surviving parent is the only filesystem timestamp left.
+  if (!deleted) return modifiedAt(path);
+  while (path !== root) {
+    path = dirname(path);
+    const time = await modifiedAt(path);
+    if (time) return time;
+  }
+  return 0;
+}
+
 export async function listWorktrees(repo: string) {
-  return Promise.all((await registeredTrees(repo)).map(async tree => {
-    const status = await tryGit(tree.path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']);
+  const trees = await Promise.all((await registeredTrees(repo)).map(async tree => {
+    const [status, gitDir] = await Promise.all([
+      tryGit(tree.path, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall']),
+      tryGit(tree.path, ['rev-parse', '--absolute-git-dir']),
+    ]);
+    const root = resolve(tree.path);
+    const changedPaths: { path: string; deleted: boolean }[] = [];
+    let staged = false;
     const records = status?.split('\0') || [];
-    let changes = 0;
     for (let i = 0; i < records.length && records[i]; i++) {
-      changes++;
-      if (/[RC]/.test(records[i].slice(0, 2))) i++;
+      const [index, worktree] = records[i];
+      staged ||= index !== ' ' && index !== '?';
+      changedPaths.push({ path: join(root, records[i].slice(3)), deleted: worktree === 'D' });
+      if (/[RC]/.test(index + worktree)) i++;
     }
-    return { ...tree, changes: status === null ? null : changes };
+
+    const [createdAt = 0, headAt = 0, reflogAt = 0, indexAt = 0] = gitDir ? await Promise.all([
+      stat(gitDir).then(metadata => metadata.birthtimeMs).catch(() => 0),
+      modifiedAt(join(gitDir, 'HEAD')),
+      modifiedAt(join(gitDir, 'logs', 'HEAD')),
+      staged ? modifiedAt(join(gitDir, 'index')) : 0,
+    ]) : [];
+    let activityAt = Math.max(createdAt, headAt, reflogAt, indexAt);
+    if (gitDir && !reflogAt) {
+      // A repository can disable reflogs; use the current commit date in that case.
+      const commitTime = await tryGit(tree.path, ['log', '-1', '--no-show-signature', '--format=%ct']);
+      activityAt = Math.max(activityAt, (Number(commitTime) || 0) * 1000);
+    }
+    for (let i = 0; i < changedPaths.length; i += 32) {
+      const batch = changedPaths.slice(i, i + 32);
+      const times = await Promise.all(batch.map(({ path, deleted }) => changedPathTime(root, path, deleted)));
+      activityAt = Math.max(activityAt, ...times);
+    }
+    return { tree: { ...tree, changes: status === null ? null : changedPaths.length }, activityAt };
   }));
+  return trees.sort((a, b) => b.activityAt - a.activityAt).map(({ tree }) => tree);
 }
 
 export async function repoInfo(repo: string): Promise<RepoInfo> {
