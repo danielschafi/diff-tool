@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, wr
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { notifyDesktop } from './remote.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -70,7 +71,11 @@ function start(repo: string): Promise<number> {
 }
 
 export function openBrowser(url: URL) {
-  if (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY || process.env.DIFF_TOOL_NO_OPEN === '1') return;
+  if (process.env.DIFF_TOOL_NO_OPEN === '1') return;
+  if (process.platform === 'linux' && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY || existsSync(join(process.env.HOME || '/', '.local/share/diff-tool/review.sock')))) {
+    notifyDesktop(url);
+    return;
+  }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP browser URL');
   let command: string;
   const args = [url.href];
@@ -78,6 +83,7 @@ export function openBrowser(url: URL) {
     command = 'rundll32.exe';
     args.unshift('url.dll,FileProtocolHandler');
   } else if (process.platform === 'darwin') command = 'open';
+  else if (process.env.WSL_DISTRO_NAME) command = 'wslview';
   else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) command = 'xdg-open';
   else return;
   const child = spawn(command, args, { detached: true, stdio: 'ignore' });

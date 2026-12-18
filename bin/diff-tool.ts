@@ -4,6 +4,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { launch, openBrowser, runningServer, worktree } from './launch.ts';
 import type { Turn } from '../shared/types.ts';
+import { listenForReviews, watchHost } from './remote.ts';
 
 type Json = Record<string, unknown>;
 
@@ -11,6 +12,7 @@ const help = `Diff Tool agent hook
 
 Usage:
   diff-tool [open] [all | branch | last | REF] [--no-open]
+  diff-tool watch SSH_ALIAS
   diff-tool health
   diff-tool turn start [--session ID] [--label TEXT]
   diff-tool turn ready TURN_ID
@@ -166,6 +168,8 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   const command = args[0];
+  if (command === 'watch') return watchHost(args[1] || '', openBrowser);
+  if (command === 'listen') return listenForReviews();
   if (!['health', 'turn', 'answer', 'reply'].includes(command)) {
     return openReview(command === 'open' ? args.slice(1) : args);
   }
