@@ -16,6 +16,12 @@ export interface Bootstrap {
   sessions: Session[]
 }
 
+export interface GitRefSuggestion {
+  name: string
+  kind: 'branch' | 'tag' | 'commit'
+  detail?: string
+}
+
 const pageParams = new URLSearchParams(window.location.search)
 const urlToken = pageParams.get('token')
 if (urlToken) {
@@ -46,6 +52,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   bootstrap: () => request<Bootstrap>('/api/bootstrap'),
+  refs: (query = '') => request<{ refs: GitRefSuggestion[] }>(`/api/refs?q=${encodeURIComponent(query)}`),
   diff: (query: { source: Source; target?: string; base?: string; turnId?: string }) => {
     const params = new URLSearchParams()
     params.set('source', query.source)

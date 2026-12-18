@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { feedbackPayload } from './delivery.js';
-import { findRepo, getDiff, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
+import { findRepo, getDiff, listRefSuggestions, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
 import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches } from './herdr.js';
 import { openStore } from './store.js';
 import type { Anchor, DiffSource, Note } from '../shared/types.js';
@@ -44,6 +44,14 @@ app.get('/api/bootstrap', async () => {
 });
 
 app.get('/api/sessions', async () => herdrSessions(repo));
+
+app.get('/api/refs', async (request, reply) => {
+  const { q } = request.query as { q?: unknown };
+  if (q !== undefined && (typeof q !== 'string' || q.length > 120)) {
+    return reply.code(400).send({ error: 'Search must be at most 120 characters' });
+  }
+  return { refs: await listRefSuggestions(repo, q as string | undefined) };
+});
 
 app.get('/api/diff', async (request, reply) => {
   const q = request.query as Record<string, string | undefined>;

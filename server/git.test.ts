@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { getDiff, parsePatch } from './git.js';
+import { getDiff, listRefSuggestions, parsePatch } from './git.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
@@ -68,4 +68,25 @@ test('parser handles renamed files and numbered hunk lines', () => {
   assert.deepEqual(files[0].hunks[0].lines.map(l => [l.type, l.oldLine, l.newLine]), [
     ['context', 2, 2], ['delete', 3, null], ['add', null, 3],
   ]);
+});
+
+test('comparison suggestions include branches, tags, and recent commits with search', async () => {
+  const dir = await fixture();
+  try {
+    await writeFile(join(dir, 'file.txt'), 'hello\n');
+    git(dir, 'add', '.'); git(dir, 'commit', '-m', 'Initial change');
+    git(dir, 'branch', 'feature-search');
+    git(dir, 'tag', 'v1.0');
+    git(dir, 'update-ref', 'refs/remotes/origin/release', 'HEAD');
+
+    const refs = await listRefSuggestions(dir);
+    assert.ok(refs.some(ref => ref.kind === 'branch' && ref.name === 'feature-search'));
+    assert.ok(refs.some(ref => ref.kind === 'branch' && ref.name === 'origin/release'));
+    assert.ok(refs.some(ref => ref.kind === 'tag' && ref.name === 'v1.0'));
+    assert.ok(refs.some(ref => ref.kind === 'commit' && ref.detail === 'Initial change'));
+    assert.deepEqual((await listRefSuggestions(dir, 'FEATURE')).map(ref => ref.name), ['feature-search']);
+    assert.ok(refs.length <= 50);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
