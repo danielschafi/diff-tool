@@ -1,0 +1,216 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { promisify } from 'node:util';
+import type { DiffFile, DiffHunk, DiffLine, DiffResponse, DiffSource, RepoInfo } from '../shared/types.js';
+
+const execFileAsync = promisify(execFile);
+const MAX_BUFFER = 128 * 1024 * 1024;
+
+async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
+  const { stdout } = await execFileAsync('git', args, {
+    cwd,
+    env: env ? { ...process.env, ...env } : process.env,
+    maxBuffer: MAX_BUFFER,
+    encoding: 'utf8',
+  });
+  return stdout.replace(/\r?\n$/, '');
+}
+
+async function tryGit(cwd: string, args: string[]): Promise<string | null> {
+  try { return await git(cwd, args); } catch { return null; }
+}
+
+export async function findRepo(cwd: string): Promise<string> {
+  return git(cwd, ['rev-parse', '--show-toplevel']);
+}
+
+export async function repoInfo(repo: string): Promise<RepoInfo> {
+  const [branch, head] = await Promise.all([
+    tryGit(repo, ['branch', '--show-current']),
+    tryGit(repo, ['rev-parse', '--verify', 'HEAD']),
+  ]);
+  return { name: basename(repo), path: repo, branch: branch || '(detached)', head };
+}
+
+export async function emptyTree(repo: string): Promise<string> {
+  return git(repo, ['hash-object', '-w', '-t', 'tree', '/dev/null']);
+}
+
+/** Create a tree for the current working copy without modifying the user's index. */
+export async function snapshotWorktree(repo: string): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), 'diff-tool-index-'));
+  const env = { GIT_INDEX_FILE: join(dir, 'index') };
+  try {
+    const head = await tryGit(repo, ['rev-parse', '--verify', 'HEAD']);
+    await git(repo, head ? ['read-tree', 'HEAD'] : ['read-tree', '--empty'], env);
+    await git(repo, ['add', '-A', '--'], env);
+    return await git(repo, ['write-tree'], env);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+/** Keep a captured tree reachable across ordinary Git garbage collection. */
+export async function retainTurnTree(repo: string, turnId: string, phase: 'before' | 'after', tree: string): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/.test(turnId) || !/^[0-9a-f]{40,64}$/.test(tree)) {
+    throw new Error('Invalid turn snapshot identifier');
+  }
+  await git(repo, ['update-ref', `refs/diff-tool/turns/${turnId}/${phase}`, tree]);
+}
+
+function unquotePath(raw: string): string {
+  const s = raw.trim();
+  if (!s.startsWith('"') || !s.endsWith('"')) return s;
+  return s.slice(1, -1).replace(/\\([0-7]{3}|.)/g, (_, escaped: string) => {
+    if (/^[0-7]{3}$/.test(escaped)) return String.fromCharCode(Number.parseInt(escaped, 8));
+    const chars: Record<string, string> = { n: '\n', r: '\r', t: '\t' };
+    return chars[escaped] ?? escaped;
+  });
+}
+
+function pathFromMarker(marker: string): string {
+  if (marker === '/dev/null') return '';
+  const path = unquotePath(marker);
+  return path.startsWith('a/') || path.startsWith('b/') ? path.slice(2) : path;
+}
+
+function headerPaths(line: string): { oldPath: string; newPath: string } {
+  const quoted = /^diff --git ("a\/.*?") ("b\/.*")$/.exec(line);
+  if (quoted) return { oldPath: pathFromMarker(quoted[1]), newPath: pathFromMarker(quoted[2]) };
+  const plain = /^diff --git a\/(.*?) b\/(.*)$/.exec(line);
+  return { oldPath: plain?.[1] ?? '', newPath: plain?.[2] ?? '' };
+}
+
+export function parsePatch(patch: string): DiffFile[] {
+  const files: DiffFile[] = [];
+  let file: DiffFile | null = null;
+  let hunk: DiffHunk | null = null;
+  let oldLine = 0;
+  let newLine = 0;
+
+  for (const line of patch.split('\n')) {
+    if (line.startsWith('diff --git ')) {
+      const paths = headerPaths(line);
+      file = {
+        id: createHash('sha1').update(paths.oldPath + '\0' + paths.newPath).digest('hex').slice(0, 16),
+        ...paths,
+        status: 'modified', additions: 0, deletions: 0, hunks: [],
+      };
+      files.push(file);
+      hunk = null;
+      continue;
+    }
+    if (!file) continue;
+    if (line.startsWith('new file mode ')) file.status = 'added';
+    else if (line.startsWith('deleted file mode ')) file.status = 'deleted';
+    else if (line.startsWith('rename from ')) { file.status = 'renamed'; file.oldPath = unquotePath(line.slice(12)); }
+    else if (line.startsWith('rename to ')) { file.status = 'renamed'; file.newPath = unquotePath(line.slice(10)); }
+    else if (line.startsWith('Binary files ') || line.startsWith('GIT binary patch')) file.status = 'binary';
+    else if (line.startsWith('--- ')) { const p = pathFromMarker(line.slice(4)); if (p) file.oldPath = p; }
+    else if (line.startsWith('+++ ')) { const p = pathFromMarker(line.slice(4)); if (p) file.newPath = p; }
+    else if (line.startsWith('@@ ')) {
+      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+      if (!m) continue;
+      oldLine = Number(m[1]); newLine = Number(m[2]);
+      hunk = { header: line, oldStart: oldLine, newStart: newLine, lines: [] };
+      file.hunks.push(hunk);
+    } else if (hunk && line.length) {
+      let diffLine: DiffLine;
+      if (line[0] === '+') {
+        diffLine = { type: 'add', text: line.slice(1), oldLine: null, newLine: newLine++ };
+        file.additions++;
+      } else if (line[0] === '-') {
+        diffLine = { type: 'delete', text: line.slice(1), oldLine: oldLine++, newLine: null };
+        file.deletions++;
+      } else if (line[0] === ' ') {
+        diffLine = { type: 'context', text: line.slice(1), oldLine: oldLine++, newLine: newLine++ };
+      } else if (line[0] === '\\') {
+        diffLine = { type: 'meta', text: line, oldLine: null, newLine: null };
+      } else continue;
+      hunk.lines.push(diffLine);
+    }
+  }
+  return files;
+}
+
+function stableId(parts: string[]): string {
+  return createHash('sha256').update(parts.join('\0')).digest('hex').slice(0, 24);
+}
+
+async function resolveCommit(repo: string, ref: string): Promise<string> {
+  if (!ref || ref.startsWith('-')) throw new Error('Invalid Git ref');
+  return git(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
+}
+
+async function defaultBranchBase(repo: string, target: string): Promise<{ ref: string; commit: string }> {
+  const candidates = ['@{upstream}', 'main', 'master', 'origin/main', 'origin/master'];
+  for (const ref of candidates) {
+    const commit = await tryGit(repo, ['rev-parse', '--verify', `${ref}^{commit}`]);
+    if (commit) return { ref, commit };
+  }
+  return { ref: 'parent commit', commit: (await tryGit(repo, ['rev-parse', '--verify', `${target}^`])) ?? await emptyTree(repo) };
+}
+
+export interface DiffSelection {
+  source: DiffSource;
+  target?: string;
+  base?: string;
+  turnId?: string;
+  beforeTree?: string;
+  afterTree?: string;
+}
+
+export async function getDiff(repo: string, selection: DiffSelection): Promise<DiffResponse> {
+  const source = selection.source;
+  let base: string;
+  let target: string;
+  let label: string;
+  let idParts: string[];
+
+  if (source === 'worktree') {
+    base = selection.base
+      ? await resolveCommit(repo, selection.base)
+      : (await tryGit(repo, ['rev-parse', '--verify', 'HEAD^{tree}'])) ?? await emptyTree(repo);
+    target = await snapshotWorktree(repo);
+    label = selection.base ? `Current worktree vs ${selection.base}` : 'Current worktree';
+    idParts = [repo, source, selection.base || 'HEAD'];
+  } else if (source === 'turn') {
+    if (!selection.turnId || !selection.beforeTree || !selection.afterTree) throw new Error('Turn is not ready');
+    base = selection.beforeTree; target = selection.afterTree;
+    label = `Agent turn ${selection.turnId.slice(0, 8)}`;
+    idParts = [repo, source, selection.turnId];
+  } else if (source === 'commit') {
+    target = await resolveCommit(repo, selection.target || 'HEAD');
+    base = selection.base ? await resolveCommit(repo, selection.base) :
+      (await tryGit(repo, ['rev-parse', '--verify', `${target}^`])) ?? await emptyTree(repo);
+    label = `Commit ${target.slice(0, 8)}`;
+    idParts = [repo, source, base, target];
+  } else if (source === 'branch') {
+    target = await resolveCommit(repo, selection.target || 'HEAD');
+    const chosenBase = selection.base
+      ? { ref: selection.base, commit: await resolveCommit(repo, selection.base) }
+      : await defaultBranchBase(repo, target);
+    base = (await tryGit(repo, ['merge-base', chosenBase.commit, target])) || chosenBase.commit;
+    label = `${selection.target || 'HEAD'} vs ${chosenBase.ref}`;
+    idParts = [repo, source, base, target];
+  } else throw new Error('Unsupported diff source');
+
+  const patch = await git(repo, [
+    '-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--find-renames',
+    '--unified=3', base, target, '--',
+  ]);
+  const files = parsePatch(patch);
+  return {
+    id: stableId(idParts),
+    revision: createHash('sha256').update(patch).digest('hex'),
+    source, label, base, target, files,
+    summary: {
+      files: files.length,
+      additions: files.reduce((n, f) => n + f.additions, 0),
+      deletions: files.reduce((n, f) => n + f.deletions, 0),
+    },
+  };
+}
