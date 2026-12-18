@@ -409,7 +409,18 @@ export default function App() {
     setReviewed(loadPreference<string[]>(`diff-tool-reviewed:${diff.id}`, []))
   }, [diff?.id])
 
-  const filteredFiles = useMemo(() => (diff?.files || []).filter((file) => pathName(file).toLowerCase().includes(fileSearch.toLowerCase())), [diff?.files, fileSearch])
+  const fileGroups = useMemo(() => {
+    const groups = new Map<string, DiffFile[]>()
+    const query = fileSearch.toLowerCase()
+    for (const file of diff?.files || []) {
+      if (!pathName(file).toLowerCase().includes(query)) continue
+      const key = file.submodulePath ?? ''
+      const group = groups.get(key) ?? []
+      group.push(file)
+      groups.set(key, group)
+    }
+    return groups
+  }, [diff?.files, fileSearch])
   const selectedFile = diff?.files.find((file) => file.id === selectedFileId) || diff?.files[0]
   const draftNotes = notes.filter((note) => note.status === 'draft')
   const targetRequired = !!bootstrap?.sessions.length && !sessionId
@@ -683,15 +694,19 @@ export default function App() {
         <div className="sidebar-top"><div className="sidebar-title"><span>CHANGED FILES</span><b>{diff?.summary.files ?? 0}</b></div><button className="mobile-close icon-button" onClick={() => setSidebarOpen(false)} aria-label="Close files"><Icon name="close" /></button></div>
         <label className="file-search"><Icon name="search" size={15} /><input value={fileSearch} onChange={(e) => setFileSearch(e.target.value)} placeholder="Find a file…" aria-label="Find a file" /><span>/</span></label>
         <nav className="file-nav" aria-label="Changed files">
-          {filteredFiles.map((file) => {
+          {Array.from(fileGroups, ([module, files]) => {
+            const rows = files.map(file => {
             const path = pathName(file)
+            const relative = module ? path.slice(module.length + 1) : path
             return <button key={file.id} className={`file-item ${selectedFile?.id === file.id ? 'selected' : ''}`} onClick={() => chooseFile(file)} title={path}>
               <span className={`file-status status-${statusLabel(file.status).toLowerCase()}`}>{statusLabel(file.status)}</span>
-              <span className="file-item-name"><strong>{shortName(path)}</strong><small>{dirName(path) || './'}</small></span>
+              <span className="file-item-name"><strong>{relative ? shortName(relative) : 'Commit pointer'}</strong><small>{dirName(relative) || './'}</small></span>
               {reviewed.includes(file.id) ? <span className="file-reviewed"><Icon name="check" size={14} /></span> : <span className="file-item-count"><b>+{file.additions}</b><em>−{file.deletions}</em></span>}
             </button>
+            })
+            return module ? <details className="submodule-group" key={module} open><summary title={module}><small>Submodule</small> {module}</summary>{rows}</details> : rows
           })}
-          {diff && !filteredFiles.length && <div className="file-list-empty">{fileSearch ? 'No matching files' : 'No changed files in this diff'}</div>}
+          {diff && !fileGroups.size && <div className="file-list-empty">{fileSearch ? 'No matching files' : 'No changed files in this diff'}</div>}
         </nav>
         <div className="sidebar-bottom"><span className="sidebar-progress"><span style={{ width: `${diff?.files.length ? (reviewed.length / diff.files.length) * 100 : 0}%` }} /></span><small>{reviewed.length} of {diff?.files.length || 0} reviewed</small></div>
       </aside>

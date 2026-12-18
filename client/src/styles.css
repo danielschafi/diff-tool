@@ -72,6 +72,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .file-item-count b, .file-change-count b, .review-totals b { color: #338552; font-weight: 600; }
 .file-item-count em, .file-change-count em, .review-totals em { color: #c1726b; font-weight: 600; font-style: normal; }
 .file-reviewed { color: #2d8a59; }
+.submodule-group { margin: 6px 0; padding-inline-start: 8px; border-inline-start: 2px solid var(--line); }
+.submodule-group summary { cursor: pointer; padding: 6px 2px; overflow-wrap: anywhere; font-size: 13px; }
+.submodule-group summary small { color: var(--muted); }
 .file-list-empty { padding: 30px 12px; color: #94a098; text-align: center; font-size: 12px; }
 .sidebar-bottom { flex: none; border-top: 1px solid #edf0ec; padding: 16px 18px 18px; display: flex; flex-direction: column; gap: 8px; }
 .sidebar-progress { height: 4px; background: #e8ede8; border-radius: 4px; overflow: hidden; }
