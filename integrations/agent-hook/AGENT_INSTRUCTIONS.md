@@ -12,6 +12,8 @@ Run:
 node /path/to/diff-tool/bin/diff-tool.ts turn start --session SESSION_ID --label "Short task name"
 ```
 
+If the agent runs in Herdr Core, use its terminal address from `hc ls` as `SESSION_ID`. Otherwise, omit `--session SESSION_ID`.
+
 Record the returned turn ID. If the hook fails, tell the user that an exact turn diff will be unavailable and continue the task normally.
 
 ## When work is ready to review

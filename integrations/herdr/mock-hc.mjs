@@ -16,7 +16,7 @@ function reply(id, result) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
 }
 function error(id, message) {
-  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message, data: { kind: 'precondition', hint: 'Try when idle' } } }) + '\n');
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32000, message, data: { kind: 'status_mismatch', hint: 'Try when idle' } } }) + '\n');
 }
 lines.on('line', (line) => {
   const request = JSON.parse(line);

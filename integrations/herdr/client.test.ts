@@ -24,7 +24,8 @@ test('sends only to the pinned terminal with an atomic idle precondition', async
   try {
     const result = await client.sendWhenIdle('t1', 'Please explain line 10');
     assert.equal(result.turn, 4);
-    await assert.rejects(client.sendWhenIdle('t2', 'hello'), HerdrRpcError);
+    await assert.rejects(client.sendWhenIdle('t2', 'hello'), (error: unknown) =>
+      error instanceof HerdrRpcError && error.rpc.data?.kind === 'status_mismatch');
   } finally {
     client.close();
   }
