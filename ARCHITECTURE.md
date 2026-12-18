@@ -48,6 +48,7 @@ For a single **Ask now**, create one question ID and send only that question plu
 | --- | --- |
 | `GET /api/bootstrap` | Repository, captured turns, matching Herdr sessions |
 | `GET /api/diff` | Structured worktree, commit, branch, or captured-turn diff |
+| `GET /api/refs?q=` | Bounded, searchable branch, tag, and recent-commit suggestions |
 | `GET /api/notes`, `POST /api/notes` | List and create anchored items |
 | `PATCH /api/notes/:id`, `DELETE /api/notes/:id` | Edit or remove an unsent draft |
 | `POST /api/notes/:id/send`, `POST /api/notes/send-batch` | Deliver one item or a batch, or return a copyable prompt |

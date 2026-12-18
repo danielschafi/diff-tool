@@ -35,6 +35,54 @@ export async function repoInfo(repo: string): Promise<RepoInfo> {
   return { name: basename(repo), path: repo, branch: branch || '(detached)', head };
 }
 
+export interface RefSuggestion {
+  name: string;
+  kind: 'branch' | 'tag' | 'commit';
+  detail?: string;
+}
+
+/** Bounded choices for the comparison picker. Arbitrary Git refs still work in /api/diff. */
+export async function listRefSuggestions(repo: string, query = ''): Promise<RefSuggestion[]> {
+  const needle = query.trim().toLocaleLowerCase();
+  const matches = (item: RefSuggestion) =>
+    !needle || `${item.name}\n${item.detail || ''}`.toLocaleLowerCase().includes(needle);
+
+  const [rawRefs, rawCommits] = await Promise.all([
+    git(repo, [
+      'for-each-ref', '--sort=-committerdate', '--count=2000',
+      '--format=%(refname)%00%(refname:short)%00%(subject)',
+      'refs/heads', 'refs/remotes', 'refs/tags',
+    ]),
+    tryGit(repo, ['log', '--all', '-8', '--pretty=format:%h%x00%s']),
+  ]);
+
+  const branches: RefSuggestion[] = [];
+  const tags: RefSuggestion[] = [];
+  for (const row of rawRefs.split('\n')) {
+    if (!row) continue;
+    const [fullName, name, subject] = row.split('\0');
+    if (!fullName || !name || fullName.endsWith('/HEAD')) continue;
+    if (fullName.startsWith('refs/heads/')) {
+      const item = { name, kind: 'branch' as const, detail: `Local branch${subject ? ` · ${subject}` : ''}` };
+      if (matches(item) && branches.length < 32) branches.push(item);
+    } else if (fullName.startsWith('refs/remotes/')) {
+      const item = { name, kind: 'branch' as const, detail: `Remote branch${subject ? ` · ${subject}` : ''}` };
+      if (matches(item) && branches.length < 32) branches.push(item);
+    } else if (fullName.startsWith('refs/tags/')) {
+      const item = { name, kind: 'tag' as const, detail: subject || 'Tag' };
+      if (matches(item) && tags.length < 10) tags.push(item);
+    }
+  }
+
+  const commits = (rawCommits || '').split('\n').flatMap((row) => {
+    const [name, detail] = row.split('\0');
+    if (!name) return [];
+    const item: RefSuggestion = { name, kind: 'commit', detail: detail || undefined };
+    return matches(item) ? [item] : [];
+  }).slice(0, 8);
+  return [...branches, ...tags, ...commits].slice(0, 50);
+}
+
 export async function emptyTree(repo: string): Promise<string> {
   return git(repo, ['hash-object', '-w', '-t', 'tree', '/dev/null']);
 }

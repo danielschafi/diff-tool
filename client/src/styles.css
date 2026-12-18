@@ -85,12 +85,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .toolbar-button:hover { background: #f2f5f1; color: #36664f; }
 .updated-button.has-update { background: #e9f4eb; color: #2e7755; }
 .scope-select, .compare-form { display: flex; align-items: center; gap: 9px; min-width: 0; }
-.scope-select > span, .compare-form label > span { color: #99a69e; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.scope-select > span, .compare-field > span { color: #99a69e; font-size: 11px; font-weight: 600; white-space: nowrap; }
 .scope-select select, .compare-form input { max-width: 210px; height: 28px; background: #f8faf8; border: 1px solid #e7ede8; border-radius: 6px; color: #45574b; padding: 0 9px; font-size: 11px; font-weight: 610; }
 .scope-select select { min-width: 153px; }
-.compare-form label { display: flex; align-items: center; gap: 8px; }
-.compare-form input { width: 117px; font-family: var(--code); }
+.compare-field { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.compare-form input { width: 143px; padding-right: 27px; font-family: var(--code); }
 .compare-form input::placeholder { color: #aab5ad; }
+.ref-picker { position: relative; min-width: 0; }
+.ref-picker-toggle { position: absolute; right: 3px; top: 3px; width: 22px; height: 22px; border: 0; border-radius: 4px; display: grid; place-items: center; background: transparent; color: #8a9a8d; }
+.ref-picker-toggle:hover { background: #e8f1e9; color: #2d7655; }
+.ref-picker-menu { position: absolute; top: calc(100% + 7px); left: 0; width: min(310px, calc(100vw - 25px)); max-height: 340px; overflow: auto; z-index: 12; border: 1px solid #dce8de; border-radius: 10px; background: #fff; box-shadow: 0 14px 40px #1d3c2926; padding: 6px; scrollbar-width: thin; }
+.ref-picker-caption { padding: 8px 9px 5px; color: #91a296; font-size: 9px; font-weight: 750; letter-spacing: .12em; }
+.ref-picker-option { width: 100%; border: 0; border-radius: 6px; background: transparent; padding: 8px 9px; display: flex; align-items: center; gap: 8px; text-align: left; color: #344c3d; }
+.ref-picker-option:hover, .ref-picker-option.is-active { background: #edf5ed; }
+.ref-picker-option > span { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.ref-picker-option strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--code); font-size: 11px; font-weight: 670; }
+.ref-picker-option small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #87978b; font-size: 10px; }
+.ref-picker-option em { flex: none; color: #83a08a; font-size: 9px; font-style: normal; }
+.ref-picker-empty, .ref-picker-hint { padding: 9px; color: #93a096; font-size: 10px; line-height: 1.45; }
+.ref-picker-hint { margin-top: 3px; border-top: 1px solid #edf1ec; }
 .compare-go { height: 27px; width: 27px; border: 1px solid #dfebe2; border-radius: 6px; display: grid; place-items: center; background: #eff7f0; color: #3c8160; }
 .compare-go:hover { background: #e1f1e4; }
 .view-switch { height: 27px; display: flex; align-items: center; gap: 1px; padding: 2px; border: 1px solid #e7ebe7; background: #f3f5f2; border-radius: 7px; }
@@ -280,8 +293,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   .source-tabs button { font-size: 10px; }
   .toolbar-button span { display: none; }
   .compare-form { flex-wrap: wrap; }
-  .compare-form label { gap: 5px; }
-  .compare-form input { width: 90px; }
+  .compare-field { gap: 5px; }
+  .compare-form input { width: 110px; }
   .view-switch { margin-left: auto; }
   .review-intro { padding: 25px 3px 22px; }
   .review-totals { display: none; }

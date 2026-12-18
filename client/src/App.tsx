@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, type Anchor, type Bootstrap, type DiffFile, type DiffHunk, type DiffLine, type DiffResponse, type Note, type NoteMode, type Source } from './api'
+import { RefPicker } from './RefPicker'
 
 type ViewMode = 'file' | 'stream'
 type Layout = 'unified' | 'split'
@@ -387,6 +388,10 @@ export default function App() {
     setDiff(null)
     setNotes([])
     setUpdated(false)
+    setTargetInput('')
+    setBaseInput('')
+    setTarget('')
+    setBase('')
     if (next === 'turn' && !readyTurns.some((turn) => turn.id === turnId)) setTurnId(readyTurns[0].id)
   }
 
@@ -470,9 +475,7 @@ export default function App() {
     setNotes([])
   }
 
-  async function applyComparison() {
-    const nextTarget = targetInput.trim()
-    const nextBase = baseInput.trim()
+  async function applyComparison(nextTarget = targetInput.trim(), nextBase = baseInput.trim()) {
     if (saving) return
     if (nextTarget === target && nextBase === base) { void loadDiff(); return }
     if (!(await stashComposer())) return
@@ -653,8 +656,8 @@ export default function App() {
           </div>
           <div className="toolbar-row toolbar-subrow">
             {source === 'turn' ? <div className="scope-select"><span>Reviewing</span><select value={turnId} onChange={(e) => { void selectTurn(e.target.value) }} aria-label="Agent turn">{readyTurns.map((turn, index) => <option key={turn.id} value={turn.id}>{turn.label || `Turn ${index + 1}`}{turn.sessionId === 'local' ? ' · Local capture' : ''}</option>)}</select></div> : <form className="compare-form" onSubmit={(e) => { e.preventDefault(); void applyComparison() }}>
-              {source !== 'worktree' && <label><span>{source === 'commit' ? 'Commit' : 'Branch'}</span><input value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder={source === 'commit' ? 'HEAD' : bootstrap?.repo.branch || 'current'} /></label>}
-              <label><span>Compare to</span><input value={baseInput} onChange={(e) => setBaseInput(e.target.value)} placeholder={source === 'worktree' ? 'HEAD' : source === 'commit' ? 'Parent' : 'Merge base'} /></label>
+              {source !== 'worktree' && <div className="compare-field"><span>{source === 'commit' ? 'Commit' : 'Branch'}</span><RefPicker source={source} role="target" value={targetInput} onChange={setTargetInput} onSelect={(value) => { void applyComparison(value, baseInput.trim()) }} placeholder={source === 'commit' ? 'HEAD' : bootstrap?.repo.branch || 'current'} /></div>}
+              <div className="compare-field"><span>Compare to</span><RefPicker source={source} role="base" value={baseInput} onChange={setBaseInput} onSelect={(value) => { void applyComparison(targetInput.trim(), value) }} placeholder={source === 'worktree' ? 'HEAD' : source === 'commit' ? 'Parent' : 'Merge base'} /></div>
               <button className="compare-go" type="submit" title="Apply comparison"><Icon name="arrow" size={16} /></button>
             </form>}
             <div className="toolbar-spacer" />

@@ -45,6 +45,8 @@ If `hc` is installed on the same host, Diff Tool discovers Herdr sessions in the
 - **Branch:** a branch against the merge base with a chosen base branch or another ref.
 - **Agent turn:** captured before and after states. Exact turn review requires `turn start` before the work. If it was missed, review the current worktree instead.
 
+For worktree, commit, and branch comparisons, open either ref field to choose a useful default or search local and remote branches, tags, and recent commits. You can also enter any Git ref or commit hash directly.
+
 Pull requests and opening files in an editor are deferred. The current build also leaves isolated reviewer agents, question follow-ups, syntax highlighting, and lazy loading of very large diffs for later. The [product spec](PRODUCT_SPEC.md) records the desired behavior, and the [architecture](ARCHITECTURE.md) explains the design and integration boundaries.
 
 ## Check the build
