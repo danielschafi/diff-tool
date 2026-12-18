@@ -1,0 +1,71 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { getDiff, parsePatch } from './git.js';
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+async function fixture() {
+  const dir = await mkdtemp(join(tmpdir(), 'diff-tool-git-test-'));
+  git(dir, 'init', '-b', 'main');
+  git(dir, 'config', 'user.name', 'Diff Tool Test');
+  git(dir, 'config', 'user.email', 'test@example.invalid');
+  return dir;
+}
+
+test('worktree diff includes staged, unstaged, and untracked content without changing the index', async () => {
+  const dir = await fixture();
+  try {
+    await writeFile(join(dir, 'tracked.txt'), 'before\n');
+    git(dir, 'add', 'tracked.txt');
+    git(dir, 'commit', '-m', 'base');
+    await writeFile(join(dir, 'tracked.txt'), 'after\n');
+    await writeFile(join(dir, 'staged.txt'), 'staged\n');
+    git(dir, 'add', 'staged.txt');
+    await writeFile(join(dir, 'new file.txt'), 'untracked\n');
+    const beforeIndex = git(dir, 'diff', '--cached', '--name-only');
+
+    const diff = await getDiff(dir, { source: 'worktree' });
+    assert.deepEqual(diff.files.map(f => f.newPath).sort(), ['new file.txt', 'staged.txt', 'tracked.txt']);
+    assert.equal(diff.files.find(f => f.newPath === 'tracked.txt')?.hunks[0].lines.some(l => l.type === 'add' && l.text === 'after'), true);
+    assert.equal(diff.files.find(f => f.newPath === 'new file.txt')?.status, 'added');
+    assert.equal(git(dir, 'diff', '--cached', '--name-only'), beforeIndex);
+    assert.equal(diff.id, (await getDiff(dir, { source: 'worktree' })).id);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('commit diff uses parent by default and accepts an explicit base', async () => {
+  const dir = await fixture();
+  try {
+    await writeFile(join(dir, 'file.ts'), 'one\n');
+    git(dir, 'add', '.'); git(dir, 'commit', '-m', 'one');
+    const first = git(dir, 'rev-parse', 'HEAD');
+    await writeFile(join(dir, 'file.ts'), 'two\n');
+    git(dir, 'add', '.'); git(dir, 'commit', '-m', 'two');
+    const latest = git(dir, 'rev-parse', 'HEAD');
+    const diff = await getDiff(dir, { source: 'commit', target: latest });
+    assert.equal(diff.base, first);
+    assert.equal(diff.summary.files, 1);
+    assert.equal(diff.files[0].hunks[0].lines.some(l => l.type === 'add' && l.text === 'two'), true);
+    assert.equal((await getDiff(dir, { source: 'commit', target: latest, base: first })).summary.files, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('parser handles renamed files and numbered hunk lines', () => {
+  const files = parsePatch(`diff --git a/old.ts b/new.ts\n${'similarity index 70%'}\nrename from old.ts\nrename to new.ts\n--- a/old.ts\n+++ b/new.ts\n@@ -2,2 +2,2 @@\n old\n-before\n+after\n`);
+  assert.equal(files[0].status, 'renamed');
+  assert.equal(files[0].oldPath, 'old.ts');
+  assert.equal(files[0].newPath, 'new.ts');
+  assert.deepEqual(files[0].hunks[0].lines.map(l => [l.type, l.oldLine, l.newLine]), [
+    ['context', 2, 2], ['delete', 3, null], ['add', null, 3],
+  ]);
+});
