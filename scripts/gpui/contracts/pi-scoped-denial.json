@@ -1,0 +1,231 @@
+{
+  "name": "pi-scoped-denial",
+  "description": "Pi session connection, review-scoped note creation and denial of unscoped or foreign-session access.",
+  "steps": [
+    {
+      "name": "connect-pi",
+      "request": {
+        "method": "POST",
+        "path": "/api/pi/connect",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-agent": "$PI_SECRET"
+        },
+        "body": {
+          "session": "$PI_SESSION"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "browser": "$PI_BROWSER"
+        }
+      }
+    },
+    {
+      "name": "deny-pi-note-without-review",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Fix greeting.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          },
+          "sessionId": "$PI_SESSION"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Open /diff-tool again in your Pi session"
+        }
+      }
+    },
+    {
+      "name": "create-scoped-pi-note",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$PI_BROWSER"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Fix greeting.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          },
+          "sessionId": "$PI_SESSION"
+        }
+      },
+      "capture": {
+        "PI_NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$PI_NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Fix greeting.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": "$PI_SESSION",
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "list-without-pi-review",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": []
+        }
+      }
+    },
+    {
+      "name": "list-with-wrong-pi-review",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": []
+        }
+      }
+    },
+    {
+      "name": "deny-foreign-pi-session",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$PI_BROWSER"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Fix greeting elsewhere.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          },
+          "sessionId": "$OTHER_PI_SESSION"
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Open /diff-tool again in your Pi session"
+        }
+      }
+    },
+    {
+      "name": "list-with-pi-review",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$PI_BROWSER"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$PI_NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "change",
+              "body": "Fix greeting.",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "newLine": 2,
+                "side": "new",
+                "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+                "originalText": "  return `Hello, ${name.trim()}.`;"
+              },
+              "sessionId": "$PI_SESSION",
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

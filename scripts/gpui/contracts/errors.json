@@ -1,0 +1,153 @@
+{
+  "name": "errors",
+  "description": "Representative validation, authentication, origin and missing-note error responses.",
+  "steps": [
+    {
+      "name": "unknown-diff-source",
+      "request": {
+        "method": "GET",
+        "path": "/api/diff?source=unknown",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Unknown diff source"
+        }
+      }
+    },
+    {
+      "name": "refs-query-too-long",
+      "request": {
+        "method": "GET",
+        "path": "/api/refs?q=$LONG_QUERY",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Search must be at most 120 characters"
+        }
+      }
+    },
+    {
+      "name": "invalid-note-body",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "reviewId, mode, body and anchor.path are required"
+        }
+      }
+    },
+    {
+      "name": "missing-token",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Trim the name before formatting.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Invalid Diff Tool token"
+        }
+      }
+    },
+    {
+      "name": "cross-origin-note",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "origin": "http://evil.example"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Trim the name before formatting.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          }
+        }
+      },
+      "response": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Cross-origin mutations are not allowed"
+        }
+      }
+    },
+    {
+      "name": "unknown-note-send",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes/00000000-0000-4000-8000-000000000000/send",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {}
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Note not found"
+        }
+      }
+    }
+  ]
+}
