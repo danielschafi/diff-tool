@@ -34,7 +34,7 @@ Pinned Rust 1.100.1, GPUI 0.3.0, GPUI Kit 1.0.0. The Mac build uses runtime Meta
 
 ## Not done / next actions
 
-1. **Check PR #2 CI.** Baseline jobs pass quickly; native macOS/Windows jobs take minutes (cold Cargo cache) and were still running at last check. Do not infer a Windows pass from macOS.
+1. **CI at `6d20cc5`: all four jobs pass**, including native Windows (19m — cold Cargo cache; new pushes cancel in-progress runs via the concurrency group, so let a run finish before judging it).
 2. **Stage C (drafts):** inline composer exists only in benchmark mode. Wire real note create/list/edit/delete against `/api/notes` behind the C gates in the plan (preview versions, stale-send rejection on Node first). File-by-file view mode (vs continuous scroll) is also still open. Keep sends (stage D) out until drafts round-trip with the browser.
 3. **Stage A gates still open:** VoiceOver + Narrator manual checks, foreground 60 Hz scroll timing on both platforms, launch on a second machine per OS. Timing limits are recorded in [native README](../../native/README.md).
 4. **Stage C–E not started.** The composer in the window is still the benchmark-mode local-only widget; real drafts, delivery, Pi/Herdr send and the Rust service remain future stages per the plan.
