@@ -4,24 +4,26 @@ mod keys;
 mod screenshots;
 mod stream;
 
-use composer::Composer;
+use composer::{Composer, ComposerEvent, Mode as ComposerMode};
 use diff_tool_native::{
     api::{Connection, SelectedSession},
     highlight::{self, Highlights},
+    notes_ui::{self, NoteCardProps, NoteLayout},
     paint,
+    review::draft::{DraftError, DraftModel, SaveOutcome, SaveState},
     rows::{self, Row},
     selection::{self, Position, Selection},
     state::{self, UiState},
     wire::{
-        AnchorSide, BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn,
-        TurnStatus, Worktree,
+        AnchorSide, BootstrapResponse, CreateNoteRequest, DiffResponse, DiffSource, Note, NoteMode,
+        NoteStatus, RefKind, RefSuggestion, Turn, TurnStatus, UpdateNoteRequest, Worktree,
     },
 };
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
-    ListAlignment, ListOffset, ListState, ParentElement, Render, Styled, Task, Window,
-    WindowBounds, WindowOptions, div, list, prelude::*, px, size,
+    ListAlignment, ListOffset, ListState, ParentElement, Render, Styled, Subscription, Task,
+    Window, WindowBounds, WindowOptions, div, list, prelude::*, px, size,
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Sizable as _, ThemeStyled as _,
@@ -152,6 +154,44 @@ enum Phase {
     Failed(String),
 }
 
+#[derive(Clone)]
+enum ComposerAnchorTarget {
+    Position(Position),
+    DetachedNote(String),
+}
+
+struct EditingDraft {
+    id: String,
+    original_body: String,
+    original_mode: NoteMode,
+}
+
+struct ComposerSession {
+    entity: Entity<Composer>,
+    _subscription: Subscription,
+    target: ComposerAnchorTarget,
+    editing: Option<EditingDraft>,
+}
+
+enum PendingDraftAction {
+    SwitchTo {
+        source: DiffSource,
+        target: Option<String>,
+        base: Option<String>,
+        turn_id: Option<String>,
+        dark: bool,
+    },
+    SwitchWorktree {
+        worktree: Option<String>,
+        dark: bool,
+    },
+    OpenNew {
+        selection: Selection,
+        target_pos: Position,
+    },
+    EditNote(Box<Note>),
+}
+
 struct Review {
     bench: Option<BenchState>,
     link: Entity<InputState>,
@@ -191,6 +231,16 @@ struct Review {
     file_query: String,
     selected_session: SelectedSession,
     pending_session: Option<SelectedSession>,
+    notes: Vec<Note>,
+    notes_generation: u64,
+    notes_task: Option<Task<()>>,
+    notes_error: Option<String>,
+    notes_notice: Option<String>,
+    note_action_busy: Option<String>,
+    draft_model: DraftModel,
+    composer: Option<ComposerSession>,
+    pending_action: Option<PendingDraftAction>,
+    pending_focus_composer: bool,
     store: UiState,
     state_file: Option<PathBuf>,
     state_warning: Option<&'static str>,
@@ -422,6 +472,16 @@ impl Review {
             file_query: String::new(),
             selected_session: SelectedSession::Unselected,
             pending_session: None,
+            notes: Vec::new(),
+            notes_generation: 0,
+            notes_task: None,
+            notes_error: None,
+            notes_notice: None,
+            note_action_busy: None,
+            draft_model: DraftModel::default(),
+            composer: None,
+            pending_action: None,
+            pending_focus_composer: false,
             store,
             state_file,
             state_warning,
@@ -446,6 +506,7 @@ impl Review {
         self.switch_error = None;
         self.reset_worktrees();
         self.reset_refs();
+        self.reset_notes_and_draft();
         self.selected_session = SelectedSession::Unselected;
         self.pending_session = None;
         self.phase = Phase::Loading;
@@ -501,6 +562,7 @@ impl Review {
                         let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
                         let files = file_map.len();
                         let reviewed = view.store.reviewed.get(&key).cloned().unwrap_or_default();
+                        let review_id = diff.id.clone();
                         view.selection = None;
                         view.keyboard_cursor = None;
                         view.pending_focus_diff = true;
@@ -521,6 +583,7 @@ impl Review {
                         if !matches_layout {
                             view.schedule_rows_index(ScrollAfterIndex::None, cx);
                         }
+                        view.load_notes(review_id, cx);
                     }
                     Err(message) => view.phase = Phase::Failed(message),
                 }
@@ -538,6 +601,33 @@ impl Review {
         dark: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.connection.is_none() || self.switching {
+            return;
+        }
+        if !self.guard_dirty_before_action(
+            PendingDraftAction::SwitchTo {
+                source,
+                target: target.clone(),
+                base: base.clone(),
+                turn_id: turn_id.clone(),
+                dark,
+            },
+            cx,
+        ) {
+            return;
+        }
+        self.perform_switch_to(source, target, base, turn_id, dark, cx);
+    }
+
+    fn perform_switch_to(
+        &mut self,
+        source: DiffSource,
+        target: Option<String>,
+        base: Option<String>,
+        turn_id: Option<String>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -546,6 +636,8 @@ impl Review {
         }
         self.generation += 1;
         let generation = self.generation;
+        self.notes_generation += 1;
+        self.notes_task = None;
         self.switching = true;
         self.switch_error = None;
         let split = self.split;
@@ -634,6 +726,7 @@ impl Review {
         self.layout_task = None;
         self.selection = None;
         self.keyboard_cursor = None;
+        self.reset_notes_and_draft();
         let previous_id = self
             .loaded
             .as_ref()
@@ -676,9 +769,11 @@ impl Review {
             loaded.diff = Arc::new(diff);
             loaded.highlights = Rc::new(highlights);
             loaded.anchor_side = None;
+            let review_id = loaded.diff.id.clone();
             if needs_reindex {
                 self.schedule_rows_index(ScrollAfterIndex::None, cx);
             }
+            self.load_notes(review_id, cx);
         }
     }
 
@@ -725,6 +820,27 @@ impl Review {
     }
 
     fn switch_worktree(&mut self, worktree: Option<String>, dark: bool, cx: &mut Context<Self>) {
+        if self.connection.is_none() || self.switching {
+            return;
+        }
+        if !self.guard_dirty_before_action(
+            PendingDraftAction::SwitchWorktree {
+                worktree: worktree.clone(),
+                dark,
+            },
+            cx,
+        ) {
+            return;
+        }
+        self.perform_switch_worktree(worktree, dark, cx);
+    }
+
+    fn perform_switch_worktree(
+        &mut self,
+        worktree: Option<String>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(connection) = self.connection.clone() else {
             return;
         };
@@ -733,6 +849,8 @@ impl Review {
         }
         self.generation += 1;
         let generation = self.generation;
+        self.notes_generation += 1;
+        self.notes_task = None;
         self.switching = true;
         self.switch_error = None;
         let split = self.split;
@@ -819,6 +937,7 @@ impl Review {
             }
         } else {
             self.selected_session = session;
+            self.sync_composer_target(cx);
             cx.notify();
         }
     }
@@ -830,28 +949,25 @@ impl Review {
         connection.session_timeline(&loaded.bootstrap, self.selected_session.scope())
     }
 
-    /// One session picker body, driven through the owning entity so it can
-    /// render inside a popover as well as inline.
+    /// One session/target picker body, driven through the owning entity so it
+    /// can render inside a popover as well as inline.
     fn timeline_element(
         &self,
         loaded: &Loaded,
         entity: &Entity<Self>,
         cx: &App,
     ) -> Option<gpui::AnyElement> {
-        if self.on_linked_worktree(loaded) {
-            return None;
-        }
         let connection = self.connection.as_ref()?;
         let theme = cx.theme().clone();
         let bootstrap = &loaded.bootstrap;
         let sessions = connection.sessions(bootstrap);
-        let timeline = self.timeline_turns(loaded);
+        let linked = self.on_linked_worktree(loaded);
 
         let mut session_row = div().flex().flex_wrap().items_center().gap_1().child(
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child("Sessions:"),
+                .child("Target:"),
         );
         if sessions.len() > 1 {
             let choice = SelectedSession::Unselected;
@@ -859,9 +975,9 @@ impl Review {
             session_row = session_row.child(
                 Button::new("session-none")
                     .label(if active {
-                        "Select session · Active"
+                        "Select agent session · Active"
                     } else {
-                        "Select session"
+                        "Select agent session"
                     })
                     .disabled(self.switching || active)
                     .on_click({
@@ -904,9 +1020,9 @@ impl Review {
         session_row = session_row.child(
             Button::new("session-local")
                 .label(if local_active {
-                    "Local captures · Active"
+                    "Copy prompt manually · Active"
                 } else {
-                    "Local captures"
+                    "Copy prompt manually"
                 })
                 .disabled(self.switching || local_active)
                 .on_click({
@@ -920,66 +1036,64 @@ impl Review {
                 }),
         );
 
-        let mut timeline_row = div().flex().flex_wrap().items_center().gap_1().child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Turns:"),
-        );
-        let mut has_ready = false;
-        for turn in &timeline {
-            let label = timeline_turn_label(turn);
-            if turn.status == TurnStatus::Ready {
-                has_ready = true;
-                let turn_id = turn.id.clone();
-                timeline_row = timeline_row.child(
-                    Button::new(format!("turn-{turn_id}"))
-                        .label(label)
-                        .disabled(self.switching)
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, window, cx| {
-                                let dark = is_dark(window.appearance());
-                                entity.update(cx, |this, cx| {
-                                    this.switch_to(
-                                        DiffSource::Turn,
-                                        None,
-                                        None,
-                                        Some(turn_id.clone()),
-                                        dark,
-                                        cx,
-                                    );
-                                });
-                            }
-                        }),
-                );
-            } else {
+        let mut container = div().flex().flex_col().gap_1().child(session_row);
+
+        if !linked {
+            let timeline = self.timeline_turns(loaded);
+            let mut timeline_row = div().flex().flex_wrap().items_center().gap_1().child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Turns:"),
+            );
+            let mut has_ready = false;
+            for turn in &timeline {
+                let label = timeline_turn_label(turn);
+                if turn.status == TurnStatus::Ready {
+                    has_ready = true;
+                    let turn_id = turn.id.clone();
+                    timeline_row = timeline_row.child(
+                        Button::new(format!("turn-{turn_id}"))
+                            .label(label)
+                            .disabled(self.switching)
+                            .on_click({
+                                let entity = entity.clone();
+                                move |_, window, cx| {
+                                    let dark = is_dark(window.appearance());
+                                    entity.update(cx, |this, cx| {
+                                        this.switch_to(
+                                            DiffSource::Turn,
+                                            None,
+                                            None,
+                                            Some(turn_id.clone()),
+                                            dark,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    );
+                } else {
+                    timeline_row = timeline_row.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{label} (capturing)")),
+                    );
+                }
+            }
+            if !has_ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
                 timeline_row = timeline_row.child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(format!("{label} (capturing)")),
+                        .child(message),
                 );
             }
-        }
-        if !has_ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
-            timeline_row = timeline_row.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(message),
-            );
+            container = container.child(timeline_row);
         }
 
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(session_row)
-                .child(timeline_row)
-                .into_any_element(),
-        )
+        Some(container.into_any_element())
     }
 
     /// Apply the comparison chosen in the target and base inputs.
@@ -1102,6 +1216,7 @@ impl Review {
         self.switch_error = None;
         self.reset_worktrees();
         self.reset_refs();
+        self.reset_notes_and_draft();
         self.selected_session = SelectedSession::Unselected;
         self.pending_session = None;
         self.reset_comparison(window, cx);
@@ -1152,7 +1267,9 @@ impl Review {
                 let Some(loaded) = &mut view.loaded else {
                     return;
                 };
-                loaded.list.reset(new_rows.len());
+                let layout = notes_ui::place_notes(&view.notes, &loaded.diff.files, &new_rows);
+                let count = new_rows.len() + usize::from(!layout.detached.is_empty());
+                loaded.list.reset(count);
                 match scroll {
                     ScrollAfterIndex::PreserveAnchor {
                         anchor,
@@ -1354,8 +1471,8 @@ impl Review {
         self.file_filter.read(cx).focus_handle(cx).focus(window, cx);
     }
 
-    /// Escape returns focus from the file filter, or clears the selection in
-    /// the diff view. Other controls keep their own escape behavior.
+    /// Escape returns focus from the file filter, cancels the inline composer,
+    /// or clears the selection in the diff view.
     fn on_return_to_diff(
         &mut self,
         _: &keys::ReturnToDiff,
@@ -1374,12 +1491,983 @@ impl Review {
             self.diff_focus.focus(window, cx);
             return;
         }
+        if let Some(composer) = &self.composer
+            && composer.entity.read(cx).has_focus(window, cx)
+        {
+            if composer.entity.read(cx).confirm_discard() {
+                let entity = composer.entity.clone();
+                entity.update(cx, |c, cx| {
+                    c.set_confirm_discard(false, cx);
+                    c.focus_input(window, cx);
+                });
+                self.pending_action = None;
+                self.remeasure_composer_row();
+                cx.notify();
+            } else {
+                self.cancel_composer(window, cx);
+            }
+            return;
+        }
         if !self.diff_focus.is_focused(window) {
             return;
         }
         if self.selection.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn on_open_composer(
+        &mut self,
+        _: &keys::OpenComposer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Loaded || self.composer.is_some() {
+            return;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let diff = loaded.diff.clone();
+        let selection = if let Some(selection) = self.selection {
+            selection
+        } else if let Some(cursor) = self.keyboard_cursor {
+            Selection::single(cursor)
+        } else if let Some(cursor) = self.cursor_base(&diff, loaded, 1) {
+            self.keyboard_cursor = Some(cursor);
+            Selection::single(cursor)
+        } else {
+            return;
+        };
+        let target_pos = Position {
+            line: selection.anchor().line.max(selection.focus().line),
+            ..selection.anchor()
+        };
+        self.open_composer_for_selection(selection, target_pos, window, cx);
+    }
+
+    fn on_comment_click(
+        &mut self,
+        position: Position,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.loaded.as_ref().map(|loaded| loaded.diff.clone()) else {
+            return;
+        };
+        let Some(position) = Position::for_line(
+            &diff,
+            position.file,
+            position.hunk,
+            position.line,
+            position.side,
+        ) else {
+            return;
+        };
+        let selection = if extend {
+            match self.selection {
+                Some(current) => current
+                    .extend(position)
+                    .filter(|sel| sel.anchor_to(&diff).is_some())
+                    .unwrap_or_else(|| Selection::single(position)),
+                None => Selection::single(position),
+            }
+        } else if let Some(current) = self.selection
+            && current.contains(position)
+        {
+            current
+        } else {
+            Selection::single(position)
+        };
+        self.selection = Some(selection);
+        self.keyboard_cursor = Some(position);
+        let target_pos = Position {
+            line: selection.anchor().line.max(selection.focus().line),
+            ..selection.anchor()
+        };
+        self.open_composer_for_selection(selection, target_pos, window, cx);
+    }
+
+    fn is_ambiguous_transport_error(message: &str) -> bool {
+        message.contains("timed out")
+            || message.contains("Could not reach")
+            || message.contains("Could not read")
+            || message.contains("invalid response")
+    }
+
+    fn reset_notes_and_draft(&mut self) {
+        self.notes_generation += 1;
+        self.notes_task = None;
+        self.notes.clear();
+        self.notes_error = None;
+        self.notes_notice = None;
+        self.note_action_busy = None;
+        self.composer = None;
+        self.pending_action = None;
+        self.pending_focus_composer = false;
+        self.draft_model = DraftModel::default();
+    }
+
+    fn target_session_id(&self) -> Option<String> {
+        match &self.selected_session {
+            SelectedSession::Session(id) => Some(id.clone()),
+            SelectedSession::Manual | SelectedSession::Unselected => None,
+        }
+    }
+
+    fn target_required(&self) -> bool {
+        let (Some(connection), Some(loaded)) = (&self.connection, &self.loaded) else {
+            return false;
+        };
+        self.selected_session == SelectedSession::Unselected
+            && connection.sessions(&loaded.bootstrap).len() > 1
+    }
+
+    fn target_hint_text(&self) -> String {
+        let (Some(connection), Some(loaded)) = (&self.connection, &self.loaded) else {
+            return "Target: Copy prompt manually".to_string();
+        };
+        match &self.selected_session {
+            SelectedSession::Session(id) => {
+                let name = connection
+                    .sessions(&loaded.bootstrap)
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .and_then(|s| s.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                format!("Target: {name}")
+            }
+            SelectedSession::Manual => "Target: Copy prompt manually".to_string(),
+            SelectedSession::Unselected => {
+                if connection.sessions(&loaded.bootstrap).len() > 1 {
+                    "Choose an agent session".to_string()
+                } else {
+                    "Target: Copy prompt manually".to_string()
+                }
+            }
+        }
+    }
+
+    fn sync_composer_target(&self, cx: &mut Context<Self>) {
+        let Some(session) = &self.composer else {
+            return;
+        };
+        let hint = self.target_hint_text();
+        let required = self.target_required();
+        session.entity.update(cx, |composer, cx| {
+            composer.set_target_hint(Some(hint), cx);
+            if !required
+                && composer.error()
+                    == Some("Choose an agent session or Copy prompt manually above to save.")
+            {
+                composer.set_error(None, cx);
+            }
+        });
+    }
+
+    fn composer_is_dirty(&self, cx: &App) -> bool {
+        if let Some(session) = &self.composer
+            && let Some(editing) = &session.editing
+        {
+            let current = session.entity.read(cx);
+            return current.text(cx) != editing.original_body
+                || current.note_mode() != editing.original_mode;
+        }
+        self.draft_model.is_dirty()
+    }
+
+    fn composer_is_busy(&self, cx: &App) -> bool {
+        self.composer
+            .as_ref()
+            .is_some_and(|s| s.entity.read(cx).saving())
+            || matches!(
+                self.draft_model.save_state(),
+                SaveState::Pending(_) | SaveState::Ambiguous(_)
+            )
+    }
+
+    fn composer_row_index(&self) -> Option<usize> {
+        let loaded = self.loaded.as_ref()?;
+        let session = self.composer.as_ref()?;
+        match &session.target {
+            ComposerAnchorTarget::Position(pos) => row_for_position(&loaded.rows, *pos),
+            ComposerAnchorTarget::DetachedNote(_) => None,
+        }
+    }
+
+    fn remeasure_composer_row(&self) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        if let Some(ix) = self.composer_row_index() {
+            loaded.list.remeasure_items(ix..ix + 1);
+        } else if !loaded.rows.is_empty() && loaded.list.item_count() > loaded.rows.len() {
+            let n = loaded.rows.len();
+            loaded.list.remeasure_items(n..n + 1);
+        }
+    }
+
+    fn sync_list_for_notes(&mut self) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let rows_len = loaded.rows.len();
+        let layout = notes_ui::place_notes(&self.notes, &loaded.diff.files, &loaded.rows);
+        let has_detached = !layout.detached.is_empty();
+        let current_count = loaded.list.item_count();
+        if has_detached && current_count == rows_len {
+            loaded.list.splice(rows_len..rows_len, 1);
+        } else if !has_detached && current_count > rows_len {
+            loaded.list.splice(rows_len..current_count, 0);
+        }
+        if rows_len > 0 {
+            loaded.list.remeasure_items(0..rows_len);
+        }
+        if has_detached && loaded.list.item_count() > rows_len {
+            loaded.list.remeasure_items(rows_len..rows_len + 1);
+        }
+    }
+
+    fn load_notes(&mut self, review_id: String, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        self.notes_generation += 1;
+        let notes_gen = self.notes_generation;
+        let load_gen = self.generation;
+        self.notes_error = None;
+        self.notes_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.notes(&review_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.notes_generation != notes_gen {
+                    return;
+                }
+                view.notes_task = None;
+                match result {
+                    Ok(notes) => {
+                        view.notes = notes;
+                        view.notes_error = None;
+                        view.sync_list_for_notes();
+                    }
+                    Err(err) => {
+                        view.notes_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn show_discard_confirmation(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &self.composer {
+            session.entity.update(cx, |composer, cx| {
+                composer.set_confirm_discard(true, cx);
+            });
+            self.remeasure_composer_row();
+            if let (Some(loaded), Some(ix)) = (self.loaded.as_ref(), self.composer_row_index()) {
+                loaded.list.scroll_to_reveal_item(ix);
+            }
+            cx.notify();
+        }
+    }
+
+    fn reveal_existing_composer_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        if let Some(session) = &self.composer {
+            session.entity.update(cx, |composer, cx| {
+                composer.set_error(Some(message.to_string()), cx);
+            });
+            self.remeasure_composer_row();
+            if let (Some(loaded), Some(ix)) = (self.loaded.as_ref(), self.composer_row_index()) {
+                loaded.list.scroll_to_reveal_item(ix);
+            }
+            cx.notify();
+        }
+    }
+
+    fn guard_dirty_before_action(
+        &mut self,
+        pending: PendingDraftAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.composer_is_busy(cx) {
+            self.reveal_existing_composer_error(
+                "Finish or reload the pending note save before leaving this draft.",
+                cx,
+            );
+            return false;
+        }
+        if self.composer_is_dirty(cx) {
+            self.pending_action = Some(pending);
+            self.show_discard_confirmation(cx);
+            return false;
+        }
+        true
+    }
+
+    fn close_composer_internal(&mut self, cx: &mut Context<Self>) {
+        let prev_row = self.composer_row_index();
+        self.composer = None;
+        self.pending_action = None;
+        self.pending_focus_composer = false;
+        if let Some(loaded) = &self.loaded {
+            if let Some(ix) = prev_row {
+                loaded.list.remeasure_items(ix..ix + 1);
+            } else if !loaded.rows.is_empty() && loaded.list.item_count() > loaded.rows.len() {
+                let n = loaded.rows.len();
+                loaded.list.remeasure_items(n..n + 1);
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_composer(
+        &mut self,
+        window: &mut Window,
+        target: ComposerAnchorTarget,
+        editing: Option<EditingDraft>,
+        body: &str,
+        mode: NoteMode,
+        anchor_label: String,
+        target_hint: String,
+        saving: bool,
+        ambiguous: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let editing_id = editing.as_ref().map(|e| e.id.clone());
+        let entity = cx.new(|cx| {
+            let mut c = Composer::new(window, cx);
+            c.set_text(body, window, cx);
+            c.set_mode(ComposerMode::from(mode), window, cx);
+            c.set_anchor_label(Some(anchor_label), cx);
+            c.set_editing_note_id(editing_id, cx);
+            c.set_target_hint(Some(target_hint), cx);
+            c.set_saving(saving, cx);
+            c.set_ambiguous(ambiguous, cx);
+            c
+        });
+        let subscription = cx.subscribe_in(
+            &entity,
+            window,
+            |this, _, event: &ComposerEvent, window, cx| match event {
+                ComposerEvent::BodyChanged(body) => {
+                    let is_editing = this.composer.as_ref().is_some_and(|s| s.editing.is_some());
+                    if !is_editing {
+                        let _ = this.draft_model.set_body(body.clone());
+                    }
+                    this.remeasure_composer_row();
+                }
+                ComposerEvent::ModeChanged(mode) => {
+                    let is_editing = this.composer.as_ref().is_some_and(|s| s.editing.is_some());
+                    if !is_editing {
+                        let _ = this.draft_model.set_mode(*mode);
+                    }
+                    this.remeasure_composer_row();
+                }
+                ComposerEvent::SaveDraft => {
+                    this.save_composer(window, cx);
+                }
+                ComposerEvent::Cancel => {
+                    this.cancel_composer(window, cx);
+                }
+                ComposerEvent::KeepEditing => {
+                    this.pending_action = None;
+                    this.remeasure_composer_row();
+                    cx.notify();
+                }
+                ComposerEvent::ConfirmDiscard => {
+                    this.confirm_discard_composer(window, cx);
+                }
+                ComposerEvent::Delete => {
+                    this.delete_composer_note(window, cx);
+                }
+                ComposerEvent::ReloadNotes => {
+                    this.reload_notes_and_reconcile(cx);
+                }
+            },
+        );
+        self.composer = Some(ComposerSession {
+            entity: entity.clone(),
+            _subscription: subscription,
+            target,
+            editing,
+        });
+        self.notes_notice = None;
+        self.pending_focus_composer = true;
+        entity.update(cx, |c, cx| c.focus_input(window, cx));
+        self.remeasure_composer_row();
+        if let (Some(loaded), Some(ix)) = (self.loaded.as_ref(), self.composer_row_index()) {
+            loaded.list.scroll_to_reveal_item(ix);
+        }
+        cx.notify();
+    }
+
+    fn open_composer_for_selection(
+        &mut self,
+        selection: Selection,
+        target_pos: Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let diff = loaded.diff.clone();
+        let linked_worktree = self
+            .on_linked_worktree(loaded)
+            .then(|| {
+                self.connection
+                    .as_ref()
+                    .and_then(Connection::selected_worktree)
+            })
+            .flatten();
+        let Some(anchor) = notes_ui::build_anchor(selection, &diff, linked_worktree) else {
+            return;
+        };
+        if self.composer.as_ref().is_some_and(|s| s.editing.is_some()) {
+            if !self.guard_dirty_before_action(
+                PendingDraftAction::OpenNew {
+                    selection,
+                    target_pos,
+                },
+                cx,
+            ) {
+                return;
+            }
+            self.close_composer_internal(cx);
+        }
+        match self.draft_model.open(&diff.id, anchor) {
+            Ok(()) => {}
+            Err(DraftError::DiscardRequired) => {
+                self.pending_action = Some(PendingDraftAction::OpenNew {
+                    selection,
+                    target_pos,
+                });
+                self.show_discard_confirmation(cx);
+                return;
+            }
+            Err(DraftError::SavePending | DraftError::SaveAmbiguous) => {
+                self.reveal_existing_composer_error(
+                    "Finish or reload the pending draft before opening another.",
+                    cx,
+                );
+                return;
+            }
+            Err(_) => return,
+        }
+        let Some(content) = self.draft_model.content().cloned() else {
+            return;
+        };
+        let anchor_label = notes_ui::format_anchor_label(&content.anchor);
+        let target_hint = self.target_hint_text();
+        let saving = matches!(self.draft_model.save_state(), SaveState::Pending(_));
+        let ambiguous = matches!(self.draft_model.save_state(), SaveState::Ambiguous(_));
+        self.mount_composer(
+            window,
+            ComposerAnchorTarget::Position(target_pos),
+            None,
+            &content.body,
+            content.mode,
+            anchor_label,
+            target_hint,
+            saving,
+            ambiguous,
+            cx,
+        );
+    }
+
+    fn open_composer_for_edit(&mut self, note: Note, window: &mut Window, cx: &mut Context<Self>) {
+        if note.status != NoteStatus::Draft {
+            return;
+        }
+        if !self.guard_dirty_before_action(PendingDraftAction::EditNote(Box::new(note.clone())), cx)
+        {
+            return;
+        }
+        let _ = self.draft_model.discard();
+        self.close_composer_internal(cx);
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let target = if let Some(marker) =
+            diff_tool_native::review::markers::resolve_marker(&note.anchor, &loaded.diff.files)
+        {
+            ComposerAnchorTarget::Position(Position {
+                file: marker.file,
+                hunk: marker.hunk,
+                line: marker.end_row,
+                side: marker.side,
+            })
+        } else {
+            ComposerAnchorTarget::DetachedNote(note.id.clone())
+        };
+        let anchor_label = notes_ui::format_anchor_label(&note.anchor);
+        let target_hint = self.target_hint_text();
+        let editing = EditingDraft {
+            id: note.id.clone(),
+            original_body: note.body.clone(),
+            original_mode: note.mode,
+        };
+        self.mount_composer(
+            window,
+            target,
+            Some(editing),
+            &note.body,
+            note.mode,
+            anchor_label,
+            target_hint,
+            false,
+            false,
+            cx,
+        );
+    }
+
+    fn cancel_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_is_busy(cx) {
+            return;
+        }
+        if self.composer_is_dirty(cx) {
+            self.show_discard_confirmation(cx);
+            return;
+        }
+        let is_editing = self.composer.as_ref().is_some_and(|s| s.editing.is_some());
+        if !is_editing {
+            let _ = self.draft_model.discard();
+        }
+        self.close_composer_internal(cx);
+        self.pending_focus_diff = true;
+        self.diff_focus.focus(window, cx);
+    }
+
+    fn confirm_discard_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_is_busy(cx) {
+            return;
+        }
+        let pending = self.pending_action.take();
+        let _ = self.draft_model.discard();
+        self.close_composer_internal(cx);
+        match pending {
+            Some(PendingDraftAction::SwitchTo {
+                source,
+                target,
+                base,
+                turn_id,
+                dark,
+            }) => {
+                self.perform_switch_to(source, target, base, turn_id, dark, cx);
+            }
+            Some(PendingDraftAction::SwitchWorktree { worktree, dark }) => {
+                self.perform_switch_worktree(worktree, dark, cx);
+            }
+            Some(PendingDraftAction::OpenNew {
+                selection,
+                target_pos,
+            }) => {
+                self.open_composer_for_selection(selection, target_pos, window, cx);
+            }
+            Some(PendingDraftAction::EditNote(note)) => {
+                self.open_composer_for_edit(*note, window, cx);
+            }
+            None => {
+                self.pending_focus_diff = true;
+                self.diff_focus.focus(window, cx);
+            }
+        }
+    }
+
+    fn save_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(connection), Some(loaded), Some(session)) = (
+            self.connection.clone(),
+            self.loaded.as_ref(),
+            &self.composer,
+        ) else {
+            return;
+        };
+        let entity = session.entity.clone();
+        let raw_body = entity.read(cx).text(cx);
+        let trimmed = raw_body.trim().to_string();
+        if trimmed.is_empty() {
+            entity.update(cx, |c, cx| {
+                c.set_error(Some("Enter a note before saving.".to_string()), cx);
+            });
+            self.remeasure_composer_row();
+            return;
+        }
+        let mode = entity.read(cx).note_mode();
+
+        if let Some(editing) = &session.editing {
+            let note_id = editing.id.clone();
+            let req = UpdateNoteRequest {
+                body: Some(trimmed),
+                mode: Some(mode),
+            };
+            let load_gen = self.generation;
+            let notes_gen = self.notes_generation;
+            entity.update(cx, |c, cx| {
+                c.set_saving(true, cx);
+                c.set_error(None, cx);
+                c.set_confirm_discard(false, cx);
+            });
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { connection.update_note(&note_id, &req) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if view.generation != load_gen || view.notes_generation != notes_gen {
+                        return;
+                    }
+                    match result {
+                        Ok(updated) => {
+                            if let Some(slot) = view.notes.iter_mut().find(|n| n.id == updated.id) {
+                                *slot = updated;
+                            } else {
+                                view.notes.push(updated);
+                            }
+                            view.notes_notice = Some("Draft updated".to_string());
+                            view.close_composer_internal(cx);
+                            view.sync_list_for_notes();
+                            view.pending_focus_diff = true;
+                        }
+                        Err(err) => {
+                            if let Some(session) = &view.composer {
+                                session.entity.update(cx, |c, cx| {
+                                    c.set_saving(false, cx);
+                                    c.set_error(Some(err), cx);
+                                });
+                            }
+                            view.remeasure_composer_row();
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        if self.target_required() {
+            entity.update(cx, |c, cx| {
+                c.set_error(
+                    Some(
+                        "Choose an agent session or Copy prompt manually above to save."
+                            .to_string(),
+                    ),
+                    cx,
+                );
+            });
+            self.remeasure_composer_row();
+            return;
+        }
+
+        let _ = self.draft_model.set_body(raw_body);
+        let _ = self.draft_model.set_mode(mode);
+        let _ = self.draft_model.set_session_id(self.target_session_id());
+
+        let save_req = match self
+            .draft_model
+            .begin_save(&loaded.diff.id, &loaded.diff.revision)
+        {
+            Ok(req) => req,
+            Err(DraftError::SavePending | DraftError::SaveAmbiguous) => return,
+            Err(err) => {
+                let message = match err {
+                    DraftError::EmptyBody => "Enter a note before saving.",
+                    DraftError::WrongReview | DraftError::RevisionChanged => {
+                        "The diff changed while editing. Reload notes or discard to continue."
+                    }
+                    _ => "Could not save draft.",
+                };
+                entity.update(cx, |c, cx| c.set_error(Some(message.to_string()), cx));
+                self.remeasure_composer_row();
+                return;
+            }
+        };
+
+        let save_id = save_req.id;
+        let create_req = CreateNoteRequest {
+            review_id: save_req.content.review_id,
+            mode: save_req.content.mode,
+            body: trimmed,
+            anchor: save_req.content.anchor,
+            session_id: save_req.content.session_id,
+        };
+        let load_gen = self.generation;
+        let notes_gen = self.notes_generation;
+        entity.update(cx, |c, cx| {
+            c.set_saving(true, cx);
+            c.set_error(None, cx);
+            c.set_ambiguous(false, cx);
+            c.set_confirm_discard(false, cx);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.create_note(&create_req) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.notes_generation != notes_gen {
+                    return;
+                }
+                match result {
+                    Ok(created) => {
+                        let _ = view.draft_model.finish_save(save_id, SaveOutcome::Saved);
+                        if !view.notes.iter().any(|n| n.id == created.id) {
+                            view.notes.push(created);
+                        }
+                        view.notes_notice = Some("Draft saved".to_string());
+                        view.close_composer_internal(cx);
+                        view.sync_list_for_notes();
+                        view.pending_focus_diff = true;
+                    }
+                    Err(err) => {
+                        let ambiguous = Self::is_ambiguous_transport_error(&err);
+                        let outcome = if ambiguous {
+                            SaveOutcome::Ambiguous
+                        } else {
+                            SaveOutcome::NotSaved
+                        };
+                        let _ = view.draft_model.finish_save(save_id, outcome);
+                        if let Some(session) = &view.composer {
+                            let message = if ambiguous {
+                                format!(
+                                    "{err}. The draft may have been saved — reload notes before retrying."
+                                )
+                            } else {
+                                err
+                            };
+                            session.entity.update(cx, |c, cx| {
+                                c.set_saving(false, cx);
+                                c.set_ambiguous(ambiguous, cx);
+                                c.set_error(Some(message), cx);
+                            });
+                        }
+                        view.remeasure_composer_row();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn delete_composer_note(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note_id) = self
+            .composer
+            .as_ref()
+            .and_then(|s| s.editing.as_ref())
+            .map(|e| e.id.clone())
+        else {
+            return;
+        };
+        self.delete_note(note_id, cx);
+    }
+
+    fn delete_note(&mut self, note_id: String, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        if self.note_action_busy.is_some() {
+            return;
+        }
+        let editing_this = self
+            .composer
+            .as_ref()
+            .and_then(|s| s.editing.as_ref())
+            .is_some_and(|e| e.id == note_id);
+        if editing_this && let Some(session) = &self.composer {
+            session.entity.update(cx, |c, cx| {
+                c.set_saving(true, cx);
+                c.set_error(None, cx);
+            });
+        }
+        self.note_action_busy = Some(note_id.clone());
+        self.notes_error = None;
+        let load_gen = self.generation;
+        let notes_gen = self.notes_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let id_for_req = note_id.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.delete_note(&id_for_req) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.notes_generation != notes_gen {
+                    return;
+                }
+                view.note_action_busy = None;
+                match result {
+                    Ok(true) => {
+                        view.notes.retain(|n| n.id != note_id);
+                        view.notes_notice = Some("Draft deleted".to_string());
+                        if view
+                            .composer
+                            .as_ref()
+                            .and_then(|s| s.editing.as_ref())
+                            .is_some_and(|e| e.id == note_id)
+                        {
+                            view.close_composer_internal(cx);
+                            view.pending_focus_diff = true;
+                        }
+                        view.sync_list_for_notes();
+                    }
+                    Ok(false) => {
+                        let msg = "Draft could not be deleted".to_string();
+                        if let Some(session) = &view.composer
+                            && session.editing.as_ref().is_some_and(|e| e.id == note_id)
+                        {
+                            session.entity.update(cx, |c, cx| {
+                                c.set_saving(false, cx);
+                                c.set_error(Some(msg.clone()), cx);
+                            });
+                            view.remeasure_composer_row();
+                        } else {
+                            view.notes_error = Some(msg);
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(session) = &view.composer
+                            && session.editing.as_ref().is_some_and(|e| e.id == note_id)
+                        {
+                            session.entity.update(cx, |c, cx| {
+                                c.set_saving(false, cx);
+                                c.set_error(Some(err.clone()), cx);
+                            });
+                            view.remeasure_composer_row();
+                        } else {
+                            view.notes_error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_queued_note(&mut self, note_id: String, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        if self.note_action_busy.is_some() {
+            return;
+        }
+        self.note_action_busy = Some(note_id.clone());
+        self.notes_error = None;
+        let load_gen = self.generation;
+        let notes_gen = self.notes_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.cancel_note(&note_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.notes_generation != notes_gen {
+                    return;
+                }
+                view.note_action_busy = None;
+                match result {
+                    Ok(updated_notes) => {
+                        for updated in updated_notes.into_iter().flatten() {
+                            if let Some(slot) = view.notes.iter_mut().find(|n| n.id == updated.id) {
+                                *slot = updated;
+                            }
+                        }
+                        view.notes_notice = Some("Cancelled queued send".to_string());
+                        view.sync_list_for_notes();
+                    }
+                    Err(err) => {
+                        view.notes_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reload_notes_and_reconcile(&mut self, cx: &mut Context<Self>) {
+        let (Some(connection), Some(loaded)) = (self.connection.clone(), self.loaded.as_ref())
+        else {
+            return;
+        };
+        let review_id = loaded.diff.id.clone();
+        let SaveState::Ambiguous(save_id) = self.draft_model.save_state() else {
+            self.load_notes(review_id, cx);
+            return;
+        };
+        let expected = self.draft_model.content().cloned();
+        if let Some(session) = &self.composer {
+            session.entity.update(cx, |c, cx| c.set_saving(true, cx));
+        }
+        let load_gen = self.generation;
+        let notes_gen = self.notes_generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.notes(&review_id) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.notes_generation != notes_gen {
+                    return;
+                }
+                match result {
+                    Ok(notes) => {
+                        let matched = expected.as_ref().is_some_and(|exp| {
+                            let expected_body = exp.body.trim();
+                            notes.iter().any(|n| {
+                                n.review_id == exp.review_id
+                                    && n.mode == exp.mode
+                                    && n.body.trim() == expected_body
+                                    && n.anchor.path == exp.anchor.path
+                                    && n.anchor.old_line == exp.anchor.old_line
+                                    && n.anchor.new_line == exp.anchor.new_line
+                                    && n.anchor.side == exp.anchor.side
+                            })
+                        });
+                        view.notes = notes;
+                        view.notes_error = None;
+                        if matched {
+                            let _ = view.draft_model.finish_save(save_id, SaveOutcome::Saved);
+                            view.notes_notice = Some("Draft was saved".to_string());
+                            view.close_composer_internal(cx);
+                            view.pending_focus_diff = true;
+                        } else {
+                            let _ = view.draft_model.finish_save(save_id, SaveOutcome::NotSaved);
+                            if let Some(session) = &view.composer {
+                                session.entity.update(cx, |c, cx| {
+                                    c.set_saving(false, cx);
+                                    c.set_ambiguous(false, cx);
+                                    c.set_error(
+                                        Some("No matching draft found on server. You can retry saving.".to_string()),
+                                        cx,
+                                    );
+                                });
+                            }
+                            view.remeasure_composer_row();
+                        }
+                        view.sync_list_for_notes();
+                    }
+                    Err(err) => {
+                        if let Some(session) = &view.composer {
+                            session.entity.update(cx, |c, cx| {
+                                c.set_saving(false, cx);
+                                c.set_error(Some(err), cx);
+                            });
+                        }
+                        view.remeasure_composer_row();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_next_file(&mut self, _: &keys::NextFile, _: &mut Window, cx: &mut Context<Self>) {
@@ -1943,10 +3031,10 @@ impl Review {
                         name
                     }
                 }
-                SelectedSession::Manual => "Local captures".to_string(),
-                SelectedSession::Unselected => "Sessions".to_string(),
+                SelectedSession::Manual => "Copy prompt manually".to_string(),
+                SelectedSession::Unselected => "Select agent session".to_string(),
             })
-            .unwrap_or_else(|| "Sessions".to_string());
+            .unwrap_or_else(|| "Select agent session".to_string());
         let comparison_label = if diff.label.is_empty() {
             format!("{} vs {}", diff.target, diff.base)
         } else {
@@ -1970,29 +3058,32 @@ impl Review {
             )
             .content(move |_, _, cx| view_content(&entity_for_view, cx));
         let entity_for_session = entity.clone();
-        let session_popover =
-            (self.connection.is_some() && !self.on_linked_worktree(loaded)).then(|| {
-                Popover::new("session-picker")
-                    .trigger(
-                        Button::new("session")
-                            .label(format!("{session_label} \u{25be}"))
-                            .debug_selector(|| "session-picker".into()),
-                    )
-                    .content(move |_, _, cx| {
-                        let review = entity_for_session.read(cx);
-                        let Some(loaded) = review.loaded.as_ref() else {
-                            return div().into_any_element();
-                        };
-                        review
-                            .timeline_element(loaded, &entity_for_session, cx)
-                            .unwrap_or_else(|| div().into_any_element())
-                    })
-            });
+        let session_popover = self.connection.is_some().then(|| {
+            Popover::new("session-picker")
+                .trigger(
+                    Button::new("session")
+                        .label(format!("{session_label} \u{25be}"))
+                        .debug_selector(|| "session-picker".into()),
+                )
+                .content(move |_, _, cx| {
+                    let review = entity_for_session.read(cx);
+                    let Some(loaded) = review.loaded.as_ref() else {
+                        return div().into_any_element();
+                    };
+                    review
+                        .timeline_element(loaded, &entity_for_session, cx)
+                        .unwrap_or_else(|| div().into_any_element())
+                })
+        });
         let status_items: Vec<(String, gpui::Hsla)> = [
             self.switch_error.clone().map(|m| (m, theme.danger)),
+            self.notes_error.clone().map(|m| (m, theme.danger)),
             self.ref_error.clone().map(|m| (m, theme.danger)),
             self.worktree_error.clone().map(|m| (m, theme.danger)),
             self.state_warning.map(|m| (m.to_string(), theme.danger)),
+            self.notes_notice
+                .clone()
+                .map(|m| (m, theme.muted_foreground)),
         ]
         .into_iter()
         .flatten()
@@ -2112,16 +3203,126 @@ impl Review {
                     ),
             );
 
+        let comment: paint::CommentHandler = {
+            let watcher = cx.entity().downgrade();
+            Rc::new(move |position, extend, window, cx| {
+                if let Some(view) = watcher.upgrade() {
+                    view.update(cx, |view, cx| {
+                        view.on_comment_click(position, extend, window, cx);
+                    });
+                }
+            })
+        };
+        let notes: Rc<Vec<Note>> = Rc::new(self.notes.clone());
+        let note_layout: Rc<NoteLayout> =
+            Rc::new(notes_ui::place_notes(&notes, &diff.files, &indexed));
+        let permitted_sessions: Rc<Vec<diff_tool_native::wire::Session>> = Rc::new(
+            self.connection
+                .as_ref()
+                .map(|conn| {
+                    conn.sessions(&loaded.bootstrap)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default(),
+        );
+        let active_session = self.selected_session.clone();
+        let busy_note_id = self.note_action_busy.clone();
+        let composer_entity = self.composer.as_ref().map(|s| s.entity.clone());
+        let composer_editing_id = self
+            .composer
+            .as_ref()
+            .and_then(|s| s.editing.as_ref())
+            .map(|e| e.id.clone());
+        let composer_row_ix = self.composer_row_index();
+        let composer_detached_id = self.composer.as_ref().and_then(|s| match &s.target {
+            ComposerAnchorTarget::DetachedNote(id) => Some(id.clone()),
+            ComposerAnchorTarget::Position(_) => None,
+        });
+
+        let build_note_card = {
+            let entity = entity.clone();
+            let permitted_sessions = permitted_sessions.clone();
+            let active_session = active_session.clone();
+            let busy_note_id = busy_note_id.clone();
+            Rc::new(move |note: &Note, show_anchor_snippet: bool, cx: &App| {
+                let session_refs: Vec<&diff_tool_native::wire::Session> =
+                    permitted_sessions.iter().collect();
+                let target_label = notes_ui::note_target_diff_label(
+                    note.session_id.as_deref(),
+                    &active_session,
+                    &session_refs,
+                );
+                let busy = busy_note_id.as_deref() == Some(note.id.as_str());
+                let on_edit = (note.status == NoteStatus::Draft).then(|| {
+                    let entity = entity.clone();
+                    let note = note.clone();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        entity.update(cx, |view, cx| {
+                            view.open_composer_for_edit(note.clone(), window, cx);
+                        });
+                    }) as notes_ui::NoteCallback
+                });
+                let on_delete = (note.status == NoteStatus::Draft).then(|| {
+                    let entity = entity.clone();
+                    let note_id = note.id.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        entity.update(cx, |view, cx| {
+                            view.delete_note(note_id.clone(), cx);
+                        });
+                    }) as notes_ui::NoteCallback
+                });
+                let on_cancel_queued = (note.status == NoteStatus::Queued).then(|| {
+                    let entity = entity.clone();
+                    let note_id = note.id.clone();
+                    Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        entity.update(cx, |view, cx| {
+                            view.cancel_queued_note(note_id.clone(), cx);
+                        });
+                    }) as notes_ui::NoteCallback
+                });
+                notes_ui::render_note_card(
+                    NoteCardProps {
+                        note,
+                        target_label,
+                        busy,
+                        show_anchor_snippet,
+                        on_edit,
+                        on_delete,
+                        on_cancel_queued,
+                    },
+                    cx,
+                )
+            })
+        };
+
         let main = if diff.files.is_empty() {
-            div()
+            let mut empty = div()
                 .flex_1()
                 .min_w_0()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap_3()
                 .text_color(theme.muted_foreground)
-                .child("No changes in this comparison.")
-                .into_any_element()
+                .child("No changes in this comparison.");
+            if !note_layout.detached.is_empty() {
+                let mut detached_items = Vec::new();
+                for &note_ix in &note_layout.detached {
+                    let note = &notes[note_ix];
+                    if composer_detached_id.as_deref() == Some(note.id.as_str())
+                        && let Some(composer) = &composer_entity
+                    {
+                        detached_items.push(composer.clone().into_any_element());
+                    } else {
+                        detached_items.push(build_note_card(note, true, cx));
+                    }
+                }
+                empty = empty.child(notes_ui::render_detached_notes_section(detached_items, cx));
+            }
+            empty.into_any_element()
         } else {
             // Long lines scroll inside the code pane instead of wrapping:
             // rows keep their height and the gutters stay put. The pane width
@@ -2141,6 +3342,7 @@ impl Review {
                 .track_focus(&self.diff_focus)
                 .key_context(DIFF_CONTEXT)
                 .on_action(cx.listener(Self::on_copy_selection))
+                .on_action(cx.listener(Self::on_open_composer))
                 .on_action(cx.listener(Self::on_next_file))
                 .on_action(cx.listener(Self::on_previous_file))
                 .on_action(cx.listener(Self::on_next_hunk))
@@ -2166,15 +3368,90 @@ impl Review {
                             list(loaded.list.clone(), {
                                 let main_diff = diff.clone();
                                 let highlights = loaded.highlights.clone();
+                                let notes = notes.clone();
+                                let note_layout = note_layout.clone();
+                                let build_note_card = build_note_card.clone();
+                                let composer_entity = composer_entity.clone();
+                                let composer_editing_id = composer_editing_id.clone();
+                                let composer_detached_id = composer_detached_id.clone();
                                 move |ix, _, cx| {
+                                    if ix == indexed.len() {
+                                        if note_layout.detached.is_empty() {
+                                            return div().into_any_element();
+                                        }
+                                        let mut detached_items = Vec::new();
+                                        for &note_ix in &note_layout.detached {
+                                            let note = &notes[note_ix];
+                                            if composer_detached_id.as_deref()
+                                                == Some(note.id.as_str())
+                                                && let Some(composer) = &composer_entity
+                                            {
+                                                detached_items
+                                                    .push(composer.clone().into_any_element());
+                                            } else {
+                                                detached_items
+                                                    .push(build_note_card(note, true, cx));
+                                            }
+                                        }
+                                        return notes_ui::render_detached_notes_section(
+                                            detached_items,
+                                            cx,
+                                        );
+                                    }
+                                    let Some(&row_item) = indexed.get(ix) else {
+                                        return div().into_any_element();
+                                    };
                                     let view = paint::RowView {
                                         split: rows_split,
                                         row_ix: ix,
                                         highlights: Some(highlights.as_ref()),
                                         selection: selection.as_ref(),
                                         select: Some(&select),
+                                        comment: Some(&comment),
                                     };
-                                    paint::row(&main_diff, indexed[ix], view, cx)
+                                    let code_row = paint::row(&main_diff, row_item, view, cx);
+                                    let row_notes = note_layout.by_row.get(&ix);
+                                    let has_composer =
+                                        composer_row_ix == Some(ix) && composer_entity.is_some();
+                                    if row_notes.is_none() && !has_composer {
+                                        return code_row;
+                                    }
+                                    let mut slot = div()
+                                        .w_full()
+                                        .max_w(px(820.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .pl(px(116.))
+                                        .pr_4()
+                                        .py_2();
+                                    if let Some(note_indices) = row_notes {
+                                        for &note_ix in note_indices {
+                                            let note = &notes[note_ix];
+                                            if composer_editing_id.as_deref()
+                                                == Some(note.id.as_str())
+                                                && has_composer
+                                                && let Some(composer) = &composer_entity
+                                            {
+                                                slot = slot.child(composer.clone());
+                                            } else {
+                                                slot = slot.child(build_note_card(note, false, cx));
+                                            }
+                                        }
+                                    }
+                                    if has_composer
+                                        && composer_editing_id.is_none()
+                                        && let Some(composer) = &composer_entity
+                                    {
+                                        slot = slot.child(composer.clone());
+                                    }
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .child(code_row)
+                                        .child(slot)
+                                        .into_any_element()
                                 }
                             })
                             .flex_1()
@@ -2674,8 +3951,14 @@ impl Render for Review {
             return bench.render(cx).into_any_element();
         }
         if self.phase == Phase::Loaded && self.loaded.is_some() {
-            // A fresh diff starts keyboard-only review without a pointer.
-            if self.pending_focus_diff {
+            // Focus newly opened composer, or return keyboard focus to the diff.
+            if self.pending_focus_composer {
+                self.pending_focus_composer = false;
+                if let Some(composer) = &self.composer {
+                    let entity = composer.entity.clone();
+                    entity.update(cx, |c, cx| c.focus_input(window, cx));
+                }
+            } else if self.pending_focus_diff {
                 self.pending_focus_diff = false;
                 self.diff_focus.focus(window, cx);
             }
@@ -2907,6 +4190,8 @@ mod tests {
                 let request = String::from_utf8_lossy(&buf);
                 let body = if request.contains("/api/bootstrap") {
                     r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/notes") {
+                    r#"{"notes":[]}"#.to_string()
                 } else if request.contains("/api/refs") {
                     r#"{"refs":[{"name":"feature/x","kind":"branch","detail":"local branch"}]}"#
                         .to_string()
@@ -3177,6 +4462,8 @@ mod tests {
                 };
                 let body = if request.contains("/api/bootstrap") {
                     r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/notes") {
+                    r#"{"notes":[]}"#.to_string()
                 } else if request.contains("/api/refs") {
                     r#"{"refs":[]}"#.to_string()
                 } else {
@@ -3919,6 +5206,8 @@ mod tests {
                 };
                 let body = if request.contains("/api/bootstrap") {
                     r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/notes") {
+                    r#"{"notes":[]}"#.to_string()
                 } else if request.contains("/api/refs") {
                     r#"{"refs":[]}"#.to_string()
                 } else {
@@ -4065,6 +5354,8 @@ mod tests {
                 };
                 let body = if request.contains("/api/bootstrap") {
                     r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/notes") {
+                    r#"{"notes":[]}"#.to_string()
                 } else if request.contains("source=commit") {
                     let error = r#"{"error":"comparison failed"}"#;
                     let _ = write!(
@@ -4203,6 +5494,16 @@ mod tests {
                     }
                     continue;
                 }
+                if request.contains("/api/notes") {
+                    let body = r#"{"notes":[]}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    continue;
+                }
                 let body = r#"{"refs":[]}"#;
                 let _ = write!(
                     stream,
@@ -4236,6 +5537,8 @@ mod tests {
                     worktree_list_body()
                 } else if request.contains("/api/bootstrap") {
                     bootstrap.clone()
+                } else if request.contains("/api/notes") {
+                    r#"{"notes":[]}"#.to_string()
                 } else if request.contains("/api/refs") {
                     r#"{"refs":[]}"#.to_string()
                 } else if request.contains("/api/diff") {
@@ -5859,6 +7162,569 @@ mod tests {
             assert_eq!(view.phase, Phase::Link);
             assert!(view.loaded.is_none());
             assert_eq!(view.retained_bytes(), 0);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[derive(Default)]
+    struct MockNotesState {
+        notes: Vec<Note>,
+        created_requests: Vec<serde_json::Value>,
+        fail_next_post: Option<(u16, String)>,
+        drop_next_post: bool,
+        reconcile_post_on_drop: bool,
+        next_id: usize,
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..end]);
+                for line in headers.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            if let Some(end) = header_end
+                && buf.len() >= end + content_length
+            {
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let body = buf[end..end + content_length].to_vec();
+                return (head, body);
+            }
+        }
+        (String::from_utf8_lossy(&buf).to_string(), Vec::new())
+    }
+
+    fn notes_service(
+        sessions: Vec<diff_tool_native::wire::Session>,
+        initial_notes: Vec<Note>,
+    ) -> (String, Arc<Mutex<MockNotesState>>) {
+        let state = Arc::new(Mutex::new(MockNotesState {
+            notes: initial_notes,
+            ..Default::default()
+        }));
+        let shared = Arc::clone(&state);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..80 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let (head, body_bytes) = read_http_request(&mut stream);
+                let first_line = head.lines().next().unwrap_or("");
+                let mut parts = first_line.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let target = parts.next().unwrap_or("/");
+                let path = target.split('?').next().unwrap_or(target);
+
+                let (status, reason, response_body) = if path == "/api/bootstrap" {
+                    let bootstrap = BootstrapResponse {
+                        repo: diff_tool_native::wire::RepoInfo {
+                            name: "repo".into(),
+                            path: "/tmp/repo".into(),
+                            branch: "main".into(),
+                            head: None,
+                        },
+                        turns: Vec::new(),
+                        sessions: sessions.clone(),
+                        herdr_available: false,
+                    };
+                    (200, "OK", serde_json::to_string(&bootstrap).unwrap())
+                } else if path == "/api/diff" {
+                    let source = if target.contains("source=commit") {
+                        "commit"
+                    } else if target.contains("source=branch") {
+                        "branch"
+                    } else {
+                        "worktree"
+                    };
+                    (200, "OK", selection_diff(source))
+                } else if path == "/api/worktrees" {
+                    (200, "OK", worktree_list_body())
+                } else if path == "/api/notes" && method == "GET" {
+                    let review_id = target
+                        .split("reviewId=")
+                        .nth(1)
+                        .and_then(|s| s.split('&').next())
+                        .unwrap_or("");
+                    let guard = shared.lock().unwrap();
+                    let filtered: Vec<Note> = guard
+                        .notes
+                        .iter()
+                        .filter(|n| n.review_id == review_id)
+                        .cloned()
+                        .collect();
+                    (
+                        200,
+                        "OK",
+                        serde_json::to_string(&diff_tool_native::wire::NotesResponse {
+                            notes: filtered,
+                        })
+                        .unwrap(),
+                    )
+                } else if path == "/api/notes" && method == "POST" {
+                    let mut guard = shared.lock().unwrap();
+                    if guard.drop_next_post {
+                        guard.drop_next_post = false;
+                        if guard.reconcile_post_on_drop {
+                            guard.reconcile_post_on_drop = false;
+                            let req: CreateNoteRequest =
+                                serde_json::from_slice(&body_bytes).unwrap();
+                            guard.next_id += 1;
+                            let note = Note {
+                                id: format!("note-{}", guard.next_id),
+                                review_id: req.review_id,
+                                mode: req.mode,
+                                body: req.body,
+                                anchor: req.anchor,
+                                session_id: req.session_id,
+                                status: NoteStatus::Draft,
+                                answer: None,
+                                reply: None,
+                                created_at: "2026-01-01T00:00:00Z".into(),
+                                updated_at: "2026-01-01T00:00:00Z".into(),
+                            };
+                            guard.notes.push(note);
+                        }
+                        drop(stream);
+                        continue;
+                    }
+                    if let Some((code, msg)) = guard.fail_next_post.take() {
+                        (code, "Error", format!(r#"{{"error":"{msg}"}}"#))
+                    } else {
+                        let raw_json: serde_json::Value =
+                            serde_json::from_slice(&body_bytes).unwrap();
+                        guard.created_requests.push(raw_json);
+                        let req: CreateNoteRequest = serde_json::from_slice(&body_bytes).unwrap();
+                        guard.next_id += 1;
+                        let note = Note {
+                            id: format!("note-{}", guard.next_id),
+                            review_id: req.review_id,
+                            mode: req.mode,
+                            body: req.body,
+                            anchor: req.anchor,
+                            session_id: req.session_id,
+                            status: NoteStatus::Draft,
+                            answer: None,
+                            reply: None,
+                            created_at: "2026-01-01T00:00:00Z".into(),
+                            updated_at: "2026-01-01T00:00:00Z".into(),
+                        };
+                        guard.notes.push(note.clone());
+                        (
+                            201,
+                            "Created",
+                            serde_json::to_string(&diff_tool_native::wire::NoteResponse { note })
+                                .unwrap(),
+                        )
+                    }
+                } else if let Some(rest) = path.strip_prefix("/api/notes/") {
+                    if let Some(id) = rest.strip_suffix("/cancel") {
+                        let mut guard = shared.lock().unwrap();
+                        let mut updated = Vec::new();
+                        if let Some(note) = guard.notes.iter_mut().find(|n| n.id == id) {
+                            note.status = NoteStatus::Draft;
+                            updated.push(Some(note.clone()));
+                        }
+                        (
+                            200,
+                            "OK",
+                            serde_json::to_string(&diff_tool_native::wire::CancelResponse {
+                                notes: updated,
+                            })
+                            .unwrap(),
+                        )
+                    } else if method == "PATCH" {
+                        let req: UpdateNoteRequest = serde_json::from_slice(&body_bytes).unwrap();
+                        let mut guard = shared.lock().unwrap();
+                        if let Some(note) = guard.notes.iter_mut().find(|n| n.id == rest) {
+                            if let Some(body) = req.body {
+                                note.body = body;
+                            }
+                            if let Some(mode) = req.mode {
+                                note.mode = mode;
+                            }
+                            (
+                                200,
+                                "OK",
+                                serde_json::to_string(&diff_tool_native::wire::NoteResponse {
+                                    note: note.clone(),
+                                })
+                                .unwrap(),
+                            )
+                        } else {
+                            (
+                                404,
+                                "Not Found",
+                                r#"{"error":"Unsent draft not found"}"#.into(),
+                            )
+                        }
+                    } else if method == "DELETE" {
+                        let mut guard = shared.lock().unwrap();
+                        let before = guard.notes.len();
+                        guard.notes.retain(|n| n.id != rest);
+                        (
+                            200,
+                            "OK",
+                            serde_json::to_string(&diff_tool_native::wire::DeleteResponse {
+                                deleted: guard.notes.len() < before,
+                            })
+                            .unwrap(),
+                        )
+                    } else {
+                        (404, "Not Found", r#"{"error":"Not found"}"#.into())
+                    }
+                } else {
+                    (200, "OK", r#"{"refs":[]}"#.into())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+            }
+        });
+        (format!("http://127.0.0.1:{port}/"), state)
+    }
+
+    #[gpui::test]
+    fn inline_composer_open_toggle_mode_and_escape_clean_vs_dirty(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (url, _) = notes_service(vec![], vec![]);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-composer-escape-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        draw_window(cx);
+
+        // Press `c` with diff focused -> opens inline composer on first line.
+        cx.simulate_keystrokes("c");
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let r = view.read(cx);
+            let session = r.composer.as_ref().expect("composer opened via c");
+            assert_eq!(session.entity.read(cx).note_mode(), NoteMode::Change);
+            assert!(session.entity.read(cx).has_focus(window, cx));
+        });
+
+        // Shift+Tab switches mode without losing focus.
+        cx.simulate_keystrokes("shift-tab");
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let r = view.read(cx);
+            let session = r.composer.as_ref().unwrap();
+            assert_eq!(session.entity.read(cx).note_mode(), NoteMode::Ask);
+            assert!(session.entity.read(cx).has_focus(window, cx));
+        });
+
+        // Reset mode back to Change so composer is clean, then Escape closes immediately.
+        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert!(r.diff_focus.is_focused(window));
+        });
+
+        // Open via `+` button on row 2, type text, Escape prompts instead of losing text.
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("Keep this draft");
+        draw_window(cx);
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let session = r.composer.as_ref().expect("composer stayed open");
+            assert!(session.entity.read(cx).confirm_discard());
+            assert_eq!(session.entity.read(cx).text(cx), "Keep this draft");
+        });
+
+        // Keep editing preserves text; Confirm Discard closes and restores diff focus.
+        click_selector(cx, "composer-keep-editing", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let session = r.composer.as_ref().unwrap();
+            assert!(!session.entity.read(cx).confirm_discard());
+            assert_eq!(session.entity.read(cx).text(cx), "Keep this draft");
+        });
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        click_selector(cx, "composer-discard", gpui::Modifiers::none());
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert!(r.draft_model.content().is_none());
+            assert!(r.diff_focus.is_focused(window));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn creates_edits_deletes_and_handles_sessions_errors_and_switching(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let sessions = vec![
+            diff_tool_native::wire::Session {
+                id: "herdr:a".into(),
+                name: Some("Session A".into()),
+                status: Some("idle".into()),
+                cwd: None,
+            },
+            diff_tool_native::wire::Session {
+                id: "herdr:b".into(),
+                name: Some("Session B".into()),
+                status: Some("idle".into()),
+                cwd: None,
+            },
+        ];
+        let detached_sent = Note {
+            id: "sent-1".into(),
+            review_id: "d-Worktree".into(),
+            mode: NoteMode::Ask,
+            body: "Already sent".into(),
+            anchor: diff_tool_native::wire::Anchor {
+                path: "src/deleted.ts".into(),
+                old_line: Some(4),
+                new_line: None,
+                end_old_line: None,
+                end_new_line: None,
+                side: Some(AnchorSide::Old),
+                revision: Some("r0".into()),
+                original_text: Some("old snippet".into()),
+                extra: Default::default(),
+            },
+            session_id: Some("herdr:a".into()),
+            status: NoteStatus::Sent,
+            answer: Some("Done".into()),
+            reply: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let (url, mock_state) = notes_service(sessions, vec![detached_sent]);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-draft-crud-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.run_until_parked();
+        draw_window(cx);
+
+        // Multiple sessions -> Unselected (target_required), detached sent note has no Edit/Delete.
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.selected_session, SelectedSession::Unselected);
+            assert!(r.target_required());
+            assert_eq!(r.notes.len(), 1);
+        });
+        assert!(cx.debug_bounds("detached-notes-section").is_some());
+        assert!(cx.debug_bounds("note-card-sent-1").is_some());
+        assert!(cx.debug_bounds("note-edit-sent-1").is_none());
+        assert!(cx.debug_bounds("note-delete-sent-1").is_none());
+
+        // Select a two-line Old range (lines 2..=3) via keyboard, open composer with `c`.
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("shift-down");
+        cx.simulate_keystrokes("c");
+        cx.simulate_input("Split this helper");
+        draw_window(cx);
+
+        // Trying to save while target_required keeps typed text and shows hint.
+        click_selector(cx, "composer-save", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let c = r.composer.as_ref().unwrap().entity.read(cx);
+            assert_eq!(c.text(cx), "Split this helper");
+            assert!(c.error().is_some());
+        });
+
+        // Pick Session A, then simulate a server error -> text stays preserved.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.select_session(SelectedSession::Session("herdr:a".into()), dark, cx);
+            });
+        });
+        mock_state.lock().unwrap().fail_next_post = Some((500, "db busy".into()));
+        click_selector(cx, "composer-save", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let c = r
+                .composer
+                .as_ref()
+                .expect("composer stays open")
+                .entity
+                .read(cx);
+            assert_eq!(c.text(cx), "Split this helper");
+            assert_eq!(c.error(), Some("db busy"));
+        });
+
+        // Retry save -> succeeds, sends exact anchor + sessionId, renders draft card, restores diff focus.
+        click_selector(cx, "composer-save", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert!(r.diff_focus.is_focused(window));
+            assert_eq!(r.notes.len(), 2);
+        });
+        {
+            let guard = mock_state.lock().unwrap();
+            assert_eq!(guard.created_requests.len(), 1);
+            let req = &guard.created_requests[0];
+            assert_eq!(req["reviewId"], "d-Worktree");
+            assert_eq!(req["mode"], "change");
+            assert_eq!(req["body"], "Split this helper");
+            assert_eq!(req["sessionId"], "herdr:a");
+            assert_eq!(req["anchor"]["path"], "a.ts");
+            assert_eq!(req["anchor"]["oldLine"], 2);
+            assert_eq!(req["anchor"]["endOldLine"], 3);
+            assert_eq!(req["anchor"]["side"], "old");
+            assert_eq!(req["anchor"]["revision"], "r1");
+            assert!(
+                req["anchor"]["originalText"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("café\t \n")
+            );
+        }
+        assert!(cx.debug_bounds("note-card-note-1").is_some());
+        assert!(cx.debug_bounds("note-edit-note-1").is_some());
+        assert!(cx.debug_bounds("note-delete-note-1").is_some());
+
+        // Edit the draft (PATCH /api/notes/note-1).
+        click_selector(cx, "note-edit-note-1", gpui::Modifiers::none());
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let c = view.read(cx).composer.as_ref().unwrap().entity.clone();
+            c.update(cx, |c, cx| c.set_text("Updated draft", window, cx));
+        });
+        cx.simulate_keystrokes("shift-tab");
+        draw_window(cx);
+        click_selector(cx, "composer-save", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let note = view
+                .read(cx)
+                .notes
+                .iter()
+                .find(|n| n.id == "note-1")
+                .unwrap();
+            assert_eq!(note.body, "Updated draft");
+            assert_eq!(note.mode, NoteMode::Ask);
+        });
+
+        // Delete the draft (DELETE /api/notes/note-1).
+        click_selector(cx, "note-delete-note-1", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            assert!(!view.read(cx).notes.iter().any(|n| n.id == "note-1"));
+        });
+        assert!(cx.debug_bounds("note-card-note-1").is_none());
+
+        // Linked worktree attaches `anchor.worktree` and Ambiguous save reconciles via Reload notes.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_worktree(Some("/tmp/linked".into()), dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("Worktree note");
+        draw_window(cx);
+        {
+            let mut guard = mock_state.lock().unwrap();
+            guard.drop_next_post = true;
+            guard.reconcile_post_on_drop = true;
+        }
+        click_selector(cx, "composer-save", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(matches!(
+                r.draft_model.save_state(),
+                SaveState::Ambiguous(_)
+            ));
+            assert!(r.composer.as_ref().unwrap().entity.read(cx).ambiguous());
+        });
+        click_selector(cx, "composer-reload-notes", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert_eq!(r.draft_model.save_state(), SaveState::Idle);
+            let saved = r.notes.iter().find(|n| n.body == "Worktree note").unwrap();
+            assert_eq!(
+                saved.anchor.extra.get("worktree").and_then(|v| v.as_str()),
+                Some("/tmp/linked")
+            );
+        });
+
+        // Switching diff and disconnecting clears notes and draft state.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.notes.is_empty());
+            assert!(r.draft_model.content().is_none());
+        });
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.disconnect(window, cx)));
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.notes.is_empty());
+            assert!(r.draft_model.content().is_none());
+            assert!(r.composer.is_none());
         });
         let _ = std::fs::remove_file(&state_path);
     }
