@@ -83,7 +83,7 @@ fn make_headless_cx() -> HeadlessAppContext {
     let text_system = Arc::new(gpui_platform_apple::AppleTextSystem::new());
     let mut cx = HeadlessAppContext::with_platform(
         text_system,
-        Arc::new(gpui_kit::assets::Assets),
+        Arc::new(gpui_kit::assets::AllAssets),
         gpui_platform::current_headless_renderer,
     );
     cx.update(gpui_kit::init);
@@ -165,6 +165,16 @@ fn capture_baseline() {
         })
     });
     capture_window(&mut cx, any_window, &out_dir, "comparison-dark.png");
+    cx.update(|cx| review.update(cx, |view, cx| {
+        view.picking_ref = Some(CompareRole::Target);
+        view.ref_results = vec![
+            RefSuggestion {name: "gpui/a1-browser-baseline".into(), kind: RefKind::Branch, detail: Some("Local branch · Stage comparisons before applying, unify native menus and add soft wrap and charcoal dark mode".into())},
+            RefSuggestion {name: "origin/gpui/a1-browser-baseline".into(), kind: RefKind::Branch, detail: Some("Remote branch · Refine the file rail".into())},
+            RefSuggestion {name: "subagent-Rust-Delivery-Preview-API-Worker-worker-ecae4134".into(), kind: RefKind::Branch, detail: Some("Local branch · Add a preview".into())},
+        ];
+        cx.notify();
+    }));
+    capture_window(&mut cx, any_window, &out_dir, "branches-dark.png");
 
     let _ = std::fs::remove_file(&state_path);
 }
