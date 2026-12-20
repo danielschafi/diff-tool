@@ -27,9 +27,20 @@ impl Row {
 }
 
 pub fn index(diff: &DiffResponse, split: bool) -> Vec<Row> {
+    index_view(diff, split, None)
+}
+
+/// Index every file, or only `only_file` for single-file review.
+///
+/// The `file` index always refers to the entry in `diff.files`, so paint and
+/// highlight lookups keep working when the view shows one selected file.
+pub fn index_view(diff: &DiffResponse, split: bool, only_file: Option<usize>) -> Vec<Row> {
     use DiffLineType::{Add, Delete};
     let mut rows = Vec::new();
     for (file, entry) in diff.files.iter().enumerate() {
+        if only_file.is_some_and(|selected| selected != file) {
+            continue;
+        }
         rows.push(Row::File { file });
         for (hunk, block) in entry.hunks.iter().enumerate() {
             rows.push(Row::Hunk { file, hunk });
@@ -99,6 +110,30 @@ pub fn matching_row(rows: &[Row], old: Row) -> Option<usize> {
     })
 }
 
+/// Position of a file header row in the current view.
+pub fn file_row(rows: &[Row], file: usize) -> Option<usize> {
+    rows.iter().position(|row| *row == Row::File { file })
+}
+
+/// Next hunk header strictly after `from`.
+pub fn next_hunk_row(rows: &[Row], from: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .skip(from.saturating_add(1))
+        .find(|(_, row)| matches!(row, Row::Hunk { .. }))
+        .map(|(ix, _)| ix)
+}
+
+/// Previous hunk header strictly before `from`.
+pub fn previous_hunk_row(rows: &[Row], from: usize) -> Option<usize> {
+    rows.iter()
+        .enumerate()
+        .take(from)
+        .rev()
+        .find(|(_, row)| matches!(row, Row::Hunk { .. }))
+        .map(|(ix, _)| ix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -160,5 +195,43 @@ mod tests {
         let lines = &mut diff.files[0].hunks[0].lines;
         lines[2].kind = DiffLineType::Add;
         assert_eq!(index(&diff, true)[4], line(None, Some(3)));
+    }
+
+    #[test]
+    fn single_file_view_keeps_original_file_index() {
+        let mut diff = sample();
+        let mut second = diff.files[0].clone();
+        second.id = "f2".into();
+        second.new_path = "b.ts".into();
+        diff.files.push(second);
+        let rows = index_view(&diff, true, Some(1));
+        assert_eq!(rows[0], Row::File { file: 1 });
+        assert_eq!(rows[1], Row::Hunk { file: 1, hunk: 0 });
+        assert!(rows.iter().all(|row| row.file() == 1));
+        assert_eq!(rows.len(), 5);
+        assert!(index_view(&diff, true, Some(5)).is_empty());
+    }
+
+    #[test]
+    fn hunk_and_file_navigation_finds_neighbours() {
+        let rows = vec![
+            Row::File { file: 0 },
+            Row::Hunk { file: 0, hunk: 0 },
+            line(Some(0), Some(0)),
+            Row::Hunk { file: 0, hunk: 1 },
+            Row::File { file: 1 },
+            Row::Hunk { file: 1, hunk: 0 },
+            Row::Hunk { file: 1, hunk: 1 },
+        ];
+        assert_eq!(file_row(&rows, 1), Some(4));
+        assert_eq!(file_row(&rows, 2), None);
+        assert_eq!(next_hunk_row(&rows, 0), Some(1));
+        assert_eq!(next_hunk_row(&rows, 1), Some(3));
+        assert_eq!(next_hunk_row(&rows, 3), Some(5));
+        assert_eq!(next_hunk_row(&rows, 6), None);
+        assert_eq!(previous_hunk_row(&rows, 6), Some(5));
+        assert_eq!(previous_hunk_row(&rows, 5), Some(3));
+        assert_eq!(previous_hunk_row(&rows, 3), Some(1));
+        assert_eq!(previous_hunk_row(&rows, 0), None);
     }
 }

@@ -1,4 +1,5 @@
-//! Local UI state: reviewed files per diff, and the layout preference.
+//! Local UI state: reviewed files per diff, the layout preference, and the
+//! navigation mode.
 //!
 //! Stored as one small JSON document in the platform data directory (or
 //! `$DIFF_TOOL_NATIVE_STATE_DIR` when set). Loading is tolerant: a missing
@@ -13,6 +14,9 @@ pub struct UiState {
     pub reviewed: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub split: bool,
+    /// `false` scrolls continuously through every file; `true` shows one file.
+    #[serde(default)]
+    pub single_file: bool,
 }
 
 /// Directory holding `state.json`: env override, then the platform data dir.
@@ -76,6 +80,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let mut state = UiState {
             split: true,
+            single_file: true,
             ..Default::default()
         };
         state
@@ -84,6 +89,7 @@ mod tests {
         save_to(&path, &state).unwrap();
         let loaded = load_from(&path);
         assert!(loaded.split);
+        assert!(loaded.single_file);
         assert_eq!(
             loaded.reviewed["diff1"],
             vec!["f1".to_string(), "f2".to_string()]
@@ -98,7 +104,18 @@ mod tests {
         assert_eq!(load_from(&path).reviewed.len(), 0);
         std::fs::write(&path, b"not json").unwrap();
         let loaded = load_from(&path);
-        assert!(!loaded.split && loaded.reviewed.is_empty());
+        assert!(!loaded.split && !loaded.single_file && loaded.reviewed.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn older_state_without_navigation_mode_keeps_continuous_default() {
+        let path = temp_path("legacy");
+        std::fs::write(&path, br#"{"split":true,"reviewed":{"d1":["f1"]}}"#).unwrap();
+        let loaded = load_from(&path);
+        assert!(loaded.split);
+        assert!(!loaded.single_file);
+        assert_eq!(loaded.reviewed["d1"], vec!["f1".to_string()]);
         let _ = std::fs::remove_file(&path);
     }
 
