@@ -1478,6 +1478,10 @@ mod tests {
                 'accept: while !queue.is_empty() && Instant::now() < deadline {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            // BSD sockets can inherit nonblocking mode from the listener.
+                            stream
+                                .set_nonblocking(false)
+                                .expect("blocking request reads");
                             stream
                                 .set_read_timeout(Some(Duration::from_secs(2)))
                                 .expect("read timeout");

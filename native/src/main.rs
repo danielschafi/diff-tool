@@ -89,6 +89,7 @@ struct Review {
     file_filter: Entity<InputState>,
     file_query: String,
     selected_session: SelectedSession,
+    pending_session: Option<SelectedSession>,
     store: UiState,
     state_file: Option<std::path::PathBuf>,
     state_warning: Option<&'static str>,
@@ -196,6 +197,7 @@ impl Review {
             file_filter,
             file_query: String::new(),
             selected_session: SelectedSession::Unselected,
+            pending_session: None,
             store,
             state_file,
             state_warning,
@@ -307,8 +309,16 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, highlights)) => view.apply_loaded_diff(diff, highlights),
-                    Err(message) => view.switch_error = Some(message),
+                    Ok((diff, highlights)) => {
+                        if let Some(session) = view.pending_session.take() {
+                            view.selected_session = session;
+                        }
+                        view.apply_loaded_diff(diff, highlights);
+                    }
+                    Err(message) => {
+                        view.pending_session = None;
+                        view.switch_error = Some(message);
+                    }
                 }
                 cx.notify();
             });
@@ -439,7 +449,6 @@ impl Review {
         if self.switching || self.selected_session == session {
             return;
         }
-        self.selected_session = session;
         let on_turn = self
             .loaded
             .as_ref()
@@ -449,7 +458,7 @@ impl Review {
             let loaded = self.loaded.as_ref();
             match (connection, loaded) {
                 (Some(connection), Some(loaded)) => connection
-                    .timeline(&loaded.bootstrap, self.selected_session.scope())
+                    .timeline(&loaded.bootstrap, session.scope())
                     .first()
                     .map(|turn| turn.id.clone()),
                 _ => None,
@@ -458,6 +467,7 @@ impl Review {
             None
         };
         if on_turn {
+            self.pending_session = Some(session);
             match next_turn {
                 Some(turn_id) => {
                     self.switch_to(DiffSource::Turn, None, None, Some(turn_id), dark, cx);
@@ -467,6 +477,7 @@ impl Review {
                 }
             }
         } else {
+            self.selected_session = session;
             cx.notify();
         }
     }
@@ -720,6 +731,7 @@ impl Review {
         self.reset_worktrees();
         self.reset_refs();
         self.selected_session = SelectedSession::Unselected;
+        self.pending_session = None;
         self.reset_comparison(window, cx);
         self.file_query.clear();
         self.file_filter
