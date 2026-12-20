@@ -5,8 +5,8 @@
 //! Redirects and system proxies are disabled and response bodies are bounded.
 
 use crate::wire::{
-    BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, RefsResponse, Turn, TurnStatus,
-    WorktreesResponse,
+    BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, RefsResponse, Session, Turn,
+    TurnStatus, WorktreesResponse,
 };
 use reqwest::blocking::{Client, Response};
 use reqwest::header::HeaderValue;
@@ -389,6 +389,66 @@ impl Connection {
             .is_some_and(|worktree| worktree != bootstrap.repo.path)
     }
 
+    /// Sessions this connection may expose in the session control.
+    ///
+    /// Non-Pi sessions come from the bootstrap snapshot as-is. Pi sessions are
+    /// fail-closed: only the session pinned by the review link can be exposed,
+    /// matching `turn_accessible`. This keeps an unpinned connection (or one
+    /// pinned to another Pi session) from surfacing an inaccessible Pi session.
+    pub fn sessions<'a>(&self, bootstrap: &'a BootstrapResponse) -> Vec<&'a Session> {
+        bootstrap
+            .sessions
+            .iter()
+            .filter(|session| self.session_accessible(session, bootstrap))
+            .collect()
+    }
+
+    fn session_accessible(&self, session: &Session, bootstrap: &BootstrapResponse) -> bool {
+        if !session.id.starts_with("pi:") {
+            return true;
+        }
+        self.session.as_deref() == Some(session.id.as_str())
+            && bootstrap.sessions.iter().any(|s| s.id == session.id)
+    }
+
+    /// Default session selection for a loaded bootstrap, matching the browser
+    /// (`client/src/App.tsx`): no permitted session selects local captures,
+    /// one selects that session, several start unselected, a requested ready
+    /// turn selects its session when accessible, and a pinned link session
+    /// overrides the default (or falls back to local captures when unavailable).
+    pub fn default_session(&self, bootstrap: &BootstrapResponse) -> SelectedSession {
+        let permitted = self.sessions(bootstrap);
+        let mut selected = match permitted.len() {
+            0 => SelectedSession::Manual,
+            1 => SelectedSession::Session(permitted[0].id.clone()),
+            _ => SelectedSession::Unselected,
+        };
+        if let Some(requested_id) = &self.turn_id
+            && let Some(turn) = bootstrap.turns.iter().find(|turn| {
+                &turn.id == requested_id
+                    && turn.status == TurnStatus::Ready
+                    && self.turn_accessible(turn, bootstrap)
+            })
+        {
+            if permitted
+                .iter()
+                .any(|session| session.id == turn.session_id)
+            {
+                selected = SelectedSession::Session(turn.session_id.clone());
+            } else if turn.session_id != "local" {
+                selected = SelectedSession::Unselected;
+            }
+        }
+        if let Some(pinned) = &self.session {
+            if permitted.iter().any(|session| &session.id == pinned) {
+                selected = SelectedSession::Session(pinned.clone());
+            } else {
+                selected = SelectedSession::Manual;
+            }
+        }
+        selected
+    }
+
     /// Ready turns visible to the given selected session, mirroring the
     /// browser's turn dropdown (`None` = no session chosen). Only turns the
     /// service exposes and this connection may access are listed; a linked
@@ -399,17 +459,40 @@ impl Connection {
         bootstrap: &'a BootstrapResponse,
         session: Option<&str>,
     ) -> Vec<&'a Turn> {
+        self.scoped_timeline(bootstrap, session, false)
+    }
+
+    /// Selected-session timeline including both ready and capturing turns.
+    ///
+    /// This applies the same exposure, linked-worktree and pinned-Pi rules as
+    /// `timeline`, but keeps capturing turns so the UI can show capture status
+    /// without iterating the raw bootstrap snapshot.
+    pub fn session_timeline<'a>(
+        &self,
+        bootstrap: &'a BootstrapResponse,
+        session: Option<&str>,
+    ) -> Vec<&'a Turn> {
+        self.scoped_timeline(bootstrap, session, true)
+    }
+
+    fn scoped_timeline<'a>(
+        &self,
+        bootstrap: &'a BootstrapResponse,
+        session: Option<&str>,
+        include_capturing: bool,
+    ) -> Vec<&'a Turn> {
         if self.linked_worktree(bootstrap) {
             return Vec::new();
         }
-        let scoped = session;
         bootstrap
             .turns
             .iter()
             .filter(|turn| {
-                turn.status == TurnStatus::Ready
+                let status_visible = turn.status == TurnStatus::Ready
+                    || (include_capturing && turn.status == TurnStatus::Capturing);
+                status_visible
                     && self.turn_accessible(turn, bootstrap)
-                    && scoped.is_none_or(|id| turn.session_id == id || turn.session_id == "local")
+                    && session.is_none_or(|id| turn.session_id == id || turn.session_id == "local")
             })
             .collect()
     }
@@ -480,25 +563,7 @@ impl Connection {
             None => None,
         };
 
-        let mut selected = match sessions.len() {
-            0 => SelectedSession::Manual,
-            1 => SelectedSession::Session(sessions[0].id.clone()),
-            _ => SelectedSession::Unselected,
-        };
-        if let Some(turn) = requested_turn {
-            if sessions.iter().any(|s| s.id == turn.session_id) {
-                selected = SelectedSession::Session(turn.session_id.clone());
-            } else if turn.session_id != "local" {
-                selected = SelectedSession::Unselected;
-            }
-        }
-        if let Some(pinned) = &self.session {
-            if sessions.iter().any(|s| &s.id == pinned) {
-                selected = SelectedSession::Session(pinned.clone());
-            } else {
-                selected = SelectedSession::Manual;
-            }
-        }
+        let selected = self.default_session(bootstrap);
 
         let turn = match requested_turn {
             Some(turn) => Some(turn),
@@ -534,10 +599,26 @@ impl Connection {
     }
 }
 
-enum SelectedSession {
+/// Session scope used by the review timeline, matching the browser's three
+/// states: a concrete session, manual/local captures, or no session chosen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedSession {
     Session(String),
     Manual,
     Unselected,
+}
+
+impl SelectedSession {
+    /// Argument to pass to `Connection::timeline` / `session_timeline`.
+    /// Manual selection behaves like the local session; unselected lists every
+    /// accessible turn, like the browser before a session is chosen.
+    pub fn scope(&self) -> Option<&str> {
+        match self {
+            Self::Session(id) => Some(id),
+            Self::Manual => Some("local"),
+            Self::Unselected => None,
+        }
+    }
 }
 
 fn auto_turn<'a>(
@@ -1136,6 +1217,156 @@ mod tests {
         );
         let none: Vec<&str> = Vec::new();
         assert_eq!(ids(&pinned.pinned_timeline(&empty)), none);
+    }
+
+    #[test]
+    fn exposes_permitted_sessions_and_ready_capturing_timeline() {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let other_pi = "pi:ffffffffffffffffffffffffffffffff";
+        let herdr = "herdr:abcdef0123456789abcdef0123456789";
+        let mut capturing_local = ready_turn("local-capturing", "local");
+        capturing_local.status = TurnStatus::Capturing;
+        let mut capturing_herdr = ready_turn("herdr-capturing", herdr);
+        capturing_herdr.status = TurnStatus::Capturing;
+        let mut capturing_pi = ready_turn("pi-capturing", pi);
+        capturing_pi.status = TurnStatus::Capturing;
+        let bootstrap = bootstrap_value(
+            vec![
+                ready_turn("pi-turn", pi),
+                ready_turn("other-pi-turn", other_pi),
+                capturing_pi,
+                ready_turn("herdr-turn", herdr),
+                capturing_herdr,
+                ready_turn("local-turn", "local"),
+                capturing_local,
+            ],
+            vec![session(other_pi), session(pi), session(herdr)],
+        );
+        fn ids<'a>(turns: &[&'a Turn]) -> Vec<&'a str> {
+            turns.iter().map(|turn| turn.id.as_str()).collect()
+        }
+        fn session_ids<'a>(sessions: &[&'a Session]) -> Vec<&'a str> {
+            sessions.iter().map(|session| session.id.as_str()).collect()
+        }
+
+        let unpinned = Connection::parse("http://127.0.0.1:3000/?source=worktree").unwrap();
+        assert_eq!(session_ids(&unpinned.sessions(&bootstrap)), vec![herdr]);
+        assert_eq!(
+            unpinned.default_session(&bootstrap),
+            SelectedSession::Session(herdr.to_string())
+        );
+        assert_eq!(
+            ids(&unpinned.timeline(&bootstrap, Some(herdr))),
+            vec!["herdr-turn", "local-turn"]
+        );
+        assert_eq!(
+            ids(&unpinned.session_timeline(&bootstrap, Some(herdr))),
+            vec![
+                "herdr-turn",
+                "herdr-capturing",
+                "local-turn",
+                "local-capturing"
+            ]
+        );
+        // Unselected lists every accessible session turn, never inaccessible Pi.
+        assert_eq!(
+            ids(&unpinned.session_timeline(&bootstrap, None)),
+            vec![
+                "herdr-turn",
+                "herdr-capturing",
+                "local-turn",
+                "local-capturing"
+            ]
+        );
+
+        let linked =
+            Connection::parse("http://127.0.0.1:3000/?worktree=%2Ftmp%2Flinked&source=worktree")
+                .unwrap();
+        assert!(linked.timeline(&bootstrap, None).is_empty());
+        assert!(linked.session_timeline(&bootstrap, Some(herdr)).is_empty());
+
+        let pinned = Connection::parse(&format!(
+            "http://127.0.0.1:3000/?session={pi}#review=abcdef0123456789"
+        ))
+        .unwrap();
+        // Only the pinned Pi session and non-Pi sessions are exposed.
+        assert_eq!(session_ids(&pinned.sessions(&bootstrap)), vec![pi, herdr]);
+        assert_eq!(
+            pinned.default_session(&bootstrap),
+            SelectedSession::Session(pi.to_string())
+        );
+        assert_eq!(
+            ids(&pinned.timeline(&bootstrap, Some(pi))),
+            vec!["pi-turn", "local-turn"]
+        );
+        assert_eq!(
+            ids(&pinned.session_timeline(&bootstrap, Some(pi))),
+            vec!["pi-turn", "pi-capturing", "local-turn", "local-capturing"]
+        );
+        // Another Pi session's turns stay inaccessible even on a pinned link.
+        assert_eq!(
+            ids(&pinned.session_timeline(&bootstrap, Some(other_pi))),
+            vec!["local-turn", "local-capturing"]
+        );
+
+        // A disconnected pinned session falls back to local captures only.
+        let missing = bootstrap_value(
+            vec![
+                ready_turn("pi-turn", pi),
+                ready_turn("herdr-turn", herdr),
+                ready_turn("local-turn", "local"),
+            ],
+            vec![],
+        );
+        let selected = pinned.default_session(&missing);
+        assert_eq!(selected, SelectedSession::Manual);
+        assert_eq!(
+            ids(&pinned.session_timeline(&missing, selected.scope())),
+            vec!["local-turn"]
+        );
+    }
+
+    #[test]
+    fn defaults_session_like_the_browser() {
+        let herdr = "herdr:abcdef0123456789abcdef0123456789";
+        let second = "herdr:11111111111111111111111111111111";
+        let bootstrap = bootstrap_value(
+            vec![
+                ready_turn("other-turn", second),
+                ready_turn("requested-turn", herdr),
+                ready_turn("local-turn", "local"),
+            ],
+            vec![session(herdr), session(second)],
+        );
+        let plain = Connection::parse("http://127.0.0.1:3000/?source=worktree").unwrap();
+        assert_eq!(
+            plain.default_session(&bootstrap),
+            SelectedSession::Unselected
+        );
+
+        let empty = bootstrap_value(vec![], vec![]);
+        assert_eq!(plain.default_session(&empty), SelectedSession::Manual);
+
+        let single = bootstrap_value(vec![], vec![session(herdr)]);
+        assert_eq!(
+            plain.default_session(&single),
+            SelectedSession::Session(herdr.to_string())
+        );
+
+        let requested =
+            Connection::parse("http://127.0.0.1:3000/?source=worktree&turnId=requested-turn")
+                .unwrap();
+        assert_eq!(
+            requested.default_session(&bootstrap),
+            SelectedSession::Session(herdr.to_string())
+        );
+
+        let local_requested =
+            Connection::parse("http://127.0.0.1:3000/?source=worktree&turnId=local-turn").unwrap();
+        assert_eq!(
+            local_requested.default_session(&bootstrap),
+            SelectedSession::Unselected
+        );
     }
 
     struct FakeResponse {
