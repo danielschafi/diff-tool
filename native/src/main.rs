@@ -6,6 +6,7 @@ use diff_tool_native::{
     api::Connection,
     paint,
     rows::{self, Row},
+    state::{self, UiState},
     wire::{BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus},
 };
 
@@ -15,7 +16,7 @@ use gpui::{
     WindowOptions, div, list, prelude::*, px, size,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _,
+    ActiveTheme, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     label::Label,
@@ -34,6 +35,7 @@ struct Loaded {
     list: ListState,
     file_list: ListState,
     selected_file: usize,
+    reviewed: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -59,6 +61,8 @@ struct Review {
     ref_results: Vec<RefSuggestion>,
     ref_searching: bool,
     ref_generation: u64,
+    store: UiState,
+    state_file: Option<std::path::PathBuf>,
 }
 
 struct BenchState {
@@ -94,13 +98,19 @@ impl Review {
         if bench.is_none() {
             link.focus_handle(cx).focus(window, cx);
         }
+        let state_file = state::state_path();
+        let store = state_file
+            .as_ref()
+            .map(|p| state::load_from(p))
+            .unwrap_or_default();
+        let split = bench.is_none() && store.split;
         Self {
             bench,
             link,
             phase: Phase::Link,
             loaded: None,
             connection: None,
-            split: false,
+            split,
             generation: 0,
             load_task: None,
             switching: false,
@@ -109,6 +119,8 @@ impl Review {
             ref_results: Vec::new(),
             ref_searching: false,
             ref_generation: 0,
+            store,
+            state_file,
         }
     }
 
@@ -120,6 +132,7 @@ impl Review {
         self.generation += 1;
         let generation = self.generation;
         self.phase = Phase::Loading;
+        let split = self.split;
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -128,7 +141,7 @@ impl Review {
                     let connection = Connection::parse(&text)?;
                     let stored = connection.clone();
                     let (bootstrap, diff) = connection.load()?;
-                    let indexed = rows::index(&diff, false);
+                    let indexed = rows::index(&diff, split);
                     Ok::<_, String>((stored, bootstrap, diff, indexed))
                 })
                 .await;
@@ -141,6 +154,12 @@ impl Review {
                         view.connection = Some(stored);
                         let count = indexed.len();
                         let files = diff.files.len();
+                        let reviewed = view
+                            .store
+                            .reviewed
+                            .get(&diff.id)
+                            .cloned()
+                            .unwrap_or_default();
                         view.loaded = Some(Loaded {
                             bootstrap,
                             diff: Rc::new(diff),
@@ -148,8 +167,8 @@ impl Review {
                             list: ListState::new(count, ListAlignment::Top, px(240.)),
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
                             selected_file: 0,
+                            reviewed,
                         });
-                        view.split = false;
                         view.phase = Phase::Loaded;
                     }
                     Err(message) => view.phase = Phase::Failed(message),
@@ -203,6 +222,12 @@ impl Review {
                         if let Some(loaded) = &mut view.loaded {
                             let count = indexed.len();
                             let files = diff.files.len();
+                            loaded.reviewed = view
+                                .store
+                                .reviewed
+                                .get(&diff.id)
+                                .cloned()
+                                .unwrap_or_default();
                             loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
                             loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
                             loaded.selected_file = 0;
@@ -283,6 +308,30 @@ impl Review {
             });
         }
         loaded.rows = new_rows;
+        self.store.split = self.split;
+        self.save_store();
+        cx.notify();
+    }
+
+    fn save_store(&self) {
+        if let Some(path) = &self.state_file {
+            let _ = state::save_to(path, &self.store);
+        }
+    }
+
+    fn toggle_reviewed(&mut self, file_id: &str, cx: &mut Context<Self>) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        if let Some(pos) = loaded.reviewed.iter().position(|id| id == file_id) {
+            loaded.reviewed.remove(pos);
+        } else {
+            loaded.reviewed.push(file_id.to_string());
+        }
+        let reviewed = loaded.reviewed.clone();
+        let diff_id = loaded.diff.id.clone();
+        self.store.reviewed.insert(diff_id, reviewed);
+        self.save_store();
         cx.notify();
     }
 
@@ -355,6 +404,13 @@ impl Review {
 
         let repo = &loaded.bootstrap.repo;
         let summary = &diff.summary;
+        let reviewed_count = loaded
+            .reviewed
+            .iter()
+            .filter(|id| diff.files.iter().any(|f| &f.id == *id))
+            .count();
+        let reviewed_set: Rc<std::collections::HashSet<String>> =
+            Rc::new(loaded.reviewed.iter().cloned().collect());
         let rail = div()
             .w(px(224.))
             .flex_none()
@@ -369,14 +425,18 @@ impl Review {
                     .py_2()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(format!("Files  {}", diff.files.len())),
+                    .child(format!(
+                        "Files {} · {} reviewed",
+                        diff.files.len(),
+                        reviewed_count
+                    )),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(list(
                 loaded.file_list.clone(),
                 {
                     let diff = diff.clone();
-                    move |ix, _, cx| {
-                        let theme = cx.theme();
+                    let reviewed_set = reviewed_set.clone();
+                    move |ix, _, _cx| {
                         let file = &diff.files[ix];
                         let letter = match file.status {
                             diff_tool_native::wire::FileStatus::Added => "A",
@@ -391,6 +451,9 @@ impl Review {
                             file.new_path.as_str()
                         };
                         let target = entity.clone();
+                        let toggle_target = entity.clone();
+                        let is_reviewed = reviewed_set.contains(&file.id);
+                        let file_id = file.id.clone();
                         div()
                             .id(("file", ix))
                             .flex()
@@ -408,10 +471,18 @@ impl Review {
                             .child(div().w(px(14.)).text_center().child(letter))
                             .child(div().flex_1().min_w_0().truncate().child(path.to_string()))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("+{} −{}", file.additions, file.deletions)),
+                                Button::new(format!("rev-{ix}"))
+                                    .small()
+                                    .label(if is_reviewed {
+                                        "✓".to_string()
+                                    } else {
+                                        format!("+{} −{}", file.additions, file.deletions)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        toggle_target.update(cx, |view, cx| {
+                                            view.toggle_reviewed(&file_id, cx)
+                                        });
+                                    }),
                             )
                             .into_any_element()
                     }
@@ -876,6 +947,19 @@ mod tests {
             Root::new(review, window, cx)
         });
         let view = view.unwrap();
+        // Isolate persisted UI state from the developer machine.
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-load-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.state_file = Some(state_path.clone());
+                view.store = UiState::default();
+                view.split = false;
+            })
+        });
         let link = cx.update(|_, cx| view.read(cx).link.clone());
         cx.update(|window, cx| {
             link.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
@@ -991,5 +1075,53 @@ mod tests {
                 DiffSource::Worktree
             );
         });
+    }
+
+    #[gpui::test]
+    fn toggling_reviewed_persists_per_diff(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = fake_service();
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-reviewed-test-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.state_file = Some(state_path.clone());
+                view.store = UiState::default();
+                view.split = false;
+            })
+        });
+        let link = cx.update(|_, cx| view.read(cx).link.clone());
+        cx.update(|window, cx| {
+            link.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
+            link.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().reviewed,
+                vec!["f1".to_string()]
+            );
+        });
+        let saved = state::load_from(&state_path);
+        assert_eq!(saved.reviewed["d1"], vec!["f1".to_string()]);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        let saved = state::load_from(&state_path);
+        assert!(saved.reviewed["d1"].is_empty());
+        let _ = std::fs::remove_file(&state_path);
     }
 }
