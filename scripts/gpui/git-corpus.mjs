@@ -5,7 +5,7 @@
 // Without --write, compare fresh responses with the checked-in fixtures.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getDiff } from '../../server/git.ts';
@@ -15,7 +15,9 @@ import { getDiff } from '../../server/git.ts';
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('GIT_')) delete process.env[key];
 }
-const root = await mkdtemp(join(tmpdir(), 'diff-tool-corpus-'));
+// Git canonicalizes macOS /var symlinks when resolving submodule paths, so run
+// everything under the real (unsymlinked) temporary directory on every host.
+const root = await realpath(await mkdtemp(join(tmpdir(), 'diff-tool-corpus-')));
 const fixtures = new URL('../../native/tests/fixtures/git/', import.meta.url);
 const write = process.argv.includes('--write');
 Object.assign(process.env, {
