@@ -1,0 +1,45 @@
+{
+  "id": "submodule",
+  "revision": "e6dcf1d5021901cec48db8efa714d07b83184f958d8bbca36378df551e422763",
+  "source": "worktree",
+  "label": "Current worktree",
+  "base": "9588174acad2b05463e309b2cfc4f305d809f8ed",
+  "target": "9588174acad2b05463e309b2cfc4f305d809f8ed",
+  "files": [
+    {
+      "id": "a471ccea095f07e2a896c5af",
+      "oldPath": "lib/file.txt",
+      "newPath": "lib/file.txt",
+      "status": "modified",
+      "additions": 1,
+      "deletions": 1,
+      "hunks": [
+        {
+          "header": "@@ -1 +1 @@",
+          "oldStart": 1,
+          "newStart": 1,
+          "lines": [
+            {
+              "type": "delete",
+              "text": "one",
+              "oldLine": 1,
+              "newLine": null
+            },
+            {
+              "type": "add",
+              "text": "two",
+              "oldLine": null,
+              "newLine": 1
+            }
+          ]
+        }
+      ],
+      "submodulePath": "lib"
+    }
+  ],
+  "summary": {
+    "files": 1,
+    "additions": 1,
+    "deletions": 1
+  }
+}
