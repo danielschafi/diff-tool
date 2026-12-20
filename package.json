@@ -2,8 +2,8 @@
   "name": "diff-tool",
   "version": "0.1.0",
   "type": "module",
-  "description": "Review Git changes and send inline feedback to your current Pi session.",
-  "keywords": ["pi-package", "git", "diff"],
+  "description": "Review Git changes in your browser. Send inline feedback to Pi, or to Codex, Antigravity and other agents through MCP.",
+  "keywords": ["pi-package", "mcp", "git", "diff"],
   "files": ["dist", "README.md", "integrations/agent-hook/AGENT_INSTRUCTIONS.md"],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
@@ -29,7 +29,7 @@
     "install:pi": "npm run build && pi install .",
     "start": "tsx server/index.ts",
     "hook": "node bin/diff-tool.ts",
-    "test": "tsx --test server/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
+    "test": "tsx --test server/*.test.ts bin/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
   },
   "dependencies": {
     "@fastify/static": "^8.2.0",
