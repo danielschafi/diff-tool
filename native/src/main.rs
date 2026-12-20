@@ -35,6 +35,8 @@ struct Loaded {
     rows: Rc<Vec<Row>>,
     list: ListState,
     file_list: ListState,
+    /// Visible file-list positions mapped to indexes in `diff.files`.
+    file_map: Rc<Vec<usize>>,
     selected_file: usize,
     reviewed: Vec<String>,
     highlights: Rc<Highlights>,
@@ -74,6 +76,8 @@ struct Review {
     ref_task: Option<Task<()>>,
     ref_query: Option<String>,
     ref_error: Option<String>,
+    file_filter: Entity<InputState>,
+    file_query: String,
     store: UiState,
     state_file: Option<std::path::PathBuf>,
     state_warning: Option<&'static str>,
@@ -112,6 +116,17 @@ impl Review {
                     cx.notify();
                 }
                 _ => {}
+            },
+        )
+        .detach();
+        let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a file…"));
+        cx.subscribe_in(
+            &file_filter,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.refresh_file_filter(cx);
+                }
             },
         )
         .detach();
@@ -156,6 +171,8 @@ impl Review {
             ref_task: None,
             ref_query: None,
             ref_error: None,
+            file_filter,
+            file_query: String::new(),
             store,
             state_file,
             state_warning,
@@ -197,7 +214,8 @@ impl Review {
                             view.single_file.then_some(selected_file),
                         );
                         let count = indexed.len();
-                        let files = diff.files.len();
+                        let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
+                        let files = file_map.len();
                         let reviewed = view
                             .store
                             .reviewed
@@ -210,6 +228,7 @@ impl Review {
                             rows: Rc::new(indexed),
                             list: ListState::new(count, ListAlignment::Top, px(240.)),
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
+                            file_map,
                             selected_file,
                             reviewed,
                             highlights: Rc::new(highlights),
@@ -280,7 +299,8 @@ impl Review {
                             view.single_file.then_some(selected_file),
                         );
                         let count = indexed.len();
-                        let files = diff.files.len();
+                        let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
+                        let files = file_map.len();
                         let reviewed = view
                             .store
                             .reviewed
@@ -291,6 +311,7 @@ impl Review {
                             loaded.reviewed = reviewed;
                             loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
                             loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
+                            loaded.file_map = file_map;
                             loaded.selected_file = selected_file;
                             loaded.rows = Rc::new(indexed);
                             loaded.diff = Rc::new(diff);
@@ -302,6 +323,22 @@ impl Review {
                 cx.notify();
             });
         }));
+    }
+
+    fn refresh_file_filter(&mut self, cx: &mut Context<Self>) {
+        let query = self.file_filter.read(cx).value().to_string();
+        self.set_file_query(query, cx);
+    }
+
+    fn set_file_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.file_query = query;
+        let query = self.file_query.clone();
+        if let Some(loaded) = &mut self.loaded {
+            let file_map = Rc::new(filtered_file_indexes(&loaded.diff, &query));
+            loaded.file_list.reset(file_map.len());
+            loaded.file_map = file_map;
+        }
+        cx.notify();
     }
 
     fn reset_refs(&mut self) {
@@ -359,6 +396,9 @@ impl Review {
         self.switching = false;
         self.switch_error = None;
         self.reset_refs();
+        self.file_query.clear();
+        self.file_filter
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.ref_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.phase = Phase::Link;
@@ -515,14 +555,30 @@ impl Review {
         let Some(loaded) = &self.loaded else {
             return;
         };
+        if loaded.file_map.is_empty() {
+            return;
+        }
         let Some(current) = self.current_file(loaded) else {
             return;
         };
-        let last = loaded.diff.files.len() - 1;
-        let target = if delta < 0 {
-            current.saturating_sub(1)
+        let map = &loaded.file_map;
+        let target = if let Some(pos) = map.iter().position(|&file| file == current) {
+            let next = if delta < 0 {
+                pos.saturating_sub(1)
+            } else {
+                (pos + 1).min(map.len() - 1)
+            };
+            map[next]
+        } else if delta < 0 {
+            match map.iter().rev().copied().find(|&file| file < current) {
+                Some(file) => file,
+                None => return,
+            }
         } else {
-            (current + 1).min(last)
+            match map.iter().copied().find(|&file| file > current) {
+                Some(file) => file,
+                None => return,
+            }
         };
         if target != current {
             self.goto_file(target, cx);
@@ -614,6 +670,7 @@ impl Review {
         let theme = cx.theme().clone();
         let diff = loaded.diff.clone();
         let indexed = loaded.rows.clone();
+        let file_map = loaded.file_map.clone();
         let split = self.split;
         let single_file = self.single_file;
         let selected_file = loaded.selected_file;
@@ -628,34 +685,47 @@ impl Review {
             .count();
         let reviewed_set: Rc<std::collections::HashSet<String>> =
             Rc::new(loaded.reviewed.iter().cloned().collect());
-        let rail = div()
-            .w(px(224.))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "Files {} · {} reviewed",
-                        diff.files.len(),
-                        reviewed_count
-                    )),
+        let files_label = if self.file_query.is_empty() {
+            format!("Files {} · {} reviewed", diff.files.len(), reviewed_count)
+        } else {
+            format!(
+                "Files {}/{} · {} reviewed",
+                file_map.len(),
+                diff.files.len(),
+                reviewed_count
             )
-            .child(div().flex_1().min_h_0().overflow_hidden().child(list(
-                loaded.file_list.clone(),
-                {
+        };
+        let rail_list: gpui::AnyElement = if file_map.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_3()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(if diff.files.is_empty() {
+                    "No changed files in this diff"
+                } else {
+                    "No matching files"
+                })
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list(loaded.file_list.clone(), {
                     let diff = diff.clone();
                     let reviewed_set = reviewed_set.clone();
                     let rail_theme = theme.clone();
+                    let file_map = file_map.clone();
                     move |ix, _, _cx| {
-                        let file = &diff.files[ix];
+                        let Some(&file_ix) = file_map.get(ix) else {
+                            return div().into_any_element();
+                        };
+                        let file = &diff.files[file_ix];
                         let letter = match file.status {
                             diff_tool_native::wire::FileStatus::Added => "A",
                             diff_tool_native::wire::FileStatus::Deleted => "D",
@@ -673,7 +743,7 @@ impl Review {
                         let is_reviewed = reviewed_set.contains(&file.id);
                         let file_id = file.id.clone();
                         let item = div()
-                            .id(("file", ix))
+                            .id(("file", file_ix))
                             .flex()
                             .items_center()
                             .gap_2()
@@ -682,14 +752,14 @@ impl Review {
                             .cursor_pointer()
                             .on_click(move |_, window, cx| {
                                 target.update(cx, |view, cx| {
-                                    view.goto_file(ix, cx);
+                                    view.goto_file(file_ix, cx);
                                     let _ = window;
                                 });
                             })
                             .child(div().w(px(14.)).text_center().child(letter))
                             .child(div().flex_1().min_w_0().truncate().child(path.to_string()))
                             .child(
-                                Button::new(format!("rev-{ix}"))
+                                Button::new(format!("rev-{file_ix}"))
                                     .small()
                                     .label(if is_reviewed {
                                         "✓".to_string()
@@ -702,14 +772,38 @@ impl Review {
                                         });
                                     }),
                             );
-                        if ix == selected_file {
+                        if file_ix == selected_file {
                             item.bg(rail_theme.muted).into_any_element()
                         } else {
                             item.into_any_element()
                         }
                     }
-                },
-            )));
+                }))
+                .into_any_element()
+        };
+        let rail = div()
+            .w(px(224.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(files_label),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .child(Input::new(&self.file_filter).aria_label("Find a file")),
+            )
+            .child(rail_list);
 
         let mut source_bar = div()
             .flex()
@@ -967,6 +1061,29 @@ impl Review {
             .child(nav_bar)
             .child(div().flex().flex_1().min_h_0().child(rail).child(main))
     }
+}
+
+fn filtered_file_indexes(diff: &DiffResponse, query: &str) -> Vec<usize> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return (0..diff.files.len()).collect();
+    }
+    diff.files
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, file)| {
+            let path = if file.new_path.is_empty() {
+                if file.old_path.is_empty() {
+                    "Untitled file"
+                } else {
+                    file.old_path.as_str()
+                }
+            } else {
+                file.new_path.as_str()
+            };
+            path.to_lowercase().contains(&needle).then_some(ix)
+        })
+        .collect()
 }
 
 fn turn_label(turn: &Turn) -> String {
@@ -1865,6 +1982,180 @@ mod tests {
             let expected = rows::index_view(&loaded.diff, true, None);
             assert_eq!(loaded.rows.len(), expected.len());
             assert_eq!(loaded.rows.len(), 9);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    fn set_file_filter(cx: &mut gpui::VisualTestContext, view: Entity<Review>, query: &str) {
+        let filter = cx.update(|_, cx| view.read(cx).file_filter.clone());
+        cx.update(|window, cx| {
+            filter.update(cx, |state, cx| state.set_value(query, window, cx));
+            // `set_value` does not emit InputEvent::Change, so run the same
+            // refresh the input subscriber invokes when the user types.
+            view.update(cx, |view, cx| view.refresh_file_filter(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn file_filter_maps_nonzero_index_to_original_file(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-filter-index-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        set_file_filter(cx, view.clone(), "B.TS");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.file_map.as_slice(), &[1]);
+            assert_eq!(loaded.file_list.item_count(), 1);
+            assert_eq!(view.file_query, "B.TS");
+        });
+        // Navigation follows the filtered map and jumps to the original index.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert_eq!(loaded.list.logical_scroll_top().item_ix, 6);
+            assert_eq!(loaded.rows[6].file(), 1);
+        });
+        // Clearing restores every file without changing the selected index.
+        set_file_filter(cx, view.clone(), "");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.file_map.as_slice(), &[0, 1]);
+            assert_eq!(loaded.file_list.item_count(), 2);
+            assert_eq!(loaded.selected_file, 1);
+            assert!(view.file_query.is_empty());
+        });
+        // Typing into the GPUI input emits Change and refreshes the mapping.
+        let filter = cx.update(|_, cx| view.read(cx).file_filter.clone());
+        cx.update(|window, cx| {
+            filter.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("b");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.file_map.as_slice(), &[1]);
+            assert_eq!(view.file_query, "b");
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn file_filter_no_matches_and_source_switch_are_safe(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-filter-empty-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        set_file_filter(cx, view.clone(), "missing");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert!(loaded.file_map.is_empty());
+            assert_eq!(loaded.file_list.item_count(), 0);
+        });
+        // Zero matches must not break navigation, hunks or single-file mode.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.set_single_file(true, cx);
+                view.next_file(cx);
+                view.previous_file(cx);
+                view.next_hunk(cx);
+                view.previous_hunk(cx);
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert!(loaded.file_map.is_empty());
+            assert_eq!(loaded.selected_file, 0);
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        // A source switch rebuilds the mapping with the active query, and
+        // clearing the query shows the new source's files.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.source, DiffSource::Commit);
+            assert!(loaded.file_map.is_empty());
+            assert_eq!(loaded.file_list.item_count(), 0);
+        });
+        set_file_filter(cx, view.clone(), "");
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.file_map.as_slice(), &[0, 1]);
+            assert_eq!(loaded.file_list.item_count(), 2);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn file_filter_clears_on_disconnect(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-filter-reset-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        set_file_filter(cx, view.clone(), "b");
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.loaded.as_ref().unwrap().file_map.as_slice(), &[1]);
+        });
+        cx.update(|window, cx| view.update(cx, |view, cx| view.disconnect(window, cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert_eq!(view.phase, Phase::Link);
+            assert!(view.loaded.is_none());
+            assert!(view.file_query.is_empty());
+            assert!(view.file_filter.read(cx).value().is_empty());
         });
         let _ = std::fs::remove_file(&state_path);
     }
