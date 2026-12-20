@@ -4,6 +4,7 @@ mod stream;
 use composer::Composer;
 use diff_tool_native::{
     api::Connection,
+    highlight::{self, Highlights},
     paint,
     rows::{self, Row},
     state::{self, UiState},
@@ -36,6 +37,14 @@ struct Loaded {
     file_list: ListState,
     selected_file: usize,
     reviewed: Vec<String>,
+    highlights: Rc<Highlights>,
+}
+
+fn is_dark(appearance: gpui::WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -124,7 +133,7 @@ impl Review {
         }
     }
 
-    fn connect(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.phase == Phase::Loading {
             return;
         }
@@ -133,6 +142,7 @@ impl Review {
         let generation = self.generation;
         self.phase = Phase::Loading;
         let split = self.split;
+        let dark = is_dark(window.appearance());
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -142,7 +152,8 @@ impl Review {
                     let stored = connection.clone();
                     let (bootstrap, diff) = connection.load()?;
                     let indexed = rows::index(&diff, split);
-                    Ok::<_, String>((stored, bootstrap, diff, indexed))
+                    let highlights = highlight::compute(&diff, dark);
+                    Ok::<_, String>((stored, bootstrap, diff, indexed, highlights))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -150,7 +161,7 @@ impl Review {
                     return; // Superseded by a newer connect or a disconnect.
                 }
                 match result {
-                    Ok((stored, bootstrap, diff, indexed)) => {
+                    Ok((stored, bootstrap, diff, indexed, highlights)) => {
                         view.connection = Some(stored);
                         let count = indexed.len();
                         let files = diff.files.len();
@@ -168,6 +179,7 @@ impl Review {
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
                             selected_file: 0,
                             reviewed,
+                            highlights: Rc::new(highlights),
                         });
                         view.phase = Phase::Loaded;
                     }
@@ -184,6 +196,7 @@ impl Review {
         target: Option<String>,
         base: Option<String>,
         turn_id: Option<String>,
+        dark: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(connection) = self.connection.clone() else {
@@ -209,7 +222,8 @@ impl Review {
                         turn_id.as_deref(),
                     )?;
                     let indexed = rows::index(&diff, split);
-                    Ok::<_, String>((diff, indexed))
+                    let highlights = highlight::compute(&diff, dark);
+                    Ok::<_, String>((diff, indexed, highlights))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -218,7 +232,7 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, indexed)) => {
+                    Ok((diff, indexed, highlights)) => {
                         if let Some(loaded) = &mut view.loaded {
                             let count = indexed.len();
                             let files = diff.files.len();
@@ -233,6 +247,7 @@ impl Review {
                             loaded.selected_file = 0;
                             loaded.rows = Rc::new(indexed);
                             loaded.diff = Rc::new(diff);
+                            loaded.highlights = Rc::new(highlights);
                         }
                     }
                     Err(message) => view.switch_error = Some(message),
@@ -506,8 +521,9 @@ impl Review {
                         Button::new("src-worktree")
                             .label("Worktree")
                             .disabled(self.switching)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.switch_to(DiffSource::Worktree, None, None, None, cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let dark = is_dark(window.appearance());
+                                this.switch_to(DiffSource::Worktree, None, None, None, dark, cx);
                             })),
                     )
                     .child(div().w(px(260.)).child(
@@ -540,14 +556,22 @@ impl Review {
                 chips = chips.child(
                     Button::new(format!("ref-chip-{ix}"))
                         .label(format!("{} · {kind}", suggestion.name))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.ref_results.clear();
                             let source = if suggestion.kind == RefKind::Commit {
                                 DiffSource::Commit
                             } else {
                                 DiffSource::Branch
                             };
-                            this.switch_to(source, Some(suggestion.name.clone()), None, None, cx);
+                            let dark = is_dark(window.appearance());
+                            this.switch_to(
+                                source,
+                                Some(suggestion.name.clone()),
+                                None,
+                                None,
+                                dark,
+                                cx,
+                            );
                         })),
                 );
             }
@@ -569,12 +593,14 @@ impl Review {
                         Button::new(format!("turn-{turn_id}"))
                             .label(label)
                             .disabled(self.switching)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let dark = is_dark(window.appearance());
                                 this.switch_to(
                                     DiffSource::Turn,
                                     None,
                                     None,
                                     Some(turn_id.clone()),
+                                    dark,
                                     cx,
                                 );
                             })),
@@ -617,7 +643,10 @@ impl Review {
                 .overflow_hidden()
                 .child(list(loaded.list.clone(), {
                     let main_diff = diff.clone();
-                    move |ix, _, cx| paint::row(&main_diff, indexed[ix], split, cx)
+                    let highlights = loaded.highlights.clone();
+                    move |ix, _, cx| {
+                        paint::row(&main_diff, indexed[ix], split, Some(&highlights), cx)
+                    }
                 }))
                 .into_any_element()
         };
@@ -1049,9 +1078,17 @@ mod tests {
             assert!(!view.ref_searching);
         });
 
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
             view.update(cx, |view, cx| {
-                view.switch_to(DiffSource::Turn, None, None, Some("turn-1".into()), cx)
+                view.switch_to(
+                    DiffSource::Turn,
+                    None,
+                    None,
+                    Some("turn-1".into()),
+                    dark,
+                    cx,
+                )
             })
         });
         cx.run_until_parked();
@@ -1062,9 +1099,10 @@ mod tests {
             assert_eq!(view.loaded.as_ref().unwrap().diff.source, DiffSource::Turn);
         });
 
-        cx.update(|_, cx| {
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
             view.update(cx, |view, cx| {
-                view.switch_to(DiffSource::Worktree, None, None, None, cx)
+                view.switch_to(DiffSource::Worktree, None, None, None, dark, cx)
             })
         });
         cx.run_until_parked();
