@@ -47,10 +47,30 @@ use stream::Stream;
 
 use keys::DIFF_CONTEXT;
 
+struct PreIndexedRows {
+    split: bool,
+    single_file: bool,
+    selected_file: usize,
+    rows: Vec<Row>,
+}
+
+enum ScrollAfterIndex {
+    PreserveAnchor {
+        anchor: ListOffset,
+        old_row: Option<Row>,
+        side: Option<rows::AnchorSide>,
+        origin: Option<rows::AnchorSide>,
+    },
+    Top,
+    FileTop(usize),
+    None,
+}
+
 struct Loaded {
     bootstrap: BootstrapResponse,
-    diff: Rc<DiffResponse>,
+    diff: Arc<DiffResponse>,
     rows: Rc<Vec<Row>>,
+    rows_split: bool,
     list: ListState,
     file_list: ListState,
     /// Visible file-list positions mapped to indexes in `diff.files`.
@@ -65,6 +85,21 @@ struct Loaded {
     /// anchored, so returning to the same pair keeps its side; any other pair
     /// falls back to the old-text row.
     anchor_side: Option<(Row, rows::AnchorSide)>,
+}
+
+impl Loaded {
+    fn capture_scroll_anchor(&self) -> ScrollAfterIndex {
+        let anchor = self.list.logical_scroll_top();
+        let old_row = self.rows.get(anchor.item_ix).copied();
+        let side = pair_anchor_side(old_row.as_ref(), self.anchor_side);
+        let origin = old_row.and_then(|row| anchor_side_of(&row)).or(side);
+        ScrollAfterIndex::PreserveAnchor {
+            anchor,
+            old_row,
+            side,
+            origin,
+        }
+    }
 }
 
 fn is_dark(appearance: gpui::WindowAppearance) -> bool {
@@ -128,6 +163,8 @@ struct Review {
     rail_collapsed: bool,
     generation: u64,
     load_task: Option<Task<()>>,
+    layout_generation: u64,
+    layout_task: Option<Task<()>>,
     switching: bool,
     switch_error: Option<String>,
     worktrees: Option<Vec<Worktree>>,
@@ -357,6 +394,8 @@ impl Review {
             rail_collapsed: false,
             generation: 0,
             load_task: None,
+            layout_generation: 0,
+            layout_task: None,
             switching: false,
             switch_error: None,
             worktrees: None,
@@ -395,9 +434,22 @@ impl Review {
         let text = self.link.read(cx).value().trim().to_string();
         self.generation += 1;
         let generation = self.generation;
+        self.layout_generation += 1;
+        self.layout_task = None;
+        self.loaded = None;
+        self.connection = None;
+        self.selection = None;
+        self.keyboard_cursor = None;
+        self.switching = false;
+        self.switch_error = None;
         self.reset_worktrees();
+        self.reset_refs();
+        self.selected_session = SelectedSession::Unselected;
+        self.pending_session = None;
         self.phase = Phase::Loading;
         let dark = is_dark(window.appearance());
+        let split = self.split;
+        let single_file = self.single_file;
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -407,25 +459,42 @@ impl Review {
                     let stored = connection.clone();
                     let (bootstrap, diff) = connection.load()?;
                     let highlights = highlight::compute(&diff, dark);
-                    Ok::<_, String>((stored, bootstrap, diff, highlights))
+                    let indexed = rows::index_view(&diff, split, single_file.then_some(0));
+                    Ok::<_, String>((
+                        stored,
+                        bootstrap,
+                        diff,
+                        highlights,
+                        PreIndexedRows {
+                            split,
+                            single_file,
+                            selected_file: 0,
+                            rows: indexed,
+                        },
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if view.generation != generation {
                     return; // Superseded by a newer connect or a disconnect.
                 }
+                view.layout_generation += 1;
+                view.layout_task = None;
                 match result {
-                    Ok((stored, bootstrap, diff, highlights)) => {
+                    Ok((stored, bootstrap, diff, highlights, preindexed)) => {
                         view.selected_session = stored.default_session(&bootstrap);
                         let tree = stored.selected_worktree().unwrap_or(&bootstrap.repo.path);
                         let key = reviewed_key(&diff, tree);
                         view.connection = Some(stored);
                         let selected_file = 0;
-                        let indexed = rows::index_view(
-                            &diff,
-                            view.split,
-                            view.single_file.then_some(selected_file),
-                        );
+                        let matches_layout = preindexed.split == view.split
+                            && preindexed.single_file == view.single_file
+                            && preindexed.selected_file == selected_file;
+                        let (indexed, rows_split) = if matches_layout {
+                            (preindexed.rows, preindexed.split)
+                        } else {
+                            (Vec::new(), view.split)
+                        };
                         let count = indexed.len();
                         let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
                         let files = file_map.len();
@@ -435,8 +504,9 @@ impl Review {
                         view.pending_focus_diff = true;
                         view.loaded = Some(Loaded {
                             bootstrap,
-                            diff: Rc::new(diff),
+                            diff: Arc::new(diff),
                             rows: Rc::new(indexed),
+                            rows_split,
                             list: ListState::new(count, ListAlignment::Top, px(240.)),
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
                             file_map,
@@ -446,6 +516,9 @@ impl Review {
                             anchor_side: None,
                         });
                         view.phase = Phase::Loaded;
+                        if !matches_layout {
+                            view.schedule_rows_index(ScrollAfterIndex::None, cx);
+                        }
                     }
                     Err(message) => view.phase = Phase::Failed(message),
                 }
@@ -473,6 +546,13 @@ impl Review {
         let generation = self.generation;
         self.switching = true;
         self.switch_error = None;
+        let split = self.split;
+        let single_file = self.single_file;
+        let previous_id = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
+            .map(|file| file.id.clone());
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -485,7 +565,22 @@ impl Review {
                         turn_id.as_deref(),
                     )?;
                     let highlights = highlight::compute(&diff, dark);
-                    Ok::<_, String>((diff, highlights))
+                    let selected_file = previous_id
+                        .as_deref()
+                        .and_then(|id| diff.files.iter().position(|file| file.id == id))
+                        .unwrap_or(0);
+                    let indexed =
+                        rows::index_view(&diff, split, single_file.then_some(selected_file));
+                    Ok::<_, String>((
+                        diff,
+                        highlights,
+                        PreIndexedRows {
+                            split,
+                            single_file,
+                            selected_file,
+                            rows: indexed,
+                        },
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -494,11 +589,11 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, highlights)) => {
+                    Ok((diff, highlights, preindexed)) => {
                         if let Some(session) = view.pending_session.take() {
                             view.selected_session = session;
                         }
-                        view.apply_loaded_diff(diff, highlights);
+                        view.apply_loaded_diff_with_rows(diff, highlights, Some(preindexed), cx);
                     }
                     Err(message) => {
                         view.pending_session = None;
@@ -516,7 +611,25 @@ impl Review {
     /// exists, and the row view is built from the layout, mode, reviewed
     /// markers and file filter that are current at completion, not from the
     /// values captured when the switch started.
-    fn apply_loaded_diff(&mut self, diff: DiffResponse, highlights: Highlights) {
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn apply_loaded_diff(
+        &mut self,
+        diff: DiffResponse,
+        highlights: Highlights,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_loaded_diff_with_rows(diff, highlights, None, cx);
+    }
+
+    fn apply_loaded_diff_with_rows(
+        &mut self,
+        diff: DiffResponse,
+        highlights: Highlights,
+        preindexed: Option<PreIndexedRows>,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout_generation += 1;
+        self.layout_task = None;
         self.selection = None;
         self.keyboard_cursor = None;
         let previous_id = self
@@ -527,8 +640,16 @@ impl Review {
         let selected_file = previous_id
             .and_then(|id| diff.files.iter().position(|file| file.id == id))
             .unwrap_or(0);
-        let indexed =
-            rows::index_view(&diff, self.split, self.single_file.then_some(selected_file));
+        let preindexed = preindexed.filter(|pre| {
+            pre.split == self.split
+                && pre.single_file == self.single_file
+                && pre.selected_file == selected_file
+        });
+        let needs_reindex = preindexed.is_none();
+        let (indexed, rows_split) = match preindexed {
+            Some(pre) => (pre.rows, pre.split),
+            None => (Vec::new(), self.split),
+        };
         let count = indexed.len();
         let file_map = Rc::new(filtered_file_indexes(&diff, &self.file_query));
         let files = file_map.len();
@@ -549,9 +670,13 @@ impl Review {
             loaded.file_map = file_map;
             loaded.selected_file = selected_file;
             loaded.rows = Rc::new(indexed);
-            loaded.diff = Rc::new(diff);
+            loaded.rows_split = rows_split;
+            loaded.diff = Arc::new(diff);
             loaded.highlights = Rc::new(highlights);
             loaded.anchor_side = None;
+            if needs_reindex {
+                self.schedule_rows_index(ScrollAfterIndex::None, cx);
+            }
         }
     }
 
@@ -608,6 +733,13 @@ impl Review {
         let generation = self.generation;
         self.switching = true;
         self.switch_error = None;
+        let split = self.split;
+        let single_file = self.single_file;
+        let previous_id = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
+            .map(|file| file.id.clone());
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let candidate = connection.with_worktree(worktree.as_deref());
@@ -617,7 +749,22 @@ impl Review {
                 .spawn(async move {
                     let diff = loader.load_diff(DiffSource::Worktree, None, None, None)?;
                     let highlights = highlight::compute(&diff, dark);
-                    Ok::<_, String>((diff, highlights))
+                    let selected_file = previous_id
+                        .as_deref()
+                        .and_then(|id| diff.files.iter().position(|file| file.id == id))
+                        .unwrap_or(0);
+                    let indexed =
+                        rows::index_view(&diff, split, single_file.then_some(selected_file));
+                    Ok::<_, String>((
+                        diff,
+                        highlights,
+                        PreIndexedRows {
+                            split,
+                            single_file,
+                            selected_file,
+                            rows: indexed,
+                        },
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -626,9 +773,9 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, highlights)) => {
+                    Ok((diff, highlights, preindexed)) => {
                         view.connection = Some(candidate);
-                        view.apply_loaded_diff(diff, highlights);
+                        view.apply_loaded_diff_with_rows(diff, highlights, Some(preindexed), cx);
                     }
                     Err(message) => view.switch_error = Some(message),
                 }
@@ -943,6 +1090,8 @@ impl Review {
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.generation += 1;
         self.load_task = None;
+        self.layout_generation += 1;
+        self.layout_task = None;
         self.loaded = None;
         self.connection = None;
         self.selection = None;
@@ -978,42 +1127,90 @@ impl Review {
         cx.notify();
     }
 
+    fn schedule_rows_index(&mut self, scroll: ScrollAfterIndex, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        self.layout_generation += 1;
+        let layout_gen = self.layout_generation;
+        let load_gen = self.generation;
+        let diff = loaded.diff.clone();
+        let split = self.split;
+        let only_file = self.single_file.then_some(loaded.selected_file);
+        self.layout_task = Some(cx.spawn(async move |this, cx| {
+            let new_rows = cx
+                .background_executor()
+                .spawn(async move { rows::index_view(&diff, split, only_file) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != load_gen || view.layout_generation != layout_gen {
+                    return;
+                }
+                view.layout_task = None;
+                let Some(loaded) = &mut view.loaded else {
+                    return;
+                };
+                loaded.list.reset(new_rows.len());
+                match scroll {
+                    ScrollAfterIndex::PreserveAnchor {
+                        anchor,
+                        old_row,
+                        side,
+                        origin,
+                    } => {
+                        if let Some(old) = old_row
+                            && let Some(ix) = rows::matching_row_side(&new_rows, old, side)
+                            && !new_rows.is_empty()
+                        {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix: ix,
+                                offset_in_item: anchor.offset_in_item,
+                            });
+                            if let Some(pair) = new_rows.get(ix)
+                                && pair.replacement_pair()
+                                && let Some(origin) = origin
+                            {
+                                loaded.anchor_side = Some((*pair, origin));
+                            }
+                        }
+                    }
+                    ScrollAfterIndex::Top => {
+                        if !new_rows.is_empty() {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(0.),
+                            });
+                        }
+                    }
+                    ScrollAfterIndex::FileTop(file) => {
+                        if let Some(ix) = rows::file_row(&new_rows, file) {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix: ix,
+                                offset_in_item: px(0.),
+                            });
+                        }
+                    }
+                    ScrollAfterIndex::None => {}
+                }
+                loaded.rows = Rc::new(new_rows);
+                loaded.rows_split = split;
+                cx.notify();
+            });
+        }));
+    }
+
     fn toggle_layout(&mut self, cx: &mut Context<Self>) {
         let Some(loaded) = &mut self.loaded else {
             return;
         };
-        let anchor = loaded.list.logical_scroll_top();
-        let old_row = loaded.rows.get(anchor.item_ix).copied();
-        let side = pair_anchor_side(old_row.as_ref(), loaded.anchor_side);
-        let origin = old_row.and_then(|row| anchor_side_of(&row)).or(side);
+        let scroll = loaded.capture_scroll_anchor();
         self.split = !self.split;
         if loaded.selected_file >= loaded.diff.files.len() {
             loaded.selected_file = 0;
         }
-        let new_rows = Rc::new(rows::index_view(
-            &loaded.diff,
-            self.split,
-            self.single_file.then_some(loaded.selected_file),
-        ));
-        loaded.list.reset(new_rows.len());
-        if let Some(old) = old_row
-            && let Some(ix) = rows::matching_row_side(&new_rows, old, side)
-            && !new_rows.is_empty()
-        {
-            loaded.list.scroll_to(ListOffset {
-                item_ix: ix,
-                offset_in_item: anchor.offset_in_item,
-            });
-            if let Some(pair) = new_rows.get(ix)
-                && pair.replacement_pair()
-                && let Some(origin) = origin
-            {
-                loaded.anchor_side = Some((*pair, origin));
-            }
-        }
-        loaded.rows = new_rows;
         self.store.split = self.split;
         self.save_store(cx);
+        self.schedule_rows_index(scroll, cx);
         cx.notify();
     }
 
@@ -1029,51 +1226,31 @@ impl Review {
         self.store.single_file = single;
         self.save_store(cx);
         let mut file_changed = false;
-        {
-            if let Some(loaded) = &mut self.loaded {
-                let previous_file = loaded.selected_file;
-                let files = loaded.diff.files.len();
-                if loaded.selected_file >= files {
-                    loaded.selected_file = 0;
-                }
-                let anchor = loaded.list.logical_scroll_top();
-                let old_row = loaded.rows.get(anchor.item_ix).copied();
-                let side = pair_anchor_side(old_row.as_ref(), loaded.anchor_side);
-                let origin = old_row.and_then(|row| anchor_side_of(&row)).or(side);
-                if single
-                    && let Some(row) = old_row
-                    && row.file() < files
-                {
-                    loaded.selected_file = row.file();
-                }
-                file_changed = loaded.selected_file != previous_file;
-                let new_rows = Rc::new(rows::index_view(
-                    &loaded.diff,
-                    self.split,
-                    self.single_file.then_some(loaded.selected_file),
-                ));
-                loaded.list.reset(new_rows.len());
-                if let Some(old) = old_row
-                    && let Some(ix) = rows::matching_row_side(&new_rows, old, side)
-                    && !new_rows.is_empty()
-                {
-                    loaded.list.scroll_to(ListOffset {
-                        item_ix: ix,
-                        offset_in_item: anchor.offset_in_item,
-                    });
-                    if let Some(pair) = new_rows.get(ix)
-                        && pair.replacement_pair()
-                        && let Some(origin) = origin
-                    {
-                        loaded.anchor_side = Some((*pair, origin));
-                    }
-                }
-                loaded.rows = new_rows;
+        let mut scroll = None;
+        if let Some(loaded) = &mut self.loaded {
+            let previous_file = loaded.selected_file;
+            let files = loaded.diff.files.len();
+            if loaded.selected_file >= files {
+                loaded.selected_file = 0;
             }
+            let anchor = loaded.capture_scroll_anchor();
+            if single
+                && let ScrollAfterIndex::PreserveAnchor {
+                    old_row: Some(row), ..
+                } = anchor
+                && row.file() < files
+            {
+                loaded.selected_file = row.file();
+            }
+            file_changed = loaded.selected_file != previous_file;
+            scroll = Some(anchor);
         }
         if file_changed {
             self.selection = None;
             self.keyboard_cursor = None;
+        }
+        if let Some(scroll) = scroll {
+            self.schedule_rows_index(scroll, cx);
         }
         cx.notify();
     }
@@ -1346,15 +1523,9 @@ impl Review {
         }
         loaded.selected_file = file;
         if self.single_file {
-            let new_rows = Rc::new(rows::index_view(&loaded.diff, self.split, Some(file)));
-            loaded.list.reset(new_rows.len());
-            if !new_rows.is_empty() {
-                loaded.list.scroll_to(ListOffset {
-                    item_ix: 0,
-                    offset_in_item: px(0.),
-                });
-            }
-            loaded.rows = new_rows;
+            self.schedule_rows_index(ScrollAfterIndex::Top, cx);
+        } else if self.layout_task.is_some() {
+            self.schedule_rows_index(ScrollAfterIndex::FileTop(file), cx);
         } else if let Some(ix) = rows::file_row(&loaded.rows, file) {
             loaded.list.scroll_to(ListOffset {
                 item_ix: ix,
@@ -1525,6 +1696,7 @@ impl Review {
         let indexed = loaded.rows.clone();
         let file_map = loaded.file_map.clone();
         let split = self.split;
+        let rows_split = loaded.rows_split;
         let single_file = self.single_file;
         let selected_file = loaded.selected_file;
         let selection = self.selection;
@@ -1953,7 +2125,7 @@ impl Review {
             // rows keep their height and the gutters stay put. The pane width
             // grows to the longest line, capped so one huge line cannot
             // stretch the layout without bound.
-            let min_width = px(paint::code_pane_min_width(&diff, split));
+            let min_width = px(paint::code_pane_min_width(&diff, rows_split));
             div()
                 .id("code-pane")
                 .flex()
@@ -1994,7 +2166,7 @@ impl Review {
                                 let highlights = loaded.highlights.clone();
                                 move |ix, _, cx| {
                                     let view = paint::RowView {
-                                        split,
+                                        split: rows_split,
                                         row_ix: ix,
                                         highlights: Some(highlights.as_ref()),
                                         selection: selection.as_ref(),
@@ -3100,6 +3272,7 @@ mod tests {
             assert_eq!(loaded.rows.len(), 4); // file, hunk, delete, add
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
@@ -3343,7 +3516,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|_, cx| {
-            view.update(cx, |view, _| {
+            view.update(cx, |view, cx| {
                 assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
                 let mut new_revision = original.clone();
                 new_revision.revision = "r2".into();
@@ -3353,19 +3526,19 @@ mod tests {
                 new_target.target = "different snapshot".into();
                 for diff in [new_revision, new_base, new_target] {
                     let highlights = highlight::compute(&diff, false);
-                    view.apply_loaded_diff(diff, highlights);
+                    view.apply_loaded_diff(diff, highlights, cx);
                     assert!(view.loaded.as_ref().unwrap().reviewed.is_empty());
                 }
 
                 let mut alias = original.clone();
                 alias.id = "alias".into();
-                view.apply_loaded_diff(alias, highlight::compute(&original, false));
+                view.apply_loaded_diff(alias, highlight::compute(&original, false), cx);
                 assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
 
                 let mut pinned = original.clone();
                 pinned.source = DiffSource::Commit;
                 pinned.id = "pinned".into();
-                view.apply_loaded_diff(pinned, highlight::compute(&original, false));
+                view.apply_loaded_diff(pinned, highlight::compute(&original, false), cx);
                 assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
             })
         });
@@ -3426,6 +3599,7 @@ mod tests {
             assert!(loaded.rows.iter().any(|row| row.file() == 1));
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_file_mode(cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
@@ -3436,9 +3610,9 @@ mod tests {
             assert!(loaded.rows.iter().all(|row| row.file() == 1));
             assert_eq!(loaded.rows.len(), 4);
         });
-        cx.run_until_parked();
         assert!(state::load_from(&state_path).single_file);
         cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(0, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -3509,6 +3683,7 @@ mod tests {
         assert_eq!(anchor(cx).0.item_ix, 1);
 
         cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -3522,6 +3697,7 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
         assert_eq!(anchor(cx).0.item_ix, 4);
         cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
+        cx.run_until_parked();
         let view_ref = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -3530,6 +3706,7 @@ mod tests {
         assert_eq!(view_ref.0, 1);
         assert_eq!(view_ref.1, Row::File { file: 1 });
         cx.update(|_, cx| view.update(cx, |view, cx| view.previous_file(cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -3557,6 +3734,7 @@ mod tests {
         connect_review_with(cx, view.clone(), &url, &state_path);
         shrink_for_scroll(cx);
         cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             view.update(cx, |view, _| {
                 if let Some(loaded) = view.loaded.as_mut() {
@@ -3571,6 +3749,7 @@ mod tests {
             assert_eq!(loaded.list.logical_scroll_top().item_ix, 3);
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
@@ -3584,6 +3763,7 @@ mod tests {
             assert!(loaded.rows.iter().all(|row| row.file() == 0));
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -3624,7 +3804,9 @@ mod tests {
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
         cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
         cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(1, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             let dark = is_dark(window.appearance());
             view.update(cx, |view, cx| {
@@ -3652,6 +3834,7 @@ mod tests {
                 view.toggle_file_mode(cx);
             });
         });
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -4549,6 +4732,7 @@ mod tests {
                 view.previous_hunk(cx);
             });
         });
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
@@ -4633,6 +4817,7 @@ mod tests {
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         draw_window(cx);
         let old = |line| Position {
             file: 0,
@@ -4668,6 +4853,7 @@ mod tests {
         });
 
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         draw_window(cx);
         cx.update(|_, cx| {
             let view = view.read(cx);
@@ -4683,6 +4869,7 @@ mod tests {
         });
 
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         draw_window(cx);
         click_selector(cx, "diff-row-5-old", gpui::Modifiers::none());
         cx.update(|_, cx| {
@@ -4690,6 +4877,7 @@ mod tests {
             assert_eq!(view.selection_text().as_deref(), Some("end"));
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.run_until_parked();
         draw_window(cx);
         cx.update(|_, cx| {
             let view = view.read(cx);
@@ -4738,6 +4926,7 @@ mod tests {
         };
         let toggle = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+            cx.run_until_parked();
             draw_window(cx);
         };
         let read_top = |cx: &mut gpui::VisualTestContext| {
@@ -4910,6 +5099,9 @@ mod tests {
         });
         cx.update(|_, cx| {
             view.update(cx, |view, cx| view.set_single_file(true, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
             let loaded = view.read(cx).loaded.as_ref().unwrap();
             eprintln!(
                 "DBG after single: top={:?} sel={} rows0={:?}",
@@ -4954,12 +5146,14 @@ mod tests {
         };
         let toggle = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+            cx.run_until_parked();
             draw_window(cx);
         };
 
         // Jump to the second file, then review only that file.
         cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(1, cx)));
         cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
@@ -4987,6 +5181,7 @@ mod tests {
         // Back to the first file with its uneven replacement, meta line and
         // hunk gap: the same side rules hold in single-file mode.
         cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(0, cx)));
+        cx.run_until_parked();
         let expected = "old one\nold two";
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
@@ -5411,6 +5606,257 @@ mod tests {
             assert_eq!(input.read(cx).value(), "keep me");
             assert!(input.read(cx).focus_handle(cx).is_focused(window));
             assert!(view.read(cx).selection.is_none());
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    impl Review {
+        /// Approximate heap + inline footprint of the currently retained
+        /// revision data (`diff`, `highlights`, `rows`, `file_map`, `reviewed`,
+        /// `bootstrap`, and `ref_results`).
+        fn retained_bytes(&self) -> usize {
+            let refs_bytes: usize = self
+                .ref_results
+                .iter()
+                .map(|r| {
+                    std::mem::size_of::<RefSuggestion>()
+                        + r.name.len()
+                        + r.detail.as_deref().map_or(0, str::len)
+                })
+                .sum();
+            let Some(loaded) = &self.loaded else {
+                return refs_bytes;
+            };
+            let diff = &loaded.diff;
+            let mut diff_bytes = std::mem::size_of::<DiffResponse>()
+                + diff.id.len()
+                + diff.revision.len()
+                + diff.label.len()
+                + diff.base.len()
+                + diff.target.len();
+            let mut highlight_bytes = 0usize;
+            for (file_ix, file) in diff.files.iter().enumerate() {
+                diff_bytes += std::mem::size_of::<diff_tool_native::wire::DiffFile>()
+                    + file.id.len()
+                    + file.submodule_path.as_deref().map_or(0, str::len)
+                    + file.old_path.len()
+                    + file.new_path.len();
+                for (hunk_ix, hunk) in file.hunks.iter().enumerate() {
+                    diff_bytes +=
+                        std::mem::size_of::<diff_tool_native::wire::DiffHunk>() + hunk.header.len();
+                    for (line_ix, line) in hunk.lines.iter().enumerate() {
+                        diff_bytes += std::mem::size_of::<diff_tool_native::wire::DiffLine>()
+                            + line.text.len();
+                        for side in [highlight::Side::Old, highlight::Side::New] {
+                            highlight_bytes += std::mem::size_of::<Option<Vec<highlight::Span>>>();
+                            if let Some(spans) =
+                                loaded.highlights.get(file_ix, hunk_ix, side, line_ix)
+                            {
+                                highlight_bytes += std::mem::size_of_val(spans);
+                            }
+                        }
+                    }
+                }
+            }
+            let bootstrap_bytes = std::mem::size_of::<BootstrapResponse>()
+                + loaded.bootstrap.repo.name.len()
+                + loaded.bootstrap.repo.path.len()
+                + loaded.bootstrap.repo.branch.len()
+                + loaded.bootstrap.repo.head.as_deref().map_or(0, str::len)
+                + loaded
+                    .bootstrap
+                    .turns
+                    .iter()
+                    .map(|t| {
+                        std::mem::size_of::<Turn>()
+                            + t.id.len()
+                            + t.session_id.len()
+                            + t.started_at.len()
+                            + t.ready_at.as_deref().map_or(0, str::len)
+                            + t.before_tree.len()
+                            + t.after_tree.as_deref().map_or(0, str::len)
+                            + t.label.as_deref().map_or(0, str::len)
+                    })
+                    .sum::<usize>()
+                + loaded
+                    .bootstrap
+                    .sessions
+                    .iter()
+                    .map(|s| {
+                        std::mem::size_of::<diff_tool_native::wire::Session>()
+                            + s.id.len()
+                            + s.name.as_deref().map_or(0, str::len)
+                            + s.status.as_deref().map_or(0, str::len)
+                            + s.cwd.as_deref().map_or(0, str::len)
+                    })
+                    .sum::<usize>();
+            let rows_bytes = loaded.rows.len() * std::mem::size_of::<Row>();
+            let file_map_bytes = loaded.file_map.len() * std::mem::size_of::<usize>();
+            let reviewed_bytes: usize = loaded
+                .reviewed
+                .iter()
+                .map(|id| std::mem::size_of::<String>() + id.len())
+                .sum();
+            refs_bytes
+                + diff_bytes
+                + highlight_bytes
+                + bootstrap_bytes
+                + rows_bytes
+                + file_map_bytes
+                + reviewed_bytes
+        }
+    }
+
+    #[gpui::test]
+    fn switching_and_disconnect_drop_prior_revision_data(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = fake_service();
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-drop-revision-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.search_refs(window, cx));
+        });
+        cx.run_until_parked();
+        click_selector(cx, "diff-row-2", gpui::Modifiers::none());
+
+        let (weak_diff_1, weak_rows_1, weak_hl_1, bytes_1) = cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.ref_results.len(), 1);
+            assert!(view.selection.is_some());
+            let loaded = view.loaded.as_ref().unwrap();
+            let bytes = view.retained_bytes();
+            assert!(bytes > 0);
+            (
+                Arc::downgrade(&loaded.diff),
+                Rc::downgrade(&loaded.rows),
+                Rc::downgrade(&loaded.highlights),
+                bytes,
+            )
+        });
+
+        // Switching diff drops the previous revision's Arc/Rc allocations and selection.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+
+        let (weak_diff_2, weak_rows_2, weak_hl_2, bytes_2) = cx.update(|_, cx| {
+            assert_eq!(weak_diff_1.strong_count(), 0);
+            assert_eq!(weak_rows_1.strong_count(), 0);
+            assert_eq!(weak_hl_1.strong_count(), 0);
+            let view = view.read(cx);
+            assert!(view.selection.is_none());
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.source, DiffSource::Commit);
+            let bytes = view.retained_bytes();
+            assert_eq!(bytes, bytes_1);
+            (
+                Arc::downgrade(&loaded.diff),
+                Rc::downgrade(&loaded.rows),
+                Rc::downgrade(&loaded.highlights),
+                bytes,
+            )
+        });
+        eprintln!(
+            "MEASURED retained_bytes: rev1={bytes_1} B, rev2={bytes_2} B, after_disconnect=0 B"
+        );
+
+        // Disconnecting drops the active revision, ref results, selection, and timeline.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.disconnect(window, cx));
+        });
+        draw_window(cx);
+        cx.update(|_, cx| {
+            assert_eq!(weak_diff_2.strong_count(), 0);
+            assert_eq!(weak_rows_2.strong_count(), 0);
+            assert_eq!(weak_hl_2.strong_count(), 0);
+            let view = view.read(cx);
+            assert!(view.loaded.is_none());
+            assert!(view.connection.is_none());
+            assert!(view.selection.is_none());
+            assert!(view.ref_results.is_empty());
+            assert!(view.worktrees.is_none());
+            assert_eq!(view.retained_bytes(), 0);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn layout_and_mode_switches_mid_build_discard_stale_rows(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-layout-gen-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+
+        // Trigger multiple rapid layout/mode/file changes without pumping in between.
+        let expected_rows = cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let start_gen = view.layout_generation;
+                view.toggle_layout(cx); // split=true (gen + 1)
+                view.set_single_file(true, cx); // single_file=true (gen + 2)
+                view.goto_file(1, cx); // file=1 (gen + 3)
+                view.toggle_layout(cx); // split=false (gen + 4)
+                assert_eq!(view.layout_generation, start_gen + 4);
+                assert!(view.layout_task.is_some());
+                rows::index_view(&view.loaded.as_ref().unwrap().diff, false, Some(1))
+            })
+        });
+
+        cx.run_until_parked();
+        draw_window(cx);
+
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.layout_task.is_none());
+            assert!(!view.split);
+            assert!(view.single_file);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert!(!loaded.rows_split);
+            assert_eq!(loaded.rows.as_slice(), expected_rows.as_slice());
+        });
+
+        // A layout build cancelled by disconnect must never resurrect loaded state.
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.toggle_layout(cx);
+                assert!(view.layout_task.is_some());
+                view.disconnect(window, cx);
+                assert!(view.layout_task.is_none());
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.phase, Phase::Link);
+            assert!(view.loaded.is_none());
+            assert_eq!(view.retained_bytes(), 0);
         });
         let _ = std::fs::remove_file(&state_path);
     }
