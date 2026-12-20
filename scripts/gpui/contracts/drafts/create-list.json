@@ -1,0 +1,98 @@
+{
+  "name": "draft-create-list",
+  "description": "Create a change draft on the new side and list it for the review id.",
+  "steps": [
+    {
+      "name": "create-change-draft",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Trim the name before formatting.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "$REVISION",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          }
+        }
+      },
+      "capture": {
+        "NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Trim the name before formatting.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "list-drafts",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "change",
+              "body": "Trim the name before formatting.",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "newLine": 2,
+                "side": "new",
+                "revision": "$REVISION",
+                "originalText": "  return `Hello, ${name.trim()}.`;"
+              },
+              "sessionId": null,
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

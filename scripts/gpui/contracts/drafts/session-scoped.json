@@ -1,0 +1,349 @@
+{
+  "name": "draft-session-scoped",
+  "description": "Fake sessions scope their drafts; wrong-session or sessionless access to a scoped draft is denied.",
+  "steps": [
+    {
+      "name": "connect-session-a",
+      "request": {
+        "method": "POST",
+        "path": "/api/pi/connect",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-agent": "$SECRET_A"
+        },
+        "body": {
+          "session": "$SESSION_A"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "browser": "$BROWSER_A"
+        }
+      }
+    },
+    {
+      "name": "connect-session-b",
+      "request": {
+        "method": "POST",
+        "path": "/api/pi/connect",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-agent": "$SECRET_B"
+        },
+        "body": {
+          "session": "$SESSION_B"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "browser": "$BROWSER_B"
+        }
+      }
+    },
+    {
+      "name": "create-scoped-draft-a",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_A"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Shorten the trim change.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "$REVISION",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          },
+          "sessionId": "$SESSION_A"
+        }
+      },
+      "capture": {
+        "NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Shorten the trim change.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": "$SESSION_A",
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "create-scoped-draft-b",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_B"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "ask",
+          "body": "Why does the greeting trim the name?",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "oldLine": 2,
+            "side": "old",
+            "revision": "$REVISION",
+            "originalText": "  return `Hello, ${name}.`;"
+          },
+          "sessionId": "$SESSION_B"
+        }
+      },
+      "capture": {
+        "B_NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$B_NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "ask",
+            "body": "Why does the greeting trim the name?",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "oldLine": 2,
+              "side": "old",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name}.`;"
+            },
+            "sessionId": "$SESSION_B",
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "deny-edit-from-session-b",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_B"
+        },
+        "body": {
+          "body": "Edit from the wrong session."
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Unsent draft not found"
+        }
+      }
+    },
+    {
+      "name": "deny-delete-without-session",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Unsent draft not found"
+        }
+      }
+    },
+    {
+      "name": "edit-from-own-session",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_A"
+        },
+        "body": {
+          "body": "Shorten the trim change further.",
+          "mode": "change"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Shorten the trim change further.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": "$SESSION_A",
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "list-for-session-b",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_B"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$B_NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "ask",
+              "body": "Why does the greeting trim the name?",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "oldLine": 2,
+                "side": "old",
+                "revision": "$REVISION",
+                "originalText": "  return `Hello, ${name}.`;"
+              },
+              "sessionId": "$SESSION_B",
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "list-without-session",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": []
+        }
+      }
+    },
+    {
+      "name": "list-for-session-a",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN",
+          "x-diff-tool-review": "$BROWSER_A"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "change",
+              "body": "Shorten the trim change further.",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "newLine": 2,
+                "side": "new",
+                "revision": "$REVISION",
+                "originalText": "  return `Hello, ${name.trim()}.`;"
+              },
+              "sessionId": "$SESSION_A",
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

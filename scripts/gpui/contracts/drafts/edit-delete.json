@@ -1,0 +1,277 @@
+{
+  "name": "draft-edit-delete",
+  "description": "Edit a range-anchored draft body and mode, rejected edits, delete and the empty list.",
+  "steps": [
+    {
+      "name": "create-range-draft",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Cover both changed lines.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "endNewLine": 3,
+            "endOldLine": 3,
+            "side": "new",
+            "revision": "$REVISION",
+            "originalText": "  return `Hello, ${name.trim()}.`;\n}"
+          }
+        }
+      },
+      "capture": {
+        "NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Cover both changed lines.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "endNewLine": 3,
+              "endOldLine": 3,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;\n}"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "edit-body",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "body": "  Explain the trim in the greeting.  ",
+          "mode": "change"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Explain the trim in the greeting.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "endNewLine": 3,
+              "endOldLine": 3,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;\n}"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "edit-mode",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "body": "Explain the trim in the greeting.",
+          "mode": "ask"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "ask",
+            "body": "Explain the trim in the greeting.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "endNewLine": 3,
+              "endOldLine": 3,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;\n}"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "rejected-edit-blank-body",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "body": "   "
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Invalid note update"
+        }
+      }
+    },
+    {
+      "name": "rejected-edit-unknown-mode",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "mode": "review"
+        }
+      },
+      "response": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Invalid note update"
+        }
+      }
+    },
+    {
+      "name": "rejected-edit-unknown-note",
+      "request": {
+        "method": "PATCH",
+        "path": "/api/notes/$UNKNOWN_NOTE_ID",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "body": "Replace nothing."
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Unsent draft not found"
+        }
+      }
+    },
+    {
+      "name": "delete-draft",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "deleted": true
+        }
+      }
+    },
+    {
+      "name": "delete-draft-again",
+      "request": {
+        "method": "DELETE",
+        "path": "/api/notes/$NOTE_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "error": "Unsent draft not found"
+        }
+      }
+    },
+    {
+      "name": "list-empty",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": []
+        }
+      }
+    }
+  ]
+}
