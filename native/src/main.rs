@@ -7,6 +7,7 @@ use diff_tool_native::{
     highlight::{self, Highlights},
     paint,
     rows::{self, Row},
+    selection::{Position, Selection},
     state::{self, UiState},
     wire::{
         BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus,
@@ -15,9 +16,9 @@ use diff_tool_native::{
 };
 
 use gpui::{
-    App, Bounds, Context, Entity, Focusable as _, InteractiveElement, IntoElement, ListAlignment,
-    ListOffset, ListState, ParentElement, Render, Styled, Task, Window, WindowBounds,
-    WindowOptions, div, list, prelude::*, px, size,
+    App, Bounds, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
+    KeyBinding, ListAlignment, ListOffset, ListState, ParentElement, Render, Styled, Task, Window,
+    WindowBounds, WindowOptions, actions, div, list, prelude::*, px, size,
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Sizable as _,
@@ -31,6 +32,10 @@ use stream::Stream;
 // ---------------------------------------------------------------------------
 // Real (read-only) review
 // ---------------------------------------------------------------------------
+
+actions!(diff_view, [CopySelection]);
+
+const DIFF_CONTEXT: &str = "DiffView";
 
 struct Loaded {
     bootstrap: BootstrapResponse,
@@ -77,6 +82,8 @@ struct Review {
     worktree_error: Option<String>,
     worktree_generation: u64,
     worktree_task: Option<Task<()>>,
+    diff_focus: gpui::FocusHandle,
+    selection: Option<Selection>,
     ref_input: Entity<InputState>,
     ref_results: Vec<RefSuggestion>,
     ref_searching: bool,
@@ -168,6 +175,11 @@ impl Review {
         };
         let split = bench.is_none() && store.split;
         let single_file = bench.is_none() && store.single_file;
+        let diff_focus = cx.focus_handle();
+        #[cfg(target_os = "macos")]
+        cx.bind_keys([KeyBinding::new("cmd-c", CopySelection, Some(DIFF_CONTEXT))]);
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([KeyBinding::new("ctrl-c", CopySelection, Some(DIFF_CONTEXT))]);
         Self {
             bench,
             link,
@@ -185,6 +197,8 @@ impl Review {
             worktree_error: None,
             worktree_generation: 0,
             worktree_task: None,
+            diff_focus,
+            selection: None,
             ref_input,
             ref_results: Vec::new(),
             ref_searching: false,
@@ -249,6 +263,7 @@ impl Review {
                             .get(&diff.id)
                             .cloned()
                             .unwrap_or_default();
+                        view.selection = None;
                         view.loaded = Some(Loaded {
                             bootstrap,
                             diff: Rc::new(diff),
@@ -332,6 +347,7 @@ impl Review {
     /// markers and file filter that are current at completion, not from the
     /// values captured when the switch started.
     fn apply_loaded_diff(&mut self, diff: DiffResponse, highlights: Highlights) {
+        self.selection = None;
         let previous_id = self
             .loaded
             .as_ref()
@@ -726,6 +742,7 @@ impl Review {
         self.load_task = None;
         self.loaded = None;
         self.connection = None;
+        self.selection = None;
         self.switching = false;
         self.switch_error = None;
         self.reset_worktrees();
@@ -787,35 +804,43 @@ impl Review {
         self.single_file = single;
         self.store.single_file = single;
         self.save_store();
-        if let Some(loaded) = &mut self.loaded {
-            let files = loaded.diff.files.len();
-            if loaded.selected_file >= files {
-                loaded.selected_file = 0;
+        let mut file_changed = false;
+        {
+            if let Some(loaded) = &mut self.loaded {
+                let previous_file = loaded.selected_file;
+                let files = loaded.diff.files.len();
+                if loaded.selected_file >= files {
+                    loaded.selected_file = 0;
+                }
+                let anchor = loaded.list.logical_scroll_top();
+                let old_row = loaded.rows.get(anchor.item_ix).copied();
+                if single
+                    && let Some(row) = old_row
+                    && row.file() < files
+                {
+                    loaded.selected_file = row.file();
+                }
+                file_changed = loaded.selected_file != previous_file;
+                let new_rows = Rc::new(rows::index_view(
+                    &loaded.diff,
+                    self.split,
+                    self.single_file.then_some(loaded.selected_file),
+                ));
+                loaded.list.reset(new_rows.len());
+                if let Some(old) = old_row
+                    && let Some(ix) = rows::matching_row(&new_rows, old)
+                    && !new_rows.is_empty()
+                {
+                    loaded.list.scroll_to(ListOffset {
+                        item_ix: ix,
+                        offset_in_item: anchor.offset_in_item,
+                    });
+                }
+                loaded.rows = new_rows;
             }
-            let anchor = loaded.list.logical_scroll_top();
-            let old_row = loaded.rows.get(anchor.item_ix).copied();
-            if single
-                && let Some(row) = old_row
-                && row.file() < files
-            {
-                loaded.selected_file = row.file();
-            }
-            let new_rows = Rc::new(rows::index_view(
-                &loaded.diff,
-                self.split,
-                self.single_file.then_some(loaded.selected_file),
-            ));
-            loaded.list.reset(new_rows.len());
-            if let Some(old) = old_row
-                && let Some(ix) = rows::matching_row(&new_rows, old)
-                && !new_rows.is_empty()
-            {
-                loaded.list.scroll_to(ListOffset {
-                    item_ix: ix,
-                    offset_in_item: anchor.offset_in_item,
-                });
-            }
-            loaded.rows = new_rows;
+        }
+        if file_changed {
+            self.selection = None;
         }
         cx.notify();
     }
@@ -844,7 +869,66 @@ impl Review {
         cx.notify();
     }
 
+    fn select_at(&mut self, position: Position, extend: bool, cx: &mut Context<Self>) {
+        let Some(diff) = self.loaded.as_ref().map(|loaded| loaded.diff.clone()) else {
+            return;
+        };
+        let Some(position) = Position::for_line(
+            &diff,
+            position.file,
+            position.hunk,
+            position.line,
+            position.side,
+        ) else {
+            return;
+        };
+        let selection = if extend {
+            match self.selection {
+                Some(current) => {
+                    let Some(extended) = current.extend(position) else {
+                        return;
+                    };
+                    if extended.anchor_to(&diff).is_none() {
+                        return;
+                    }
+                    extended
+                }
+                None => Selection::single(position),
+            }
+        } else {
+            Selection::single(position)
+        };
+        if self.selection != Some(selection) {
+            self.selection = Some(selection);
+            cx.notify();
+        }
+    }
+
+    fn selection_text(&self) -> Option<String> {
+        let loaded = self.loaded.as_ref()?;
+        self.selection?.anchor_to(&loaded.diff)?.original_text
+    }
+
+    fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    fn on_copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_selection(cx);
+    }
+
     fn goto_file(&mut self, file: usize, cx: &mut Context<Self>) {
+        let changes_file = self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.selected_file != file && file < loaded.diff.files.len());
+        if changes_file {
+            self.selection = None;
+        }
         let Some(loaded) = &mut self.loaded else {
             return;
         };
@@ -931,24 +1015,34 @@ impl Review {
     }
 
     fn step_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(loaded) = &mut self.loaded else {
-            return;
-        };
-        if loaded.rows.is_empty() {
-            return;
+        let mut file_changed = false;
+        {
+            let Some(loaded) = &mut self.loaded else {
+                return;
+            };
+            if loaded.rows.is_empty() {
+                return;
+            }
+            let anchor = loaded.list.logical_scroll_top().item_ix;
+            let target = if delta < 0 {
+                rows::previous_hunk_row(&loaded.rows, anchor)
+            } else {
+                rows::next_hunk_row(&loaded.rows, anchor)
+            };
+            if let Some(ix) = target {
+                let file = loaded.rows[ix].file();
+                file_changed = loaded.selected_file != file;
+                loaded.selected_file = file;
+                loaded.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: px(0.),
+                });
+            }
         }
-        let anchor = loaded.list.logical_scroll_top().item_ix;
-        let target = if delta < 0 {
-            rows::previous_hunk_row(&loaded.rows, anchor)
-        } else {
-            rows::next_hunk_row(&loaded.rows, anchor)
-        };
-        if let Some(ix) = target {
-            loaded.selected_file = loaded.rows[ix].file();
-            loaded.list.scroll_to(ListOffset {
-                item_ix: ix,
-                offset_in_item: px(0.),
-            });
+        if file_changed {
+            self.selection = None;
+        }
+        if self.loaded.is_some() {
             cx.notify();
         }
     }
@@ -1011,7 +1105,19 @@ impl Review {
         let split = self.split;
         let single_file = self.single_file;
         let selected_file = loaded.selected_file;
+        let selection = self.selection;
+        let copy_enabled = selection.is_some();
         let entity = cx.entity().clone();
+        let select: paint::SelectHandler = {
+            let watcher = cx.entity().downgrade();
+            let focus = self.diff_focus.clone();
+            Rc::new(move |position, extend, window, cx| {
+                window.focus(&focus, cx);
+                if let Some(view) = watcher.upgrade() {
+                    view.update(cx, |view, cx| view.select_at(position, extend, cx));
+                }
+            })
+        };
 
         let repo = &loaded.bootstrap.repo;
         let summary = &diff.summary;
@@ -1050,72 +1156,78 @@ impl Review {
                 .into_any_element()
         } else {
             div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
                 .overflow_hidden()
-                .child(list(loaded.file_list.clone(), {
-                    let diff = diff.clone();
-                    let reviewed_set = reviewed_set.clone();
-                    let rail_theme = theme.clone();
-                    let file_map = file_map.clone();
-                    move |ix, _, _cx| {
-                        let Some(&file_ix) = file_map.get(ix) else {
-                            return div().into_any_element();
-                        };
-                        let file = &diff.files[file_ix];
-                        let letter = match file.status {
-                            diff_tool_native::wire::FileStatus::Added => "A",
-                            diff_tool_native::wire::FileStatus::Deleted => "D",
-                            diff_tool_native::wire::FileStatus::Renamed => "R",
-                            diff_tool_native::wire::FileStatus::Binary => "B",
-                            diff_tool_native::wire::FileStatus::Modified => "M",
-                        };
-                        let path = if file.new_path.is_empty() {
-                            file.old_path.as_str()
-                        } else {
-                            file.new_path.as_str()
-                        };
-                        let target = entity.clone();
-                        let toggle_target = entity.clone();
-                        let is_reviewed = reviewed_set.contains(&file.id);
-                        let file_id = file.id.clone();
-                        let item = div()
-                            .id(("file", file_ix))
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .h(px(30.))
-                            .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                target.update(cx, |view, cx| {
-                                    view.goto_file(file_ix, cx);
-                                    let _ = window;
-                                });
-                            })
-                            .child(div().w(px(14.)).text_center().child(letter))
-                            .child(div().flex_1().min_w_0().truncate().child(path.to_string()))
-                            .child(
-                                Button::new(format!("rev-{file_ix}"))
-                                    .small()
-                                    .label(if is_reviewed {
-                                        "✓".to_string()
-                                    } else {
-                                        format!("+{} −{}", file.additions, file.deletions)
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        toggle_target.update(cx, |view, cx| {
-                                            view.toggle_reviewed(&file_id, cx)
-                                        });
-                                    }),
-                            );
-                        if file_ix == selected_file {
-                            item.bg(rail_theme.muted).into_any_element()
-                        } else {
-                            item.into_any_element()
+                .child(
+                    list(loaded.file_list.clone(), {
+                        let diff = diff.clone();
+                        let reviewed_set = reviewed_set.clone();
+                        let rail_theme = theme.clone();
+                        let file_map = file_map.clone();
+                        move |ix, _, _cx| {
+                            let Some(&file_ix) = file_map.get(ix) else {
+                                return div().into_any_element();
+                            };
+                            let file = &diff.files[file_ix];
+                            let letter = match file.status {
+                                diff_tool_native::wire::FileStatus::Added => "A",
+                                diff_tool_native::wire::FileStatus::Deleted => "D",
+                                diff_tool_native::wire::FileStatus::Renamed => "R",
+                                diff_tool_native::wire::FileStatus::Binary => "B",
+                                diff_tool_native::wire::FileStatus::Modified => "M",
+                            };
+                            let path = if file.new_path.is_empty() {
+                                file.old_path.as_str()
+                            } else {
+                                file.new_path.as_str()
+                            };
+                            let target = entity.clone();
+                            let toggle_target = entity.clone();
+                            let is_reviewed = reviewed_set.contains(&file.id);
+                            let file_id = file.id.clone();
+                            let item = div()
+                                .id(("file", file_ix))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .h(px(30.))
+                                .cursor_pointer()
+                                .on_click(move |_, window, cx| {
+                                    target.update(cx, |view, cx| {
+                                        view.goto_file(file_ix, cx);
+                                        let _ = window;
+                                    });
+                                })
+                                .child(div().w(px(14.)).text_center().child(letter))
+                                .child(div().flex_1().min_w_0().truncate().child(path.to_string()))
+                                .child(
+                                    Button::new(format!("rev-{file_ix}"))
+                                        .small()
+                                        .label(if is_reviewed {
+                                            "✓".to_string()
+                                        } else {
+                                            format!("+{} −{}", file.additions, file.deletions)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            toggle_target.update(cx, |view, cx| {
+                                                view.toggle_reviewed(&file_id, cx)
+                                            });
+                                        }),
+                                );
+                            if file_ix == selected_file {
+                                item.bg(rail_theme.muted).into_any_element()
+                            } else {
+                                item.into_any_element()
+                            }
                         }
-                    }
-                }))
+                    })
+                    .flex_1()
+                    .min_h_0(),
+                )
                 .into_any_element()
         };
         let rail = div()
@@ -1377,6 +1489,16 @@ impl Review {
                     .child(mode_label),
             )
             .child(
+                Button::new("copy-selection")
+                    .small()
+                    .label("Copy selection")
+                    .disabled(!copy_enabled)
+                    .debug_selector(|| "copy-selection".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.copy_selection(cx);
+                    })),
+            )
+            .child(
                 Button::new("prev-file")
                     .small()
                     .label("Prev file")
@@ -1413,17 +1535,33 @@ impl Review {
                 .into_any_element()
         } else {
             div()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(list(loaded.list.clone(), {
-                    let main_diff = diff.clone();
-                    let highlights = loaded.highlights.clone();
-                    move |ix, _, cx| {
-                        paint::row(&main_diff, indexed[ix], split, Some(&highlights), cx)
-                    }
-                }))
+                .track_focus(&self.diff_focus)
+                .key_context(DIFF_CONTEXT)
+                .on_action(cx.listener(Self::on_copy_selection))
+                .child(
+                    list(loaded.list.clone(), {
+                        let main_diff = diff.clone();
+                        let highlights = loaded.highlights.clone();
+                        move |ix, _, cx| {
+                            let view = paint::RowView {
+                                split,
+                                row_ix: ix,
+                                highlights: Some(highlights.as_ref()),
+                                selection: selection.as_ref(),
+                                select: Some(&select),
+                            };
+                            paint::row(&main_diff, indexed[ix], view, cx)
+                        }
+                    })
+                    .flex_1()
+                    .min_h_0(),
+                )
                 .into_any_element()
         };
 
@@ -1750,6 +1888,7 @@ fn main() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diff_tool_native::wire::AnchorSide;
     use gpui_kit::component::Root;
     use std::io::{Read, Write};
 
@@ -1796,6 +1935,101 @@ mod tests {
         format!(
             r#"{{"id":"d2","revision":"r2","source":"{source}","label":"Two files","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}},{{"header":"@@ -10 +10 @@","oldStart":10,"newStart":10,"lines":[{{"type":"context","text":"ctx","oldLine":10,"newLine":10}}]}}]}},{{"id":"f2","oldPath":"b.ts","newPath":"b.ts","status":"modified","additions":1,"deletions":0,"hunks":[{{"header":"@@ -1 +1,2 @@","oldStart":1,"newStart":1,"lines":[{{"type":"context","text":"x","oldLine":1,"newLine":1}},{{"type":"add","text":"y","oldLine":null,"newLine":2}}]}}]}}],"summary":{{"files":2,"additions":2,"deletions":1}}}}"#
         )
+    }
+
+    fn selection_long_line() -> String {
+        format!("🦀 e\u{301} 日本語 {}", "x".repeat(400))
+    }
+
+    fn selection_diff(source: &str) -> String {
+        use diff_tool_native::wire::{
+            DiffFile, DiffHunk, DiffLine, DiffLineType, DiffSummary, FileStatus,
+        };
+        let source = match source {
+            "commit" => DiffSource::Commit,
+            "branch" => DiffSource::Branch,
+            "turn" => DiffSource::Turn,
+            _ => DiffSource::Worktree,
+        };
+        let line = |kind, text: String, old_line, new_line| DiffLine {
+            kind,
+            text,
+            old_line,
+            new_line,
+        };
+        let diff = DiffResponse {
+            id: format!("d-{source:?}"),
+            revision: "r1".into(),
+            source,
+            label: "Selection".into(),
+            base: "HEAD".into(),
+            target: "worktree".into(),
+            files: vec![DiffFile {
+                id: "f1".into(),
+                submodule_path: None,
+                old_path: "a.ts".into(),
+                new_path: "a.ts".into(),
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 2,
+                hunks: vec![DiffHunk {
+                    header: "@@ -1,4 +1,3 @@".into(),
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![
+                        line(DiffLineType::Context, "first".into(), Some(1), Some(1)),
+                        line(DiffLineType::Delete, "café\t ".into(), Some(2), None),
+                        line(DiffLineType::Delete, selection_long_line(), Some(3), None),
+                        line(DiffLineType::Add, "replacement".into(), None, Some(2)),
+                        line(DiffLineType::Context, "end".into(), Some(4), Some(3)),
+                        line(
+                            DiffLineType::Meta,
+                            "\\ No newline at end of file".into(),
+                            None,
+                            None,
+                        ),
+                    ],
+                }],
+            }],
+            summary: DiffSummary {
+                files: 1,
+                additions: 1,
+                deletions: 2,
+            },
+        };
+        serde_json::to_string(&diff).unwrap()
+    }
+
+    fn draw_window(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    fn platform_copy_keystroke() -> &'static str {
+        if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        }
+    }
+
+    fn shrink_for_scroll(cx: &mut gpui::VisualTestContext) {
+        cx.simulate_resize(size(px(1800.), px(280.)));
+        draw_window(cx);
+    }
+
+    fn click_selector(
+        cx: &mut gpui::VisualTestContext,
+        selector: &'static str,
+        modifiers: gpui::Modifiers,
+    ) {
+        draw_window(cx);
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing debug selector {selector}"));
+        cx.simulate_click(bounds.center(), modifiers);
+        draw_window(cx);
     }
 
     fn empty_diff(source: &str) -> String {
@@ -2136,6 +2370,7 @@ mod tests {
         });
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
         cx.update(|_, cx| {
             view.update(cx, |view, cx| view.goto_file(1, cx));
         });
@@ -2187,6 +2422,7 @@ mod tests {
         });
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
         let anchor = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
@@ -2274,6 +2510,7 @@ mod tests {
         });
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
         cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
         cx.update(|window, cx| {
             view.update(cx, |view, _| {
@@ -3179,6 +3416,7 @@ mod tests {
         });
         let view = view.unwrap();
         connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
         set_file_filter(cx, view.clone(), "B.TS");
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
@@ -3323,6 +3561,245 @@ mod tests {
             assert!(view.loaded.is_none());
             assert!(view.file_query.is_empty());
             assert!(view.file_filter.read(cx).value().is_empty());
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn deletion_range_survives_layout_switch_and_copies(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(selection_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-selection-layout-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        draw_window(cx);
+        let old = |line| Position {
+            file: 0,
+            hunk: 0,
+            line,
+            side: AnchorSide::Old,
+        };
+        let new = |line| Position {
+            file: 0,
+            hunk: 0,
+            line,
+            side: AnchorSide::New,
+        };
+        let expected = format!("café\t \n{}", selection_long_line());
+        click_selector(cx, "diff-row-3-old", gpui::Modifiers::none());
+        click_selector(
+            cx,
+            "diff-row-4-old",
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selection_text().as_deref(), Some(expected.as_str()));
+            let selection = view.selection.expect("selection");
+            assert_eq!(selection.anchor(), old(1));
+            assert_eq!(selection.focus(), old(2));
+            assert!(selection.contains(old(1)));
+            assert!(selection.contains(old(2)));
+            assert!(!selection.contains(new(3)));
+        });
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selection_text().as_deref(), Some(expected.as_str()));
+            let selection = view.selection.expect("selection");
+            assert_eq!(selection.anchor(), old(1));
+            assert_eq!(selection.focus(), old(2));
+        });
+        click_selector(cx, "copy-selection", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        });
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        draw_window(cx);
+        click_selector(cx, "diff-row-5-old", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selection_text().as_deref(), Some("end"));
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            let selection = view.selection.expect("selection");
+            assert_eq!(selection.anchor(), old(4));
+            assert!(selection.contains(old(4)));
+            assert!(!selection.contains(new(4)));
+            assert_eq!(view.selection_text().as_deref(), Some("end"));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn unicode_selection_copies_exact_utf8_from_keyboard(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(selection_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-selection-unicode-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        click_selector(cx, "diff-row-3", gpui::Modifiers::none());
+        click_selector(
+            cx,
+            "diff-row-4",
+            gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        let expected = format!("café\t \n{}", selection_long_line());
+        cx.simulate_keystrokes(platform_copy_keystroke());
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(expected.as_str()));
+            assert!(expected.contains("e\u{301}"));
+            assert_eq!(
+                expected.len(),
+                "café\t ".len() + 1 + selection_long_line().len()
+            );
+            assert!(view.read(cx).selection.is_some());
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn selection_clears_on_source_switch_file_change_and_disconnect(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-selection-clear-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        click_selector(cx, "diff-row-2", gpui::Modifiers::none());
+        cx.update(|_, cx| assert!(view.read(cx).selection.is_some()));
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Commit
+            );
+            assert!(view.selection.is_none());
+            assert!(view.selection_text().is_none());
+        });
+
+        click_selector(cx, "diff-row-2", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.selection.is_some());
+                view.goto_file(1, cx);
+                assert!(view.selection.is_none());
+            });
+        });
+        draw_window(cx);
+        click_selector(cx, "diff-row-8", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.selection.expect("selection").anchor().file, 1);
+        });
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.disconnect(window, cx);
+                assert!(view.selection.is_none());
+                assert!(!view.copy_selection(cx));
+            });
+        });
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.phase, Phase::Link);
+            assert!(view.selection.is_none());
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn input_field_copy_is_not_intercepted_by_diff_selection(cx: &mut gpui::TestAppContext) {
+        use gpui_kit::component::input::SelectAll;
+
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(selection_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-selection-input-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        click_selector(cx, "diff-row-3", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).selection_text().as_deref(), Some("café\t "));
+        });
+        let input = cx.update(|_, cx| view.read(cx).target_input.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("hello from input", window, cx);
+            });
+            input.focus_handle(cx).focus(window, cx);
+        });
+        draw_window(cx);
+        cx.dispatch_action(SelectAll);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        });
+        let keystroke = platform_copy_keystroke();
+        cx.simulate_keystrokes(keystroke);
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("hello from input"), "{keystroke}");
+            assert!(view.read(cx).selection.is_some());
+        });
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).selection_text().as_deref(), Some("café\t "));
         });
         let _ = std::fs::remove_file(&state_path);
     }

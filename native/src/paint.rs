@@ -1,24 +1,35 @@
 //! Paint one virtual diff row as a GPUI element.
 use crate::highlight::{Highlights, Side, Span};
 use crate::rows::Row;
-use crate::wire::{DiffFile, DiffLine, DiffLineType, DiffResponse, FileStatus};
+use crate::selection::{Position, Selection};
+use crate::wire::{AnchorSide, DiffFile, DiffLine, DiffLineType, DiffResponse, FileStatus};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, HighlightStyle, Hsla, IntoElement, StyledText, div, px};
+use gpui::{
+    AnyElement, App, Div, HighlightStyle, Hsla, IntoElement, Stateful, StyledText, Window, div, px,
+};
 use gpui_kit::component::ActiveTheme;
+use std::rc::Rc;
 const LINE_HEIGHT: f32 = 21.;
 const FONT_SIZE: f32 = 13.;
 const GUTTER_WIDTH: f32 = 40.;
 const SIGN_WIDTH: f32 = 12.;
 const TINT_ALPHA: f32 = 0.12;
+
+/// Receives a clicked source position and whether Shift was held.
+pub type SelectHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy)]
+pub struct RowView<'a> {
+    pub split: bool,
+    pub row_ix: usize,
+    pub highlights: Option<&'a Highlights>,
+    pub selection: Option<&'a Selection>,
+    pub select: Option<&'a SelectHandler>,
+}
+
 /// Render a file, hunk or unified/split line row from the real wire diff.
-pub fn row(
-    diff: &DiffResponse,
-    row: Row,
-    split: bool,
-    highlights: Option<&Highlights>,
-    cx: &App,
-) -> AnyElement {
-    match (row, split) {
+pub fn row(diff: &DiffResponse, row: Row, view: RowView<'_>, cx: &App) -> AnyElement {
+    match (row, view.split) {
         (Row::File { file }, _) => file_row(diff.files.get(file), cx),
         (Row::Hunk { file, hunk }, _) => hunk_row(diff, file, hunk, cx),
         (
@@ -29,7 +40,7 @@ pub fn row(
                 right,
             },
             true,
-        ) => split_line_row(diff, file, hunk, left, right, highlights, cx),
+        ) => split_line_row(diff, file, hunk, left, right, view, cx),
         (
             Row::Line {
                 file,
@@ -38,7 +49,7 @@ pub fn row(
                 right,
             },
             false,
-        ) => unified_line_row(diff, file, hunk, left, right, highlights, cx),
+        ) => unified_line_row(diff, file, hunk, left, right, view, cx),
     }
 }
 
@@ -148,6 +159,67 @@ fn is_meta(line: Option<&DiffLine>) -> bool {
     line.is_some_and(|line| line.kind == DiffLineType::Meta)
 }
 
+fn side_position(
+    diff: &DiffResponse,
+    file: usize,
+    hunk: usize,
+    line: Option<usize>,
+    side: AnchorSide,
+) -> Option<Position> {
+    line.and_then(|line| Position::for_line(diff, file, hunk, line, side))
+}
+
+fn unified_position(
+    diff: &DiffResponse,
+    file: usize,
+    hunk: usize,
+    left: Option<usize>,
+    right: Option<usize>,
+) -> Option<Position> {
+    side_position(diff, file, hunk, right, AnchorSide::New)
+        .or_else(|| side_position(diff, file, hunk, left, AnchorSide::Old))
+}
+
+fn is_selected(selection: Option<&Selection>, position: Option<Position>) -> bool {
+    selection
+        .zip(position)
+        .is_some_and(|(selection, position)| selection.contains(position))
+}
+
+fn unified_selected(
+    view: RowView<'_>,
+    diff: &DiffResponse,
+    file: usize,
+    hunk: usize,
+    left: Option<usize>,
+    right: Option<usize>,
+) -> bool {
+    let Some(selection) = view.selection else {
+        return false;
+    };
+    let old = side_position(diff, file, hunk, left, AnchorSide::Old);
+    let new = side_position(diff, file, hunk, right, AnchorSide::New);
+    is_selected(Some(selection), old) || is_selected(Some(selection), new)
+}
+
+fn wire_select(
+    mut el: Stateful<Div>,
+    position: Option<Position>,
+    select: Option<&SelectHandler>,
+    selector: String,
+) -> Stateful<Div> {
+    if let (Some(position), Some(select)) = (position, select) {
+        let select = select.clone();
+        el = el
+            .cursor_pointer()
+            .debug_selector(move || selector)
+            .on_click(move |event, window, cx| {
+                select(position, event.modifiers().shift, window, cx);
+            });
+    }
+    el
+}
+
 fn gutter(number: Option<u32>, cx: &App) -> AnyElement {
     let color = cx.theme().muted_foreground;
     let text = number.map(|n| n.to_string()).unwrap_or_default();
@@ -191,7 +263,7 @@ fn unified_line_row(
     hunk: usize,
     left: Option<usize>,
     right: Option<usize>,
-    highlights: Option<&Highlights>,
+    view: RowView<'_>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -208,7 +280,10 @@ fn unified_line_row(
         return el.child(meta_text(text)).into_any_element();
     }
     let (bg, marker, marker_color) = line_style(line.map(|line| line.kind), cx);
-    let mut el = div().flex().items_center();
+    let selected = unified_selected(view, diff, file, hunk, left, right);
+    let bg = if selected { theme.selection } else { bg };
+    let selector = format!("diff-row-{}", view.row_ix);
+    let mut el = div().id(selector.clone()).flex().items_center();
     el = el.gap_1().w_full().min_w_0().h(px(LINE_HEIGHT)).px_3();
     el = el.line_height(px(LINE_HEIGHT)).bg(bg);
     el = el
@@ -221,7 +296,7 @@ fn unified_line_row(
     el = el.child(sign.child(marker.to_string()));
     let code = div().flex_1().min_w_0().truncate();
     let text = line.map(|line| line.text.clone()).unwrap_or_default();
-    let spans = highlights.and_then(|h| {
+    let spans = view.highlights.and_then(|h| {
         let (side, index) = match line.map(|line| line.kind) {
             Some(DiffLineType::Delete) => (Side::Old, left),
             Some(DiffLineType::Add) => (Side::New, right),
@@ -232,6 +307,8 @@ fn unified_line_row(
     let code = code
         .text_color(theme.foreground)
         .child(code_text(text, spans));
+    let position = unified_position(diff, file, hunk, left, right);
+    el = wire_select(el, position, view.select, selector);
     el.child(code).into_any_element()
 }
 
@@ -241,14 +318,18 @@ fn split_line_row(
     hunk: usize,
     left: Option<usize>,
     right: Option<usize>,
-    highlights: Option<&Highlights>,
+    view: RowView<'_>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let left_line = get_line(diff, file, hunk, left);
     let right_line = get_line(diff, file, hunk, right);
-    let left_spans = highlights.and_then(|h| left.and_then(|i| h.get(file, hunk, Side::Old, i)));
-    let right_spans = highlights.and_then(|h| right.and_then(|i| h.get(file, hunk, Side::New, i)));
+    let left_spans = view
+        .highlights
+        .and_then(|h| left.and_then(|i| h.get(file, hunk, Side::Old, i)));
+    let right_spans = view
+        .highlights
+        .and_then(|h| right.and_then(|i| h.get(file, hunk, Side::New, i)));
     if is_meta(left_line.or(right_line)) {
         // Meta lines span both split columns once, unnumbered, not twice.
         let mut el = div().w_full().min_w_0().h(px(LINE_HEIGHT)).px_3();
@@ -261,46 +342,93 @@ fn split_line_row(
             .unwrap_or_default();
         return el.child(meta_text(text)).into_any_element();
     }
+    let old_position = side_position(diff, file, hunk, left, AnchorSide::Old);
+    let new_position = side_position(diff, file, hunk, right, AnchorSide::New);
+    let old_selected = is_selected(view.selection, old_position);
+    let new_selected = is_selected(view.selection, new_position);
     let mut el = div().flex().items_center();
     el = el.w_full().min_w_0().h(px(LINE_HEIGHT));
     el = el.line_height(px(LINE_HEIGHT)).text_size(px(FONT_SIZE));
     el = el.font_family(theme.mono_font_family.clone());
-    el = el.child(split_cell(left_line, true, true, left_spans, cx));
-    el.child(split_cell(right_line, false, false, right_spans, cx))
-        .into_any_element()
+    el = el.child(split_cell(
+        SplitCell {
+            line: left_line,
+            old_side: true,
+            divider: true,
+            spans: left_spans,
+            selected: old_selected,
+            position: old_position,
+            select: view.select,
+            row_ix: view.row_ix,
+        },
+        cx,
+    ));
+    el.child(split_cell(
+        SplitCell {
+            line: right_line,
+            old_side: false,
+            divider: false,
+            spans: right_spans,
+            selected: new_selected,
+            position: new_position,
+            select: view.select,
+            row_ix: view.row_ix,
+        },
+        cx,
+    ))
+    .into_any_element()
 }
 
-fn split_cell(
-    line: Option<&DiffLine>,
+struct SplitCell<'a> {
+    line: Option<&'a DiffLine>,
     old_side: bool,
     divider: bool,
-    spans: Option<&[Span]>,
-    cx: &App,
-) -> AnyElement {
+    spans: Option<&'a [Span]>,
+    selected: bool,
+    position: Option<Position>,
+    select: Option<&'a SelectHandler>,
+    row_ix: usize,
+}
+
+fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let SplitCell {
+        line,
+        old_side,
+        divider,
+        spans,
+        selected,
+        position,
+        select,
+        row_ix,
+    } = cell;
     let (tint, marker, marker_color) = line_style(line.map(|l| l.kind), cx);
-    let bg = if line.is_some() {
+    let bg = if selected {
+        theme.selection
+    } else if line.is_some() {
         tint
     } else {
         theme.muted.opacity(0.35)
     };
     let number = line.and_then(|line| line_number(line, old_side));
-    let mut cell = div().flex().items_center();
-    cell = cell.flex_1().min_w_0().h(px(LINE_HEIGHT)).gap_1().px_3();
-    cell = cell.bg(bg);
+    let side = if old_side { "old" } else { "new" };
+    let selector = format!("diff-row-{row_ix}-{side}");
+    let mut el = div().id(selector.clone()).flex().items_center();
+    el = el.flex_1().min_w_0().h(px(LINE_HEIGHT)).gap_1().px_3();
+    el = el.bg(bg);
     if divider {
-        cell = cell.border_r_1().border_color(theme.border);
+        el = el.border_r_1().border_color(theme.border);
     }
     if let Some(line) = line {
         let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
         let sign = sign.text_color(marker_color);
         let code = div().flex_1().min_w_0().truncate();
         let code = code.text_color(theme.foreground);
-        cell = cell.child(gutter(number, cx));
-        cell = cell.child(sign.child(marker.to_string()));
-        cell = cell.child(code.child(code_text(line.text.clone(), spans)));
+        el = el.child(gutter(number, cx));
+        el = el.child(sign.child(marker.to_string()));
+        el = el.child(code.child(code_text(line.text.clone(), spans)));
     }
-    cell.into_any_element()
+    wire_select(el, position, select, selector).into_any_element()
 }
 
 fn meta_text(text: String) -> AnyElement {
@@ -355,6 +483,130 @@ mod tests {
             hunks: Vec::new(),
         };
         assert!(no_text_diff(&file));
+    }
+
+    #[test]
+    fn selection_marks_source_side_for_deleted_rows_and_old_context() {
+        use crate::selection::Selection;
+        use crate::wire::AnchorSide::{New, Old};
+
+        let diff = DiffResponse {
+            id: "d".into(),
+            revision: "r".into(),
+            source: DiffSource::Worktree,
+            label: String::new(),
+            base: String::new(),
+            target: String::new(),
+            files: vec![DiffFile {
+                id: "f".into(),
+                submodule_path: None,
+                old_path: String::new(),
+                new_path: "a.txt".into(),
+                status: FileStatus::Modified,
+                additions: 1,
+                deletions: 2,
+                hunks: vec![DiffHunk {
+                    header: "@@".into(),
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![
+                        DiffLine {
+                            kind: DiffLineType::Context,
+                            text: "top".into(),
+                            old_line: Some(1),
+                            new_line: Some(1),
+                        },
+                        DiffLine {
+                            kind: DiffLineType::Delete,
+                            text: "a".into(),
+                            old_line: Some(2),
+                            new_line: None,
+                        },
+                        DiffLine {
+                            kind: DiffLineType::Delete,
+                            text: "b".into(),
+                            old_line: Some(3),
+                            new_line: None,
+                        },
+                        DiffLine {
+                            kind: DiffLineType::Add,
+                            text: "c".into(),
+                            old_line: None,
+                            new_line: Some(2),
+                        },
+                        DiffLine {
+                            kind: DiffLineType::Context,
+                            text: "end".into(),
+                            old_line: Some(4),
+                            new_line: Some(3),
+                        },
+                    ],
+                }],
+            }],
+            summary: DiffSummary {
+                files: 1,
+                additions: 1,
+                deletions: 2,
+            },
+        };
+        let position = |line, side| Position {
+            file: 0,
+            hunk: 0,
+            line,
+            side,
+        };
+        let deleted = Selection::single(position(1, Old))
+            .extend(position(2, Old))
+            .unwrap();
+        let view = RowView {
+            split: false,
+            row_ix: 0,
+            highlights: None,
+            selection: Some(&deleted),
+            select: None,
+        };
+        assert!(unified_selected(view, &diff, 0, 0, Some(1), None));
+        assert!(unified_selected(view, &diff, 0, 0, Some(2), None));
+        assert!(!unified_selected(view, &diff, 0, 0, None, Some(3)));
+        assert!(!unified_selected(view, &diff, 0, 0, Some(0), Some(0)));
+        assert!(is_selected(
+            view.selection,
+            side_position(&diff, 0, 0, Some(1), Old)
+        ));
+        assert!(!is_selected(
+            view.selection,
+            side_position(&diff, 0, 0, Some(1), New)
+        ));
+
+        let old_context = Selection::single(position(0, Old));
+        let context_view = RowView {
+            selection: Some(&old_context),
+            ..view
+        };
+        assert!(unified_selected(
+            context_view,
+            &diff,
+            0,
+            0,
+            Some(0),
+            Some(0)
+        ));
+        assert!(is_selected(
+            context_view.selection,
+            side_position(&diff, 0, 0, Some(0), Old)
+        ));
+        assert!(!is_selected(
+            context_view.selection,
+            side_position(&diff, 0, 0, Some(0), New)
+        ));
+        assert!(!unified_selected(
+            context_view,
+            &diff,
+            0,
+            0,
+            Some(4),
+            Some(4)
+        ));
     }
 
     #[test]
