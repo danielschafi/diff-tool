@@ -1,8 +1,9 @@
 //! Paint one virtual diff row as a GPUI element.
+use crate::highlight::{Highlights, Side, Span};
 use crate::rows::Row;
 use crate::wire::{DiffFile, DiffLine, DiffLineType, DiffResponse, FileStatus};
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Hsla, IntoElement, div, px};
+use gpui::{AnyElement, App, HighlightStyle, Hsla, IntoElement, StyledText, div, px};
 use gpui_kit::component::ActiveTheme;
 const LINE_HEIGHT: f32 = 21.;
 const FONT_SIZE: f32 = 13.;
@@ -10,7 +11,13 @@ const GUTTER_WIDTH: f32 = 40.;
 const SIGN_WIDTH: f32 = 12.;
 const TINT_ALPHA: f32 = 0.12;
 /// Render a file, hunk or unified/split line row from the real wire diff.
-pub fn row(diff: &DiffResponse, row: Row, split: bool, cx: &App) -> AnyElement {
+pub fn row(
+    diff: &DiffResponse,
+    row: Row,
+    split: bool,
+    highlights: Option<&Highlights>,
+    cx: &App,
+) -> AnyElement {
     match (row, split) {
         (Row::File { file }, _) => file_row(diff.files.get(file), cx),
         (Row::Hunk { file, hunk }, _) => hunk_row(diff, file, hunk, cx),
@@ -22,7 +29,7 @@ pub fn row(diff: &DiffResponse, row: Row, split: bool, cx: &App) -> AnyElement {
                 right,
             },
             true,
-        ) => split_line_row(diff, file, hunk, left, right, cx),
+        ) => split_line_row(diff, file, hunk, left, right, highlights, cx),
         (
             Row::Line {
                 file,
@@ -31,7 +38,7 @@ pub fn row(diff: &DiffResponse, row: Row, split: bool, cx: &App) -> AnyElement {
                 right,
             },
             false,
-        ) => unified_line_row(diff, file, hunk, left, right, cx),
+        ) => unified_line_row(diff, file, hunk, left, right, highlights, cx),
     }
 }
 
@@ -120,12 +127,36 @@ fn line_number(line: &DiffLine, old_side: bool) -> Option<u32> {
         line.new_line
     }
 }
+fn fg_color((r, g, b): (u8, u8, u8)) -> Hsla {
+    Hsla::from(gpui::Rgba {
+        r: f32::from(r) / 255.,
+        g: f32::from(g) / 255.,
+        b: f32::from(b) / 255.,
+        a: 1.,
+    })
+}
+
+fn code_text(text: String, spans: Option<&[Span]>) -> AnyElement {
+    match spans {
+        Some(spans) if !spans.is_empty() => StyledText::new(text)
+            .with_highlights(spans.iter().map(|s| {
+                (
+                    s.start..s.start + s.len,
+                    HighlightStyle::color(fg_color(s.fg)),
+                )
+            }))
+            .into_any_element(),
+        _ => text.into_any_element(),
+    }
+}
+
 fn unified_line_row(
     diff: &DiffResponse,
     file: usize,
     hunk: usize,
     left: Option<usize>,
     right: Option<usize>,
+    highlights: Option<&Highlights>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -146,7 +177,17 @@ fn unified_line_row(
     el = el.child(sign.child(marker.to_string()));
     let code = div().flex_1().min_w_0().truncate();
     let text = line.map(|line| line.text.clone()).unwrap_or_default();
-    let code = code.text_color(theme.foreground).child(text);
+    let spans = highlights.and_then(|h| {
+        let (side, index) = match line.map(|line| line.kind) {
+            Some(DiffLineType::Delete) => (Side::Old, left),
+            Some(DiffLineType::Add) => (Side::New, right),
+            _ => (Side::New, right.or(left)),
+        };
+        index.and_then(|i| h.get(file, hunk, side, i))
+    });
+    let code = code
+        .text_color(theme.foreground)
+        .child(code_text(text, spans));
     el.child(code).into_any_element()
 }
 
@@ -156,21 +197,30 @@ fn split_line_row(
     hunk: usize,
     left: Option<usize>,
     right: Option<usize>,
+    highlights: Option<&Highlights>,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
     let left_line = get_line(diff, file, hunk, left);
     let right_line = get_line(diff, file, hunk, right);
+    let left_spans = highlights.and_then(|h| left.and_then(|i| h.get(file, hunk, Side::Old, i)));
+    let right_spans = highlights.and_then(|h| right.and_then(|i| h.get(file, hunk, Side::New, i)));
     let mut el = div().flex().items_center();
     el = el.w_full().min_w_0().h(px(LINE_HEIGHT));
     el = el.line_height(px(LINE_HEIGHT)).text_size(px(FONT_SIZE));
     el = el.font_family(theme.mono_font_family.clone());
-    el = el.child(split_cell(left_line, true, true, cx));
-    el.child(split_cell(right_line, false, false, cx))
+    el = el.child(split_cell(left_line, true, true, left_spans, cx));
+    el.child(split_cell(right_line, false, false, right_spans, cx))
         .into_any_element()
 }
 
-fn split_cell(line: Option<&DiffLine>, old_side: bool, divider: bool, cx: &App) -> AnyElement {
+fn split_cell(
+    line: Option<&DiffLine>,
+    old_side: bool,
+    divider: bool,
+    spans: Option<&[Span]>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let (tint, marker, marker_color) = line_style(line.map(|l| l.kind), cx);
     let bg = if line.is_some() {
@@ -192,7 +242,7 @@ fn split_cell(line: Option<&DiffLine>, old_side: bool, divider: bool, cx: &App) 
         let code = code.text_color(theme.foreground);
         cell = cell.child(gutter(number, cx));
         cell = cell.child(sign.child(marker.to_string()));
-        cell = cell.child(code.child(line.text.clone()));
+        cell = cell.child(code.child(code_text(line.text.clone(), spans)));
     }
     cell.into_any_element()
 }
