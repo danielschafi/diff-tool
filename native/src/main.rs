@@ -79,6 +79,7 @@ struct Probe {
     last: Instant,
     samples: Vec<f64>,
     expected: Option<gpui::ListOffset>,
+    inactive: usize,
 }
 
 impl Probe {
@@ -92,6 +93,9 @@ impl Probe {
             );
         }
         self.samples.push(interval);
+        if !window.is_window_active() || !window.is_visible() {
+            self.inactive += 1;
+        }
         if let Some(top) = self.expected.take() {
             assert_eq!(
                 stream.read(cx).position(),
@@ -108,6 +112,14 @@ impl Probe {
                 self.samples[(n * 95).div_ceil(100) - 1],
                 self.samples[n - 1]
             );
+            println!(
+                "Inactive or hidden callbacks: {}. Reported display interval: {:?}",
+                self.inactive,
+                window.refresh_interval(cx)
+            );
+            if n <= 480 {
+                eprintln!("Incomplete run: too few frames to exercise both layout and answers");
+            }
             cx.quit();
             return;
         }
@@ -145,11 +157,16 @@ fn main() -> std::io::Result<()> {
             })
             .detach();
             let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
-            let options = WindowOptions {
+            let mut options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(640.), px(440.))),
                 ..Default::default()
             };
+            if benchmark {
+                // Keep the probe at display cadence when the terminal takes focus.
+                // Normal windows retain GPUI's background power saving.
+                options.inactive_frame_interval = None;
+            }
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Diff Tool");
                 let stream = cx.new(|_| Stream::new(rows));
@@ -162,6 +179,7 @@ fn main() -> std::io::Result<()> {
                             last: started,
                             samples: vec![],
                             expected: None,
+                            inactive: 0,
                         };
                         window.on_next_frame(move |window, cx| probe.tick(target, window, cx));
                     });
