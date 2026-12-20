@@ -20,6 +20,8 @@ pub struct UiState {
     /// Preferred file rail width before fitting it to the current window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rail_width: Option<u16>,
+    #[serde(default)]
+    pub wrap: bool,
 }
 
 /// Directory holding `state.json`: env override, then the platform data dir.

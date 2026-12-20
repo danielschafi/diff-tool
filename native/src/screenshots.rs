@@ -153,10 +153,18 @@ fn capture_baseline() {
 
     // Switch to dark theme and capture split + unified.
     cx.update_window(any_window, |_, window, cx| {
-        gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, Some(window), cx);
+        menus::set_theme(gpui_kit::component::ThemeMode::Dark, window, cx);
     })
     .expect("switch dark theme");
     capture_window(&mut cx, any_window, &out_dir, "baseline-18-dark.png");
+    cx.update(|cx| {
+        review.update(cx, |view, cx| {
+            view.compare_source = Some(DiffSource::Branch);
+            view.compare_open = true;
+            cx.notify();
+        })
+    });
+    capture_window(&mut cx, any_window, &out_dir, "comparison-dark.png");
 
     let _ = std::fs::remove_file(&state_path);
 }
