@@ -1,21 +1,30 @@
-//! Read-only client for the local Diff Tool HTTP service.
+//! HTTP client for the local Diff Tool service.
 //!
 //! `Connection` accepts a pasted loopback review link, keeps its credentials in
-//! private memory, and performs only `GET /api/bootstrap` and `GET /api/diff`.
-//! Redirects and system proxies are disabled and response bodies are bounded.
+//! private memory, and issues bounded requests against the pinned loopback
+//! origin without following redirects, using proxies, or retrying mutations.
 
 use crate::wire::{
-    BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, RefsResponse, Session, Turn,
-    TurnStatus, WorktreesResponse,
+    BatchSendResponse, BootstrapResponse, CancelResponse, CreateNoteRequest, DeleteResponse,
+    DiffResponse, DiffSource, ErrorResponse, Note, NoteResponse, NotesResponse, RefsResponse,
+    SendBatchRequest, SendResponse, Session, Turn, TurnStatus, UpdateNoteRequest,
+    WorktreesResponse,
 };
+use reqwest::Method;
 use reqwest::blocking::{Client, Response};
 use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Read;
 use std::time::Duration;
 use url::{Host, Url};
+
+/// Error message returned by [`Connection`] operations after secret and URL
+/// redaction.
+pub type ApiError = String;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -293,12 +302,96 @@ impl Connection {
         Ok(diff)
     }
 
-    fn get(&self, path: &str, query: Option<String>) -> Result<Vec<u8>, String> {
+    /// List visible notes and drafts for one review (`GET /api/notes`).
+    pub fn notes(&self, review_id: &str) -> Result<Vec<Note>, ApiError> {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        serializer.append_pair("reviewId", review_id);
+        let response: NotesResponse = decode(&self.get("/api/notes", Some(serializer.finish()))?)?;
+        Ok(response.notes)
+    }
+
+    /// Create an unsent draft note (`POST /api/notes`).
+    pub fn create_note(&self, req: &CreateNoteRequest) -> Result<Note, ApiError> {
+        let body = self.mutate(Method::POST, "/api/notes", Some(req), &[200, 201])?;
+        let response: NoteResponse = decode(&body)?;
+        Ok(response.note)
+    }
+
+    /// Update an unsent draft's body and/or mode (`PATCH /api/notes/<id>`).
+    pub fn update_note(&self, id: &str, req: &UpdateNoteRequest) -> Result<Note, ApiError> {
+        let path = note_path(id, "")?;
+        let body = self.mutate(Method::PATCH, &path, Some(req), &[200])?;
+        let response: NoteResponse = decode(&body)?;
+        Ok(response.note)
+    }
+
+    /// Delete an unsent draft note (`DELETE /api/notes/<id>`).
+    pub fn delete_note(&self, id: &str) -> Result<bool, ApiError> {
+        let path = note_path(id, "")?;
+        let body = self.mutate::<()>(Method::DELETE, &path, None, &[200])?;
+        let response: DeleteResponse = decode(&body)?;
+        Ok(response.deleted)
+    }
+
+    /// Send one note to its target agent session (`POST /api/notes/<id>/send`).
+    pub fn send_note(&self, id: &str) -> Result<SendResponse, ApiError> {
+        let path = note_path(id, "/send")?;
+        let empty = serde_json::json!({});
+        let body = self.mutate(Method::POST, &path, Some(&empty), &[200])?;
+        decode(&body)
+    }
+
+    /// Cancel a queued dispatch for a note (`POST /api/notes/<id>/cancel`).
+    pub fn cancel_note(&self, id: &str) -> Result<Vec<Option<Note>>, ApiError> {
+        let path = note_path(id, "/cancel")?;
+        let empty = serde_json::json!({});
+        let body = self.mutate(Method::POST, &path, Some(&empty), &[200])?;
+        let response: CancelResponse = decode(&body)?;
+        Ok(response.notes)
+    }
+
+    /// Send multiple notes together as one batch (`POST /api/notes/send-batch`).
+    pub fn send_batch(&self, ids: &[String]) -> Result<BatchSendResponse, ApiError> {
+        let req = SendBatchRequest { ids: ids.to_vec() };
+        let body = self.mutate(Method::POST, "/api/notes/send-batch", Some(&req), &[200])?;
+        decode(&body)
+    }
+
+    fn get(&self, path: &str, query: Option<String>) -> Result<Vec<u8>, ApiError> {
+        self.send_request(Method::GET, path, query.as_deref(), None, &[200])
+    }
+
+    fn mutate<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        expected_statuses: &[u16],
+    ) -> Result<Vec<u8>, ApiError> {
+        let json_body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| "Could not encode the review request".to_string())?;
+        self.send_request(method, path, None, json_body, expected_statuses)
+    }
+
+    fn send_request(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        json_body: Option<Vec<u8>>,
+        expected_statuses: &[u16],
+    ) -> Result<Vec<u8>, ApiError> {
+        if !path.starts_with('/') || path.contains(['?', '#']) {
+            return Err("Invalid request path".to_string());
+        }
         let mut url = self.origin.clone();
         url.set_path(path);
-        url.set_query(query.as_deref());
+        url.set_query(query);
 
-        let mut request = self.client.get(url);
+        let is_mutation = !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+        let mut request = self.client.request(method, url);
         if let Some(token) = &self.token {
             request = request.header("X-Diff-Tool-Token", token.as_str());
         }
@@ -309,6 +402,14 @@ impl Connection {
             && let Some(review) = &self.review
         {
             request = request.header("X-Diff-Tool-Review", review.as_str());
+        }
+        if is_mutation {
+            request = request.header("Origin", self.origin.origin().ascii_serialization());
+        }
+        if let Some(bytes) = json_body {
+            request = request
+                .header("Content-Type", "application/json")
+                .body(bytes);
         }
         let response = request.send().map_err(|error| {
             if error.is_timeout() {
@@ -321,7 +422,7 @@ impl Connection {
         })?;
         let status = response.status();
         let body = read_bounded(response)?;
-        if !status.is_success() {
+        if !expected_statuses.contains(&status.as_u16()) {
             return Err(self.http_error(status.as_u16(), &body));
         }
         Ok(body)
@@ -685,6 +786,26 @@ fn validate_secret(value: &str, label: &str) -> Result<Option<String>, String> {
         return Err(format!("Review link contains an invalid {label}"));
     }
     Ok(Some(value.to_string()))
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn note_path(id: &str, suffix: &str) -> Result<String, ApiError> {
+    if id.trim().is_empty() || id == "." || id == ".." || id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("Invalid note ID".to_string());
+    }
+    Ok(format!("/api/notes/{}{}", encode_path_segment(id), suffix))
 }
 
 fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
@@ -1377,13 +1498,547 @@ mod tests {
         extra_headers: &'static str,
     }
 
+    enum FakeReply {
+        Response(FakeResponse),
+        DropConnection,
+    }
+
+    impl From<FakeResponse> for FakeReply {
+        fn from(response: FakeResponse) -> Self {
+            Self::Response(response)
+        }
+    }
+
     fn json_response(status: u16, body: &str) -> FakeResponse {
         FakeResponse {
             status,
-            reason: if status == 200 { "OK" } else { "Error" },
+            reason: match status {
+                200 => "OK",
+                201 => "Created",
+                _ => "Error",
+            },
             body: body.to_string(),
             content_length: None,
             extra_headers: "",
+        }
+    }
+
+    fn sample_anchor(worktree: Option<&str>) -> crate::wire::Anchor {
+        let mut extra = std::collections::BTreeMap::new();
+        if let Some(wt) = worktree {
+            extra.insert(
+                "worktree".to_string(),
+                serde_json::Value::String(wt.to_string()),
+            );
+        }
+        crate::wire::Anchor {
+            path: "src/greeting.ts".to_string(),
+            old_line: None,
+            new_line: Some(2),
+            end_old_line: None,
+            end_new_line: None,
+            side: Some(crate::wire::AnchorSide::New),
+            revision: Some("rev-sha".to_string()),
+            original_text: Some("  return `Hello, ${name.trim()}.`;".to_string()),
+            extra,
+        }
+    }
+
+    fn sample_note(
+        id: &str,
+        mode: crate::wire::NoteMode,
+        body: &str,
+        status: crate::wire::NoteStatus,
+        session_id: Option<&str>,
+        worktree: Option<&str>,
+    ) -> crate::wire::Note {
+        crate::wire::Note {
+            id: id.to_string(),
+            review_id: "review-1".to_string(),
+            mode,
+            body: body.to_string(),
+            anchor: sample_anchor(worktree),
+            session_id: session_id.map(str::to_string),
+            status,
+            answer: None,
+            reply: None,
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn lists_notes_with_query_encoding_and_pi_review_header() {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let note = sample_note(
+            "note-1",
+            crate::wire::NoteMode::Change,
+            "Trim name",
+            crate::wire::NoteStatus::Draft,
+            Some(pi),
+            None,
+        );
+        let body = serde_json::to_string(&NotesResponse {
+            notes: vec![note.clone()],
+        })
+        .unwrap();
+        let server = FakeServer::start(vec![json_response(200, &body)]);
+        let link = format!("{}?token=tok-1&session={pi}#review=rev-secret", server.url);
+        let connection = Connection::parse(&link).expect("valid link");
+        let notes = connection.notes("rev/1?a=b c").expect("notes load");
+        assert_eq!(notes, vec![note]);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].target, "/api/notes?reviewId=rev%2F1%3Fa%3Db+c");
+        assert_eq!(requests[0].header("x-diff-tool-token"), Some("tok-1"));
+        assert_eq!(requests[0].header("x-diff-tool-review"), Some("rev-secret"));
+    }
+
+    #[test]
+    fn creates_note_and_preserves_unknown_anchor_fields_and_worktree() {
+        let mut anchor = sample_anchor(Some("/tmp/linked-wt"));
+        anchor
+            .extra
+            .insert("column".to_string(), serde_json::json!(4));
+        anchor
+            .extra
+            .insert("customTag".to_string(), serde_json::json!("ctx"));
+
+        let mut expected_note = sample_note(
+            "note-created",
+            crate::wire::NoteMode::Change,
+            "Keep worktree",
+            crate::wire::NoteStatus::Draft,
+            None,
+            Some("/tmp/linked-wt"),
+        );
+        expected_note.anchor = anchor.clone();
+
+        let resp_body = serde_json::to_string(&NoteResponse {
+            note: expected_note.clone(),
+        })
+        .unwrap();
+        let server = FakeServer::start(vec![json_response(201, &resp_body)]);
+        let connection =
+            Connection::parse(&format!("{}?token=create-tok", server.url)).expect("link");
+        let req = CreateNoteRequest {
+            review_id: "review-1".to_string(),
+            mode: crate::wire::NoteMode::Change,
+            body: "Keep worktree".to_string(),
+            anchor,
+            session_id: None,
+        };
+        let created = connection.create_note(&req).expect("create_note succeeds");
+        assert_eq!(created, expected_note);
+        assert_eq!(
+            created
+                .anchor
+                .extra
+                .get("worktree")
+                .and_then(|v| v.as_str()),
+            Some("/tmp/linked-wt")
+        );
+        assert_eq!(
+            created.anchor.extra.get("column").and_then(|v| v.as_u64()),
+            Some(4)
+        );
+
+        let expected_origin = server.url.trim_end_matches('/').to_string();
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/api/notes");
+        assert_eq!(requests[0].header("content-type"), Some("application/json"));
+        assert_eq!(requests[0].header("origin"), Some(expected_origin.as_str()));
+        let sent_json: serde_json::Value = requests[0].json_body();
+        assert!(sent_json.get("sessionId").is_none());
+        assert_eq!(sent_json["anchor"]["worktree"], "/tmp/linked-wt");
+        assert_eq!(sent_json["anchor"]["column"], 4);
+        assert_eq!(sent_json["anchor"]["customTag"], "ctx");
+    }
+
+    #[test]
+    fn updates_note_patch_body_and_mode() {
+        let updated_body_only = sample_note(
+            "note-1",
+            crate::wire::NoteMode::Change,
+            "Updated body",
+            crate::wire::NoteStatus::Draft,
+            None,
+            None,
+        );
+        let updated_both = sample_note(
+            "note-1",
+            crate::wire::NoteMode::Ask,
+            "Now a question?",
+            crate::wire::NoteStatus::Draft,
+            None,
+            None,
+        );
+        let server = FakeServer::start(vec![
+            json_response(
+                200,
+                &serde_json::to_string(&NoteResponse {
+                    note: updated_body_only.clone(),
+                })
+                .unwrap(),
+            ),
+            json_response(
+                200,
+                &serde_json::to_string(&NoteResponse {
+                    note: updated_both.clone(),
+                })
+                .unwrap(),
+            ),
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok", server.url)).unwrap();
+
+        let first = connection
+            .update_note(
+                "note-1",
+                &UpdateNoteRequest {
+                    body: Some("Updated body".to_string()),
+                    mode: None,
+                },
+            )
+            .expect("partial patch");
+        assert_eq!(first, updated_body_only);
+
+        let second = connection
+            .update_note(
+                "note-1",
+                &UpdateNoteRequest {
+                    body: Some("Now a question?".to_string()),
+                    mode: Some(crate::wire::NoteMode::Ask),
+                },
+            )
+            .expect("full patch");
+        assert_eq!(second, updated_both);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "PATCH");
+        assert_eq!(requests[0].target, "/api/notes/note-1");
+        let first_json = requests[0].json_body();
+        assert_eq!(first_json["body"], "Updated body");
+        assert!(first_json.get("mode").is_none());
+
+        assert_eq!(requests[1].method, "PATCH");
+        let second_json = requests[1].json_body();
+        assert_eq!(second_json["body"], "Now a question?");
+        assert_eq!(second_json["mode"], "ask");
+    }
+
+    #[test]
+    fn deletes_note_with_percent_encoded_special_id_and_rejects_invalid_ids() {
+        let deleted_body = serde_json::to_string(&DeleteResponse { deleted: true }).unwrap();
+        let server = FakeServer::start(vec![
+            json_response(200, &deleted_body),
+            json_response(200, &deleted_body),
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok", server.url)).unwrap();
+
+        assert!(
+            connection
+                .delete_note("a/b%c?d#e f")
+                .expect("special chars encoded")
+        );
+        assert!(
+            connection
+                .delete_note("../escape")
+                .expect("traversal slashes encoded")
+        );
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].target, "/api/notes/a%2Fb%25c%3Fd%23e%20f");
+        assert_eq!(requests[0].header("content-type"), None);
+        assert!(requests[0].body.is_empty());
+        assert_eq!(requests[1].target, "/api/notes/..%2Fescape");
+
+        // Empty or dot-segment IDs must fail locally without opening a connection.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("listener");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().unwrap().port();
+        let isolated = Connection::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        for bad_id in ["", "   ", ".", "..", "bad\nid", "bad\0id"] {
+            assert!(isolated.delete_note(bad_id).is_err(), "delete {bad_id:?}");
+            assert!(
+                isolated
+                    .update_note(bad_id, &UpdateNoteRequest::default())
+                    .is_err(),
+                "update {bad_id:?}"
+            );
+            assert!(isolated.send_note(bad_id).is_err(), "send {bad_id:?}");
+            assert!(isolated.cancel_note(bad_id).is_err(), "cancel {bad_id:?}");
+        }
+        assert!(matches!(
+            listener.accept(),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
+        ));
+    }
+
+    #[test]
+    fn redacts_secrets_and_urls_on_403_and_404_mutations() {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let server = FakeServer::start(vec![
+            json_response(
+                403,
+                &serde_json::json!({
+                    "error": "Forbidden token mut-secret review mut-review at http://127.0.0.1:9999/api/notes"
+                })
+                .to_string(),
+            ),
+            json_response(
+                404,
+                &serde_json::json!({ "error": "Unsent draft not found" }).to_string(),
+            ),
+        ]);
+        let link = format!(
+            "{}?token=mut-secret&session={pi}#review=mut-review",
+            server.url
+        );
+        let connection = Connection::parse(&link).unwrap();
+
+        let err_403 = connection
+            .create_note(&CreateNoteRequest {
+                review_id: "rev-1".to_string(),
+                mode: crate::wire::NoteMode::Change,
+                body: "Fix".to_string(),
+                anchor: sample_anchor(None),
+                session_id: Some(pi.to_string()),
+            })
+            .expect_err("403 returns error");
+        assert!(!err_403.contains("mut-secret"));
+        assert!(!err_403.contains("mut-review"));
+        assert!(!err_403.contains("127.0.0.1"));
+        assert!(err_403.contains("[redacted]"));
+        assert!(err_403.contains("[url]"));
+
+        let err_404 = connection
+            .delete_note("missing-id")
+            .expect_err("404 returns error");
+        assert_eq!(err_404, "Unsent draft not found");
+        assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn rejects_malformed_json_payload_on_notes_and_mutations() {
+        let server = FakeServer::start(vec![
+            json_response(200, "{not-valid-json"),
+            json_response(201, "{\"note\": null}"),
+        ]);
+        let connection = Connection::parse(&server.url).unwrap();
+        let list_err = connection.notes("rev-1").expect_err("malformed list");
+        assert_eq!(list_err, "Review service returned an invalid response");
+        let create_err = connection
+            .create_note(&CreateNoteRequest {
+                review_id: "rev-1".to_string(),
+                mode: crate::wire::NoteMode::Ask,
+                body: "Why?".to_string(),
+                anchor: sample_anchor(None),
+                session_id: None,
+            })
+            .expect_err("malformed note");
+        assert_eq!(create_err, "Review service returned an invalid response");
+        assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn dropped_connection_on_mutation_errors_without_retry() {
+        let server = FakeServer::start_replies(vec![
+            FakeReply::DropConnection,
+            FakeReply::DropConnection,
+            FakeReply::DropConnection,
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok", server.url)).unwrap();
+
+        assert!(
+            connection
+                .create_note(&CreateNoteRequest {
+                    review_id: "rev-1".to_string(),
+                    mode: crate::wire::NoteMode::Change,
+                    body: "No retry".to_string(),
+                    anchor: sample_anchor(None),
+                    session_id: None,
+                })
+                .is_err()
+        );
+        assert!(
+            connection
+                .update_note(
+                    "note-1",
+                    &UpdateNoteRequest {
+                        body: Some("No retry".to_string()),
+                        mode: None,
+                    }
+                )
+                .is_err()
+        );
+        assert!(connection.delete_note("note-1").is_err());
+
+        // Each mutation must hit the server at most once (no automatic retries).
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[1].method, "PATCH");
+        assert_eq!(requests[2].method, "DELETE");
+    }
+
+    #[test]
+    fn send_cancel_and_send_batch_handle_delivery_and_errors() {
+        let sent_note = sample_note(
+            "n1",
+            crate::wire::NoteMode::Ask,
+            "Why?",
+            crate::wire::NoteStatus::Draft,
+            None,
+            None,
+        );
+        let send_resp = SendResponse {
+            note: sent_note.clone(),
+            payload: "Diff Tool review feedback.".to_string(),
+            delivered: false,
+            error: Some("Choose one agent session to send to".to_string()),
+        };
+        let cancel_resp = CancelResponse {
+            notes: vec![Some(sent_note.clone()), None],
+        };
+        let batch_resp = BatchSendResponse {
+            notes: vec![sent_note],
+            payload: "Batch payload".to_string(),
+            delivered: true,
+            error: None,
+        };
+        let server = FakeServer::start(vec![
+            json_response(200, &serde_json::to_string(&send_resp).unwrap()),
+            json_response(200, &serde_json::to_string(&cancel_resp).unwrap()),
+            json_response(200, &serde_json::to_string(&batch_resp).unwrap()),
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok", server.url)).unwrap();
+
+        let sent = connection.send_note("n1").expect("send_note");
+        assert!(!sent.delivered);
+        assert_eq!(
+            sent.error.as_deref(),
+            Some("Choose one agent session to send to")
+        );
+
+        let cancelled = connection.cancel_note("n1").expect("cancel_note");
+        assert_eq!(cancelled.len(), 2);
+        assert!(cancelled[0].is_some());
+        assert!(cancelled[1].is_none());
+
+        let batched = connection
+            .send_batch(&["n1".to_string(), "n2".to_string()])
+            .expect("send_batch");
+        assert!(batched.delivered);
+        assert!(batched.error.is_none());
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].target, "/api/notes/n1/send");
+        assert_eq!(requests[0].json_body(), serde_json::json!({}));
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].target, "/api/notes/n1/cancel");
+        assert_eq!(requests[1].json_body(), serde_json::json!({}));
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].target, "/api/notes/send-batch");
+        assert_eq!(
+            requests[2].json_body(),
+            serde_json::json!({ "ids": ["n1", "n2"] })
+        );
+    }
+
+    #[test]
+    fn replays_draft_contract_fixtures_over_http() {
+        let fixtures = [
+            include_str!("../../scripts/gpui/contracts/drafts/anchor-fields.json"),
+            include_str!("../../scripts/gpui/contracts/drafts/create-ask.json"),
+            include_str!("../../scripts/gpui/contracts/drafts/create-list.json"),
+            include_str!("../../scripts/gpui/contracts/drafts/edit-delete.json"),
+            include_str!("../../scripts/gpui/contracts/drafts/session-scoped.json"),
+        ];
+        for raw in fixtures {
+            let doc: serde_json::Value = serde_json::from_str(raw).expect("fixture json");
+            let steps = doc["steps"].as_array().expect("steps");
+            let mut responses = Vec::new();
+            let mut note_steps = Vec::new();
+            for step in steps {
+                let path = step["request"]["path"].as_str().unwrap();
+                if path == "/api/pi/connect" {
+                    continue;
+                }
+                if step["name"] == "rejected-edit-unknown-mode" {
+                    assert!(
+                        serde_json::from_value::<UpdateNoteRequest>(
+                            step["request"]["body"].clone()
+                        )
+                        .is_err()
+                    );
+                    continue;
+                }
+                let status = step["response"]["status"].as_u64().unwrap() as u16;
+                let body = serde_json::to_string(&step["response"]["body"]).unwrap();
+                responses.push(json_response(status, &body));
+                note_steps.push(step);
+            }
+            let server = FakeServer::start(responses);
+            let connection = Connection::parse(&format!("{}?token=$TOKEN", server.url)).unwrap();
+            for step in &note_steps {
+                let method = step["request"]["method"].as_str().unwrap();
+                let path = step["request"]["path"].as_str().unwrap();
+                let expected_status = step["response"]["status"].as_u64().unwrap() as u16;
+                match method {
+                    "GET" => {
+                        let notes = connection.notes("$DIFF_ID").expect("contract list");
+                        let expected: NotesResponse =
+                            serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                        assert_eq!(notes, expected.notes);
+                    }
+                    "POST" => {
+                        let req: CreateNoteRequest =
+                            serde_json::from_value(step["request"]["body"].clone()).unwrap();
+                        let note = connection.create_note(&req).expect("contract create");
+                        let expected: NoteResponse =
+                            serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                        assert_eq!(note, expected.note);
+                    }
+                    "PATCH" => {
+                        let id = path.trim_start_matches("/api/notes/");
+                        let req: UpdateNoteRequest =
+                            serde_json::from_value(step["request"]["body"].clone()).unwrap();
+                        let res = connection.update_note(id, &req);
+                        if expected_status == 200 {
+                            let expected: NoteResponse =
+                                serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                            assert_eq!(res.expect("contract patch"), expected.note);
+                        } else {
+                            let expected: ErrorResponse =
+                                serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                            assert_eq!(res.expect_err("contract patch error"), expected.error);
+                        }
+                    }
+                    "DELETE" => {
+                        let id = path.trim_start_matches("/api/notes/");
+                        let res = connection.delete_note(id);
+                        if expected_status == 200 {
+                            let expected: DeleteResponse =
+                                serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                            assert_eq!(res.expect("contract delete"), expected.deleted);
+                        } else {
+                            let expected: ErrorResponse =
+                                serde_json::from_value(step["response"]["body"].clone()).unwrap();
+                            assert_eq!(res.expect_err("contract delete error"), expected.error);
+                        }
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+            assert_eq!(server.finish().len(), note_steps.len());
         }
     }
 
@@ -1447,13 +2102,19 @@ mod tests {
     }
 
     struct Recorded {
+        method: String,
         target: String,
         headers: HashMap<String, String>,
+        body: Vec<u8>,
     }
 
     impl Recorded {
         fn header(&self, name: &str) -> Option<&str> {
             self.headers.get(name).map(String::as_str)
+        }
+
+        fn json_body(&self) -> serde_json::Value {
+            serde_json::from_slice(&self.body).expect("recorded JSON body")
         }
     }
 
@@ -1465,6 +2126,10 @@ mod tests {
 
     impl FakeServer {
         fn start(responses: Vec<FakeResponse>) -> Self {
+            Self::start_replies(responses.into_iter().map(FakeReply::from).collect())
+        }
+
+        fn start_replies(replies: Vec<FakeReply>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").expect("fake listener");
             listener
                 .set_nonblocking(true)
@@ -1473,7 +2138,7 @@ mod tests {
             let requests = Arc::new(Mutex::new(Vec::new()));
             let captured = Arc::clone(&requests);
             let handle = thread::spawn(move || {
-                let mut queue: VecDeque<FakeResponse> = responses.into();
+                let mut queue: VecDeque<FakeReply> = replies.into();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 'accept: while !queue.is_empty() && Instant::now() < deadline {
                     match listener.accept() {
@@ -1487,23 +2152,26 @@ mod tests {
                                 .expect("read timeout");
                             let mut raw = Vec::new();
                             let mut chunk = [0u8; 4096];
+                            let header_end;
                             loop {
                                 let read = stream.read(&mut chunk).unwrap_or(0);
                                 if read == 0 {
                                     continue 'accept;
                                 }
                                 raw.extend_from_slice(&chunk[..read]);
-                                if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                if let Some(pos) =
+                                    raw.windows(4).position(|window| window == b"\r\n\r\n")
+                                {
+                                    header_end = pos + 4;
                                     break;
                                 }
                             }
-                            let text = String::from_utf8_lossy(&raw);
+                            let text = String::from_utf8_lossy(&raw[..header_end]);
                             let mut lines = text.split("\r\n");
-                            let target = lines
-                                .next()
-                                .and_then(|line| line.split(' ').nth(1))
-                                .unwrap_or("")
-                                .to_string();
+                            let request_line = lines.next().unwrap_or("");
+                            let mut parts = request_line.split(' ');
+                            let method = parts.next().unwrap_or("").to_string();
+                            let target = parts.next().unwrap_or("").to_string();
                             let mut headers = HashMap::new();
                             for line in lines {
                                 if line.is_empty() {
@@ -1516,21 +2184,45 @@ mod tests {
                                     );
                                 }
                             }
-                            captured
-                                .lock()
-                                .expect("requests mutex")
-                                .push(Recorded { target, headers });
-                            let response = queue.pop_front().expect("queued response");
-                            let length = response
-                                .content_length
-                                .unwrap_or(response.body.len() as u64);
-                            let _ = write!(
-                                stream,
-                                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
-                                response.status, response.reason, length, response.extra_headers
-                            );
-                            let _ = stream.write_all(response.body.as_bytes());
-                            let _ = stream.flush();
+                            let content_len = headers
+                                .get("content-length")
+                                .and_then(|v| v.parse::<usize>().ok())
+                                .unwrap_or(0);
+                            while raw.len() < header_end + content_len {
+                                let read = stream.read(&mut chunk).unwrap_or(0);
+                                if read == 0 {
+                                    break;
+                                }
+                                raw.extend_from_slice(&chunk[..read]);
+                            }
+                            let body =
+                                raw[header_end..(header_end + content_len).min(raw.len())].to_vec();
+                            captured.lock().expect("requests mutex").push(Recorded {
+                                method,
+                                target,
+                                headers,
+                                body,
+                            });
+                            match queue.pop_front().expect("queued reply") {
+                                FakeReply::Response(response) => {
+                                    let length = response
+                                        .content_length
+                                        .unwrap_or(response.body.len() as u64);
+                                    let _ = write!(
+                                        stream,
+                                        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+                                        response.status,
+                                        response.reason,
+                                        length,
+                                        response.extra_headers
+                                    );
+                                    let _ = stream.write_all(response.body.as_bytes());
+                                    let _ = stream.flush();
+                                }
+                                FakeReply::DropConnection => {
+                                    drop(stream);
+                                }
+                            }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
