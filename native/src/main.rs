@@ -76,6 +76,7 @@ struct Review {
     ref_error: Option<String>,
     store: UiState,
     state_file: Option<std::path::PathBuf>,
+    state_warning: Option<&'static str>,
 }
 
 struct BenchState {
@@ -117,11 +118,23 @@ impl Review {
         if bench.is_none() {
             link.focus_handle(cx).focus(window, cx);
         }
-        let state_file = state::state_path();
-        let store = state_file
-            .as_ref()
-            .map(|p| state::load_from(p))
-            .unwrap_or_default();
+        let (state_file, store, state_warning) = match state::state_path() {
+            Some(path) => match state::try_load_from(&path) {
+                Ok(store) => (Some(path), store, None),
+                Err(_) => (
+                    None,
+                    UiState::default(),
+                    Some(
+                        "Could not read settings. Changes will stay in this window to protect the original file.",
+                    ),
+                ),
+            },
+            None => (
+                None,
+                UiState::default(),
+                Some("Settings folder unavailable. Changes will stay in this window."),
+            ),
+        };
         let split = bench.is_none() && store.split;
         let single_file = bench.is_none() && store.single_file;
         Self {
@@ -145,6 +158,7 @@ impl Review {
             ref_error: None,
             store,
             state_file,
+            state_warning,
         }
     }
 
@@ -429,9 +443,11 @@ impl Review {
         cx.notify();
     }
 
-    fn save_store(&self) {
+    fn save_store(&mut self) {
         if let Some(path) = &self.state_file {
-            let _ = state::save_to(path, &self.store);
+            self.state_warning = state::save_to(path, &self.store).err().map(
+                |_| "Could not save settings or reviewed marks. Changes are only in this window.",
+            );
         }
     }
 
@@ -807,6 +823,9 @@ impl Review {
                 }
             }
             source_bar = source_bar.child(row);
+        }
+        if let Some(warning) = self.state_warning {
+            source_bar = source_bar.child(div().text_sm().text_color(theme.danger).child(warning));
         }
         for message in [&self.switch_error, &self.ref_error].into_iter().flatten() {
             source_bar = source_bar.child(
@@ -1530,6 +1549,18 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
         let saved = state::load_from(&state_path);
         assert!(saved.reviewed["d1"].is_empty());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state_file = Some(state_path.join("not-a-directory"));
+                view.toggle_reviewed("f1", cx);
+                assert!(view.state_warning.is_some());
+                assert!(state::load_from(&state_path).reviewed["d1"].is_empty());
+                view.state_file = Some(state_path.clone());
+                view.save_store();
+                assert!(view.state_warning.is_none());
+                assert_eq!(state::load_from(&state_path).reviewed["d1"], ["f1"]);
+            })
+        });
         let _ = std::fs::remove_file(&state_path);
     }
     #[gpui::test]
