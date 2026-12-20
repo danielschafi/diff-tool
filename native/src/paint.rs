@@ -89,12 +89,12 @@ fn hunk_row(diff: &DiffResponse, file: usize, hunk: usize, cx: &App) -> AnyEleme
         .into_any_element()
 }
 
-fn get_line<'a>(
-    diff: &'a DiffResponse,
+fn get_line(
+    diff: &DiffResponse,
     file: usize,
     hunk: usize,
     index: Option<usize>,
-) -> Option<&'a DiffLine> {
+) -> Option<&DiffLine> {
     diff.files.get(file)?.hunks.get(hunk)?.lines.get(index?)
 }
 fn line_style(kind: Option<DiffLineType>, cx: &App) -> (Hsla, &'static str, Hsla) {
@@ -178,7 +178,7 @@ fn split_cell(line: Option<&DiffLine>, old_side: bool, divider: bool, cx: &App) 
     } else {
         theme.muted.opacity(0.35)
     };
-    let number = line.map(|line| line_number(line, old_side));
+    let number = line.and_then(|line| line_number(line, old_side));
     let mut cell = div().flex().items_center();
     cell = cell.flex_1().min_w_0().h(px(LINE_HEIGHT)).gap_1().px_3();
     cell = cell.bg(bg);
