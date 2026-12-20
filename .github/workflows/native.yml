@@ -1,0 +1,84 @@
+name: native
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  native:
+    name: native ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: native
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned toolchain (native/rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: fmt
+        run: cargo fmt -- --check
+      - name: test
+        run: cargo test --locked
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: release build
+        run: cargo build --release --locked
+
+  baseline:
+    name: baseline ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Unit tests
+        run: node --test scripts/gpui/*.test.mjs
+      - name: Baseline (small 1, runner-installed Chrome, headless)
+        run: npm run baseline -- small 1 2>&1 | tee baseline.log
+        env:
+          BASELINE_BROWSER: >-
+            ${{ matrix.os == 'macos-latest' &&
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ||
+            'C:\Program Files\Google\Chrome\Application\chrome.exe' }}
+      - name: Copy baseline artifacts from unique temp path
+        # scripts/gpui/baseline.mjs prints the unique temp path as
+        # "Artifacts: <path>"; copy from it via node so path handling
+        # is platform-neutral across macOS and Windows runners.
+        run: |
+          set -euo pipefail
+          export BASELINE_ARTIFACTS="$(
+            sed -n 's/^Artifacts: //p' baseline.log | head -n 1
+          )"
+          node -e '
+            const fs = require("node:fs");
+            const p = process.env.BASELINE_ARTIFACTS.trim();
+            if (!p || !fs.existsSync(p)) {
+              throw new Error("Artifacts path not found: " + p);
+            }
+            fs.cpSync(p, "baseline-artifacts", { recursive: true });
+            console.log("Copied baseline artifacts from", p);
+          '
+      - name: Upload baseline artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-${{ matrix.os }}
+          path: baseline-artifacts
+          if-no-files-found: error
