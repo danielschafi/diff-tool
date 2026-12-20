@@ -62,6 +62,7 @@ struct Review {
     loaded: Option<Loaded>,
     connection: Option<Connection>,
     split: bool,
+    single_file: bool,
     generation: u64,
     load_task: Option<Task<()>>,
     switching: bool,
@@ -113,6 +114,7 @@ impl Review {
             .map(|p| state::load_from(p))
             .unwrap_or_default();
         let split = bench.is_none() && store.split;
+        let single_file = bench.is_none() && store.single_file;
         Self {
             bench,
             link,
@@ -120,6 +122,7 @@ impl Review {
             loaded: None,
             connection: None,
             split,
+            single_file,
             generation: 0,
             load_task: None,
             switching: false,
@@ -141,7 +144,6 @@ impl Review {
         self.generation += 1;
         let generation = self.generation;
         self.phase = Phase::Loading;
-        let split = self.split;
         let dark = is_dark(window.appearance());
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
@@ -151,9 +153,8 @@ impl Review {
                     let connection = Connection::parse(&text)?;
                     let stored = connection.clone();
                     let (bootstrap, diff) = connection.load()?;
-                    let indexed = rows::index(&diff, split);
                     let highlights = highlight::compute(&diff, dark);
-                    Ok::<_, String>((stored, bootstrap, diff, indexed, highlights))
+                    Ok::<_, String>((stored, bootstrap, diff, highlights))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -161,8 +162,14 @@ impl Review {
                     return; // Superseded by a newer connect or a disconnect.
                 }
                 match result {
-                    Ok((stored, bootstrap, diff, indexed, highlights)) => {
+                    Ok((stored, bootstrap, diff, highlights)) => {
                         view.connection = Some(stored);
+                        let selected_file = 0;
+                        let indexed = rows::index_view(
+                            &diff,
+                            view.split,
+                            view.single_file.then_some(selected_file),
+                        );
                         let count = indexed.len();
                         let files = diff.files.len();
                         let reviewed = view
@@ -177,7 +184,7 @@ impl Review {
                             rows: Rc::new(indexed),
                             list: ListState::new(count, ListAlignment::Top, px(240.)),
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
-                            selected_file: 0,
+                            selected_file,
                             reviewed,
                             highlights: Rc::new(highlights),
                         });
@@ -209,7 +216,6 @@ impl Review {
         let generation = self.generation;
         self.switching = true;
         self.switch_error = None;
-        let split = self.split;
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -221,9 +227,8 @@ impl Review {
                         base.as_deref(),
                         turn_id.as_deref(),
                     )?;
-                    let indexed = rows::index(&diff, split);
                     let highlights = highlight::compute(&diff, dark);
-                    Ok::<_, String>((diff, indexed, highlights))
+                    Ok::<_, String>((diff, highlights))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -232,19 +237,35 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, indexed, highlights)) => {
+                    Ok((diff, highlights)) => {
+                        let previous_id = view
+                            .loaded
+                            .as_ref()
+                            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
+                            .map(|file| file.id.clone());
+                        let selected_file = previous_id
+                            .and_then(|id| diff.files.iter().position(|file| file.id == id))
+                            .unwrap_or(0);
+                        // Build the row view from the layout and mode at completion,
+                        // not from values captured when the switch started.
+                        let indexed = rows::index_view(
+                            &diff,
+                            view.split,
+                            view.single_file.then_some(selected_file),
+                        );
+                        let count = indexed.len();
+                        let files = diff.files.len();
+                        let reviewed = view
+                            .store
+                            .reviewed
+                            .get(&diff.id)
+                            .cloned()
+                            .unwrap_or_default();
                         if let Some(loaded) = &mut view.loaded {
-                            let count = indexed.len();
-                            let files = diff.files.len();
-                            loaded.reviewed = view
-                                .store
-                                .reviewed
-                                .get(&diff.id)
-                                .cloned()
-                                .unwrap_or_default();
+                            loaded.reviewed = reviewed;
                             loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
                             loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
-                            loaded.selected_file = 0;
+                            loaded.selected_file = selected_file;
                             loaded.rows = Rc::new(indexed);
                             loaded.diff = Rc::new(diff);
                             loaded.highlights = Rc::new(highlights);
@@ -312,10 +333,18 @@ impl Review {
         let anchor = loaded.list.logical_scroll_top();
         let old_row = loaded.rows.get(anchor.item_ix).copied();
         self.split = !self.split;
-        let new_rows = Rc::new(rows::index(&loaded.diff, self.split));
+        if loaded.selected_file >= loaded.diff.files.len() {
+            loaded.selected_file = 0;
+        }
+        let new_rows = Rc::new(rows::index_view(
+            &loaded.diff,
+            self.split,
+            self.single_file.then_some(loaded.selected_file),
+        ));
         loaded.list.reset(new_rows.len());
         if let Some(old) = old_row
             && let Some(ix) = rows::matching_row(&new_rows, old)
+            && !new_rows.is_empty()
         {
             loaded.list.scroll_to(ListOffset {
                 item_ix: ix,
@@ -325,6 +354,50 @@ impl Review {
         loaded.rows = new_rows;
         self.store.split = self.split;
         self.save_store();
+        cx.notify();
+    }
+
+    fn toggle_file_mode(&mut self, cx: &mut Context<Self>) {
+        self.set_single_file(!self.single_file, cx);
+    }
+
+    fn set_single_file(&mut self, single: bool, cx: &mut Context<Self>) {
+        if self.single_file == single {
+            return;
+        }
+        self.single_file = single;
+        self.store.single_file = single;
+        self.save_store();
+        if let Some(loaded) = &mut self.loaded {
+            let files = loaded.diff.files.len();
+            if loaded.selected_file >= files {
+                loaded.selected_file = 0;
+            }
+            let anchor = loaded.list.logical_scroll_top();
+            let old_row = loaded.rows.get(anchor.item_ix).copied();
+            if single
+                && let Some(row) = old_row
+                && row.file() < files
+            {
+                loaded.selected_file = row.file();
+            }
+            let new_rows = Rc::new(rows::index_view(
+                &loaded.diff,
+                self.split,
+                self.single_file.then_some(loaded.selected_file),
+            ));
+            loaded.list.reset(new_rows.len());
+            if let Some(old) = old_row
+                && let Some(ix) = rows::matching_row(&new_rows, old)
+                && !new_rows.is_empty()
+            {
+                loaded.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: anchor.offset_in_item,
+                });
+            }
+            loaded.rows = new_rows;
+        }
         cx.notify();
     }
 
@@ -354,18 +427,101 @@ impl Review {
         let Some(loaded) = &mut self.loaded else {
             return;
         };
+        if file >= loaded.diff.files.len() {
+            return;
+        }
         loaded.selected_file = file;
-        if let Some(ix) = loaded
-            .rows
-            .iter()
-            .position(|row| *row == Row::File { file })
-        {
+        if self.single_file {
+            let new_rows = Rc::new(rows::index_view(&loaded.diff, self.split, Some(file)));
+            loaded.list.reset(new_rows.len());
+            if !new_rows.is_empty() {
+                loaded.list.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.),
+                });
+            }
+            loaded.rows = new_rows;
+        } else if let Some(ix) = rows::file_row(&loaded.rows, file) {
             loaded.list.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: px(0.),
             });
         }
         cx.notify();
+    }
+
+    fn current_file(&self, loaded: &Loaded) -> Option<usize> {
+        let files = loaded.diff.files.len();
+        if files == 0 {
+            return None;
+        }
+        if !self.single_file {
+            let anchor = loaded.list.logical_scroll_top();
+            if let Some(row) = loaded.rows.get(anchor.item_ix) {
+                let file = row.file();
+                if file < files {
+                    return Some(file);
+                }
+            }
+        }
+        Some(loaded.selected_file.min(files - 1))
+    }
+
+    fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let Some(current) = self.current_file(loaded) else {
+            return;
+        };
+        let last = loaded.diff.files.len() - 1;
+        let target = if delta < 0 {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(last)
+        };
+        if target != current {
+            self.goto_file(target, cx);
+        }
+    }
+
+    fn previous_file(&mut self, cx: &mut Context<Self>) {
+        self.step_file(-1, cx);
+    }
+
+    fn next_file(&mut self, cx: &mut Context<Self>) {
+        self.step_file(1, cx);
+    }
+
+    fn step_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        if loaded.rows.is_empty() {
+            return;
+        }
+        let anchor = loaded.list.logical_scroll_top().item_ix;
+        let target = if delta < 0 {
+            rows::previous_hunk_row(&loaded.rows, anchor)
+        } else {
+            rows::next_hunk_row(&loaded.rows, anchor)
+        };
+        if let Some(ix) = target {
+            loaded.selected_file = loaded.rows[ix].file();
+            loaded.list.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    fn previous_hunk(&mut self, cx: &mut Context<Self>) {
+        self.step_hunk(-1, cx);
+    }
+
+    fn next_hunk(&mut self, cx: &mut Context<Self>) {
+        self.step_hunk(1, cx);
     }
 
     fn render_link(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -415,6 +571,8 @@ impl Review {
         let diff = loaded.diff.clone();
         let indexed = loaded.rows.clone();
         let split = self.split;
+        let single_file = self.single_file;
+        let selected_file = loaded.selected_file;
         let entity = cx.entity().clone();
 
         let repo = &loaded.bootstrap.repo;
@@ -451,6 +609,7 @@ impl Review {
                 {
                     let diff = diff.clone();
                     let reviewed_set = reviewed_set.clone();
+                    let rail_theme = theme.clone();
                     move |ix, _, _cx| {
                         let file = &diff.files[ix];
                         let letter = match file.status {
@@ -469,7 +628,7 @@ impl Review {
                         let toggle_target = entity.clone();
                         let is_reviewed = reviewed_set.contains(&file.id);
                         let file_id = file.id.clone();
-                        div()
+                        let item = div()
                             .id(("file", ix))
                             .flex()
                             .items_center()
@@ -498,8 +657,12 @@ impl Review {
                                             view.toggle_reviewed(&file_id, cx)
                                         });
                                     }),
-                            )
-                            .into_any_element()
+                            );
+                        if ix == selected_file {
+                            item.bg(rail_theme.muted).into_any_element()
+                        } else {
+                            item.into_any_element()
+                        }
                     }
                 },
             )));
@@ -625,6 +788,53 @@ impl Review {
             );
         }
 
+        let mode_label = if diff.files.is_empty() {
+            "No files".to_string()
+        } else if single_file {
+            format!("File {} of {}", selected_file + 1, diff.files.len())
+        } else {
+            format!("Continuous · {} files", diff.files.len())
+        };
+        let nav_bar = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_4()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(mode_label),
+            )
+            .child(
+                Button::new("prev-file")
+                    .small()
+                    .label("Prev file")
+                    .on_click(cx.listener(|this, _, _, cx| this.previous_file(cx))),
+            )
+            .child(
+                Button::new("next-file")
+                    .small()
+                    .label("Next file")
+                    .on_click(cx.listener(|this, _, _, cx| this.next_file(cx))),
+            )
+            .child(
+                Button::new("prev-hunk")
+                    .small()
+                    .label("Prev hunk")
+                    .on_click(cx.listener(|this, _, _, cx| this.previous_hunk(cx))),
+            )
+            .child(
+                Button::new("next-hunk")
+                    .small()
+                    .label("Next hunk")
+                    .on_click(cx.listener(|this, _, _, cx| this.next_hunk(cx))),
+            );
+
         let main = if diff.files.is_empty() {
             div()
                 .flex_1()
@@ -680,6 +890,17 @@ impl Review {
                             )),
                     )
                     .child(
+                        Button::new("view-mode")
+                            .label(if single_file {
+                                "Continuous"
+                            } else {
+                                "Single file"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_file_mode(cx);
+                            })),
+                    )
+                    .child(
                         Button::new("layout")
                             .label(if split { "Unified" } else { "Split view" })
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -695,6 +916,7 @@ impl Review {
                     ),
             )
             .child(source_bar)
+            .child(nav_bar)
             .child(div().flex().flex_1().min_h_0().child(rail).child(main))
     }
 }
@@ -965,6 +1187,98 @@ mod tests {
         format!("http://127.0.0.1:{port}/")
     }
 
+    fn multi_diff(source: &str) -> String {
+        format!(
+            r#"{{"id":"d2","revision":"r2","source":"{source}","label":"Two files","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}},{{"header":"@@ -10 +10 @@","oldStart":10,"newStart":10,"lines":[{{"type":"context","text":"ctx","oldLine":10,"newLine":10}}]}}]}},{{"id":"f2","oldPath":"b.ts","newPath":"b.ts","status":"modified","additions":1,"deletions":0,"hunks":[{{"header":"@@ -1 +1,2 @@","oldStart":1,"newStart":1,"lines":[{{"type":"context","text":"x","oldLine":1,"newLine":1}},{{"type":"add","text":"y","oldLine":null,"newLine":2}}]}}]}}],"summary":{{"files":2,"additions":2,"deletions":1}}}}"#
+        )
+    }
+
+    fn empty_diff(source: &str) -> String {
+        format!(
+            r#"{{"id":"d-empty","revision":"r3","source":"{source}","label":"Empty","base":"HEAD","target":"worktree","files":[],"summary":{{"files":0,"additions":0,"deletions":0}}}}"#
+        )
+    }
+
+    fn service_with_gate(
+        diff_for_source: impl Fn(&str) -> String + Send + 'static,
+        gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let request = String::from_utf8_lossy(&buf);
+                let source = if request.contains("source=turn") {
+                    "turn"
+                } else if request.contains("source=commit") {
+                    "commit"
+                } else if request.contains("source=branch") {
+                    "branch"
+                } else {
+                    "worktree"
+                };
+                let body = if request.contains("/api/bootstrap") {
+                    r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/refs") {
+                    r#"{"refs":[]}"#.to_string()
+                } else {
+                    if source == "commit"
+                        && let Some(gate) = &gate
+                    {
+                        for _ in 0..3_000 {
+                            if gate.load(std::sync::atomic::Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                    diff_for_source(source)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    fn connect_review_with(
+        cx: &mut gpui::VisualTestContext,
+        view: Entity<Review>,
+        url: &str,
+        state_path: &std::path::Path,
+    ) {
+        let _ = std::fs::remove_file(state_path);
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                view.state_file = Some(state_path.to_path_buf());
+                view.store = UiState::default();
+                view.split = false;
+                view.single_file = false;
+            })
+        });
+        let link = cx.update(|_, cx| view.read(cx).link.clone());
+        cx.update(|window, cx| {
+            link.update(cx, |state, cx| state.set_value(url, window, cx));
+            link.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert_eq!(view.read(cx).phase, Phase::Loaded);
+        });
+    }
+
     #[gpui::test]
     fn loads_review_from_local_service(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -987,6 +1301,7 @@ mod tests {
                 view.state_file = Some(state_path.clone());
                 view.store = UiState::default();
                 view.split = false;
+                view.single_file = false;
             })
         });
         let link = cx.update(|_, cx| view.read(cx).link.clone());
@@ -1136,6 +1451,7 @@ mod tests {
                 view.state_file = Some(state_path.clone());
                 view.store = UiState::default();
                 view.split = false;
+                view.single_file = false;
             })
         });
         let link = cx.update(|_, cx| view.read(cx).link.clone());
@@ -1160,6 +1476,304 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
         let saved = state::load_from(&state_path);
         assert!(saved.reviewed["d1"].is_empty());
+        let _ = std::fs::remove_file(&state_path);
+    }
+    #[gpui::test]
+    fn single_file_mode_persists_and_keeps_original_indexes(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-mode-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.goto_file(1, cx));
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert!(loaded.rows.iter().any(|row| row.file() == 0));
+            assert!(loaded.rows.iter().any(|row| row.file() == 1));
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_file_mode(cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(view.single_file);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert_eq!(loaded.rows[0], Row::File { file: 1 });
+            assert!(loaded.rows.iter().all(|row| row.file() == 1));
+            assert_eq!(loaded.rows.len(), 4);
+        });
+        assert!(state::load_from(&state_path).single_file);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(0, cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.rows[0], Row::File { file: 0 });
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_file_mode(cx)));
+        assert!(!state::load_from(&state_path).single_file);
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn previous_next_file_and_hunk_navigation(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-nav-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        let anchor = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let view = view.read(cx);
+                let loaded = view.loaded.as_ref().unwrap();
+                (loaded.list.logical_scroll_top(), loaded.selected_file)
+            })
+        };
+        let (top, selected) = anchor(cx);
+        assert_eq!(top.item_ix, 0);
+        assert_eq!(selected, 0);
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_file(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 0);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
+        let (top, selected) = anchor(cx);
+        assert_eq!(selected, 1);
+        assert_eq!(top.item_ix, 6);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
+        assert_eq!(anchor(cx).1, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_file(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 0);
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 4);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        let (top, selected) = anchor(cx);
+        assert_eq!(top.item_ix, 7);
+        assert_eq!(selected, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 7);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 4);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 1);
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 0);
+            assert_eq!(loaded.rows[0], Row::File { file: 0 });
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        assert_eq!(anchor(cx).0.item_ix, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 4);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        assert_eq!(anchor(cx).0.item_ix, 4);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
+        let view_ref = cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            (loaded.selected_file, loaded.rows[0])
+        });
+        assert_eq!(view_ref.0, 1);
+        assert_eq!(view_ref.1, Row::File { file: 1 });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_file(cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 0);
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn layout_switch_keeps_single_file_selection_and_anchor(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-layout-anchor-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.update(|window, cx| {
+            view.update(cx, |view, _| {
+                if let Some(loaded) = view.loaded.as_mut() {
+                    loaded.list.scroll_to(ListOffset {
+                        item_ix: 3,
+                        offset_in_item: px(6.),
+                    });
+                }
+            });
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.list.logical_scroll_top().item_ix, 3);
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert!(view.split);
+            assert_eq!(loaded.selected_file, 0);
+            assert_eq!(loaded.rows.len(), 5);
+            let top = loaded.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 2);
+            assert_eq!(top.offset_in_item, px(6.));
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            let top = loaded.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 3);
+            assert_eq!(top.offset_in_item, px(6.));
+        });
+        let saved = state::load_from(&state_path);
+        assert!(saved.single_file);
+        assert!(!saved.split);
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn switching_to_empty_source_resets_selection_and_navigation(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(
+            |source| {
+                if source == "commit" {
+                    empty_diff(source)
+                } else {
+                    multi_diff(source)
+                }
+            },
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-empty-switch-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(1, cx)));
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.source, DiffSource::Commit);
+            assert!(loaded.diff.files.is_empty());
+            assert_eq!(loaded.selected_file, 0);
+            assert!(loaded.rows.is_empty());
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.next_file(cx);
+                view.previous_file(cx);
+                view.next_hunk(cx);
+                view.previous_hunk(cx);
+                view.toggle_layout(cx);
+                view.toggle_file_mode(cx);
+            });
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert!(loaded.rows.is_empty());
+            assert_eq!(loaded.selected_file, 0);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn source_switch_uses_layout_changed_while_loading(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let url = service_with_gate(multi_diff, Some(gate.clone()));
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-stale-layout-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        assert!(!cx.update(|_, cx| view.read(cx).split));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let dark = false;
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+            });
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        gate.store(true, std::sync::atomic::Ordering::SeqCst);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            assert!(view.split);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.source, DiffSource::Commit);
+            let expected = rows::index_view(&loaded.diff, true, None);
+            assert_eq!(loaded.rows.len(), expected.len());
+            assert_eq!(loaded.rows.len(), 9);
+        });
         let _ = std::fs::remove_file(&state_path);
     }
 }
