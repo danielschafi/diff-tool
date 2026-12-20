@@ -22,8 +22,6 @@ Check for Rust 1.100.1 and the expected host in `rustc -Vv`. The [toolchain file
 
 Launch `./target/release/diff-tool-native` on macOS or `.\target\release\diff-tool-native.exe` on Windows. Check that the link field appears without entering credentials. Close the window. A successful build does not verify launch on another machine.
 
-See the [dependency and notice audit](../docs/gpui/licenses.md) before distributing binaries.
-
 ## Check scrolling
 
 1. From the repository root, run `node scripts/gpui/fixture.mjs large` using Node 24 or newer.
