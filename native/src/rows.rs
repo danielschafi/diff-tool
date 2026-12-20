@@ -198,6 +198,36 @@ mod tests {
     }
 
     #[test]
+    fn meta_lines_stay_one_paired_row_without_renumbering() {
+        let mut diff = sample();
+        let lines = &mut diff.files[0].hunks[0].lines;
+        // A meta line between the changes keeps its line index and the paired
+        // left/right shape in both layouts: paint renders it full width once,
+        // and anchors from before the meta line keep resolving.
+        lines.push(crate::wire::DiffLine {
+            kind: DiffLineType::Meta,
+            text: "@@ meta".into(),
+            old_line: None,
+            new_line: None,
+        });
+        for split in [true, false] {
+            let rows = index(&diff, split);
+            assert_eq!(
+                rows.last().copied(),
+                Some(Row::Line {
+                    file: 0,
+                    hunk: 0,
+                    left: Some(4),
+                    right: Some(4),
+                })
+            );
+        }
+        // Selection anchors on earlier lines are unaffected by the meta row.
+        let without_meta = index(&diff, true);
+        assert_eq!(matching_row(&without_meta, line(Some(0), Some(0))), Some(2));
+    }
+
+    #[test]
     fn single_file_view_keeps_original_file_index() {
         let mut diff = sample();
         let mut second = diff.files[0].clone();
