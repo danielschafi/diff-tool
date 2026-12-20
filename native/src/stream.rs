@@ -95,3 +95,36 @@ impl Render for Stream {
         }).size_full()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, size};
+
+    #[gpui::test]
+    fn keeps_partial_line_through_answer_layout_and_resize(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (stream, cx) = cx.add_window_view(|_, _| Stream::new(Vec::new()));
+        let anchor = ListOffset {
+            item_ix: 51_007,
+            offset_in_item: px(7.),
+        };
+        cx.update(|window, cx| {
+            stream.read(cx).list.scroll_to(anchor);
+            window.draw(cx).clear(cx);
+            assert_eq!(stream.read(cx).position(), anchor);
+        });
+        for layout in [false, true, false, true] {
+            cx.update(|window, cx| {
+                stream.update(cx, |s, cx| s.toggle(layout, cx));
+                window.draw(cx).clear(cx);
+                assert_eq!(stream.read(cx).position(), anchor);
+            });
+            cx.simulate_resize(size(px(if layout { 760. } else { 1050. }), px(640.)));
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert_eq!(stream.read(cx).position(), anchor);
+            });
+        }
+    }
+}

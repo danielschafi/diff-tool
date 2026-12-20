@@ -8,6 +8,9 @@ publish = false
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
 
+[dev-dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+
 # Compile the Metal shaders at runtime so Command Line Tools suffice on macOS.
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
