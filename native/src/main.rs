@@ -22,11 +22,12 @@ use gpui::{
     WindowBounds, WindowOptions, div, list, prelude::*, px, size,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable as _, Sizable as _,
+    ActiveTheme, Disableable as _, Sizable as _, ThemeStyled as _,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     kbd::Kbd,
     label::Label,
+    popover::Popover,
 };
 use std::{
     cell::RefCell,
@@ -122,6 +123,9 @@ struct Review {
     connection: Option<Connection>,
     split: bool,
     single_file: bool,
+    /// User's rail preference. Laptops collapse it automatically; see
+    /// `rail_expanded` in `render_loaded`.
+    rail_collapsed: bool,
     generation: u64,
     load_task: Option<Task<()>>,
     switching: bool,
@@ -350,6 +354,7 @@ impl Review {
             connection: None,
             split,
             single_file,
+            rail_collapsed: false,
             generation: 0,
             load_task: None,
             switching: false,
@@ -676,7 +681,14 @@ impl Review {
         connection.session_timeline(&loaded.bootstrap, self.selected_session.scope())
     }
 
-    fn render_timeline(&self, loaded: &Loaded, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+    /// One session picker body, driven through the owning entity so it can
+    /// render inside a popover as well as inline.
+    fn timeline_element(
+        &self,
+        loaded: &Loaded,
+        entity: &Entity<Self>,
+        cx: &App,
+    ) -> Option<gpui::AnyElement> {
         if self.on_linked_worktree(loaded) {
             return None;
         }
@@ -703,10 +715,15 @@ impl Review {
                         "Select session"
                     })
                     .disabled(self.switching || active)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let dark = is_dark(window.appearance());
-                        this.select_session(SelectedSession::Unselected, dark, cx);
-                    })),
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            let dark = is_dark(window.appearance());
+                            entity.update(cx, |this, cx| {
+                                this.select_session(SelectedSession::Unselected, dark, cx);
+                            });
+                        }
+                    }),
             );
         }
         for (ix, session) in sessions.iter().enumerate() {
@@ -722,10 +739,15 @@ impl Review {
                 Button::new(format!("session-{ix}"))
                     .label(label)
                     .disabled(self.switching || active)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let dark = is_dark(window.appearance());
-                        this.select_session(choice.clone(), dark, cx);
-                    })),
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            let dark = is_dark(window.appearance());
+                            entity.update(cx, |this, cx| {
+                                this.select_session(choice.clone(), dark, cx);
+                            });
+                        }
+                    }),
             );
         }
         let local_choice = SelectedSession::Manual;
@@ -738,10 +760,15 @@ impl Review {
                     "Local captures"
                 })
                 .disabled(self.switching || local_active)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    let dark = is_dark(window.appearance());
-                    this.select_session(SelectedSession::Manual, dark, cx);
-                })),
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        let dark = is_dark(window.appearance());
+                        entity.update(cx, |this, cx| {
+                            this.select_session(SelectedSession::Manual, dark, cx);
+                        });
+                    }
+                }),
         );
 
         let mut timeline_row = div().flex().flex_wrap().items_center().gap_1().child(
@@ -760,17 +787,22 @@ impl Review {
                     Button::new(format!("turn-{turn_id}"))
                         .label(label)
                         .disabled(self.switching)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let dark = is_dark(window.appearance());
-                            this.switch_to(
-                                DiffSource::Turn,
-                                None,
-                                None,
-                                Some(turn_id.clone()),
-                                dark,
-                                cx,
-                            );
-                        })),
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                let dark = is_dark(window.appearance());
+                                entity.update(cx, |this, cx| {
+                                    this.switch_to(
+                                        DiffSource::Turn,
+                                        None,
+                                        None,
+                                        Some(turn_id.clone()),
+                                        dark,
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
                 );
             } else {
                 timeline_row = timeline_row.child(
@@ -931,6 +963,18 @@ impl Review {
         let link = self.link.clone();
         link.update(cx, |state, cx| state.set_value("", window, cx));
         link.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// The user's rail choice, plus the automatic laptop collapse. The rail
+    /// gives way before any toolbar control is clipped, so this always wins
+    /// over the preference on a narrow window.
+    fn rail_collapsed(&self, window: &Window) -> bool {
+        self.rail_collapsed || window.viewport_size().width < px(960.)
+    }
+
+    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.rail_collapsed = !self.rail_collapsed;
         cx.notify();
     }
 
@@ -1486,6 +1530,8 @@ impl Review {
         let selection = self.selection;
         let copy_enabled = selection.is_some();
         let entity = cx.entity().clone();
+        // The rail's list closure owns one handle; the popovers reuse another.
+        let rail_entity = entity.clone();
         let select: paint::SelectHandler = {
             let watcher = cx.entity().downgrade();
             let focus = self.diff_focus.clone();
@@ -1562,8 +1608,8 @@ impl Review {
                             } else {
                                 file.new_path.as_str()
                             };
-                            let target = entity.clone();
-                            let toggle_target = entity.clone();
+                            let target = rail_entity.clone();
+                            let toggle_target = rail_entity.clone();
                             let is_reviewed = reviewed_set.contains(&file.id);
                             let file_id = file.id.clone();
                             let item = div()
@@ -1608,253 +1654,175 @@ impl Review {
                 )
                 .into_any_element()
         };
-        let rail = div()
-            .w(px(224.))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(files_label),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .pb_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.file_filter).aria_label("Find a file")),
-                    )
-                    .children(
-                        Kbd::global_binding_for_action(&keys::FocusFileSearch, window)
-                            .map(Kbd::outline),
-                    ),
-            )
-            .child(rail_list);
-
-        let mut source_bar = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_4()
-            .py_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("src-worktree")
-                            .label("Worktree")
-                            .disabled(self.switching)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_comparison(DiffSource::Worktree, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("worktrees")
-                            .label(if self.worktrees_loading {
-                                "Loading worktrees…"
-                            } else {
-                                "Worktrees"
-                            })
-                            .disabled(self.worktrees_loading || self.switching)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_worktrees(cx))),
-                    )
-                    .child(div().w(px(260.)).child(
-                        Input::new(&self.ref_input).aria_label("Search branches and commits"),
-                    ))
-                    .children(
-                        [
-                            self.switching.then_some("Loading…"),
-                            (!self.switching && self.ref_searching).then_some("Searching…"),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .map(|text| {
+        // Collapsible file rail: 224 px expanded, a 36 px strip collapsed.
+        // The strip keeps the count and the way back; filters live here only
+        // when the list is visible.
+        let rail = if self.rail_collapsed(window) {
+            div()
+                .w(px(36.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .py_2()
+                .border_r_1()
+                .border_color(theme.border)
+                .child(
+                    Button::new("rail-toggle")
+                        .small()
+                        .label("»")
+                        .debug_selector(|| "rail-expand".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{}/{}", file_map.len(), diff.files.len())),
+                )
+        } else {
+            div()
+                .w(px(224.))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .border_r_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .pl_3()
+                        .pr_1()
+                        .py_1()
+                        .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child(text)
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Compare:"),
-                    )
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.target_input).aria_label("Target ref")),
-                    )
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.base_input).aria_label("Optional base ref")),
-                    )
-                    .child(
-                        Button::new("cmp-commit")
-                            .label("Commit")
-                            .small()
-                            .disabled(self.switching)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_comparison(DiffSource::Commit, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cmp-branch")
-                            .label("Branch")
-                            .small()
-                            .disabled(self.switching)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.apply_comparison(DiffSource::Branch, window, cx);
-                            })),
-                    ),
-            );
-        if !self.ref_results.is_empty() {
-            let mut chips = div().flex().flex_wrap().gap_1();
-            for (ix, suggestion) in self.ref_results.iter().enumerate() {
-                let suggestion = suggestion.clone();
-                let kind = match suggestion.kind {
-                    RefKind::Branch => "branch",
-                    RefKind::Tag => "tag",
-                    RefKind::Commit => "commit",
-                };
-                chips = chips.child(
-                    Button::new(format!("ref-chip-{ix}"))
-                        .label(format!("{} · {kind}", suggestion.name))
-                        .disabled(self.switching)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.ref_results.clear();
-                            let source = if suggestion.kind == RefKind::Commit {
-                                DiffSource::Commit
-                            } else {
-                                DiffSource::Branch
-                            };
-                            let dark = is_dark(window.appearance());
-                            this.switch_to(
-                                source,
-                                Some(suggestion.name.clone()),
-                                None,
-                                None,
-                                dark,
-                                cx,
-                            );
-                        })),
-                );
-            }
-            source_bar = source_bar.child(chips);
-        }
-        if let Some(worktrees) = &self.worktrees {
-            if worktrees.is_empty() {
-                source_bar = source_bar.child(
+                                .child(files_label),
+                        )
+                        .child(
+                            Button::new("rail-toggle")
+                                .small()
+                                .label("«")
+                                .debug_selector(|| "rail-collapse".into())
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+                        ),
+                )
+                .child(
                     div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("No worktrees found"),
-                );
-            } else {
-                let selected = self
-                    .connection
-                    .as_ref()
-                    .and_then(|connection| connection.selected_worktree());
-                let original_path = loaded.bootstrap.repo.path.as_str();
-                let original_entry = worktrees.iter().find(|entry| entry.path == original_path);
-                let original_name = original_entry
-                    .map(|entry| entry.name.clone())
-                    .unwrap_or_else(|| loaded.bootstrap.repo.name.clone());
-                let original_branch = original_entry
-                    .map(|entry| entry.branch.clone())
-                    .unwrap_or_else(|| loaded.bootstrap.repo.branch.clone());
-                let original_active = selected.is_none() || selected == Some(original_path);
-                let original_base = format!("Original · {original_name} ({original_branch})");
-                let mut entries = vec![(
-                    None,
-                    if original_active {
-                        format!("{original_base} · Active")
+                        .px_3()
+                        .pb_2()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.file_filter).aria_label("Find a file")),
+                        )
+                        .children(
+                            Kbd::global_binding_for_action(&keys::FocusFileSearch, window)
+                                .map(Kbd::outline),
+                        ),
+                )
+                .child(rail_list)
+        };
+
+        // The comparison, view and session pickers are consolidated into the
+        // toolbar as popovers, so a laptop window never wraps controls into
+        // clipped rows.
+        let worktree = self
+            .connection
+            .as_ref()
+            .and_then(Connection::selected_worktree);
+        let repo_label = match worktree.and_then(|path| {
+            self.worktrees
+                .as_ref()?
+                .iter()
+                .find(|entry| entry.path == path)
+        }) {
+            Some(entry) => format!("{} / {} · {}", repo.name, entry.name, entry.branch),
+            None => format!("{} · {}", repo.name, repo.branch),
+        };
+        let session_label = self
+            .connection
+            .as_ref()
+            .map(|connection| match &self.selected_session {
+                SelectedSession::Session(id) => {
+                    let name = connection
+                        .sessions(&loaded.bootstrap)
+                        .iter()
+                        .find(|session| &session.id == id)
+                        .and_then(|session| session.name.clone())
+                        .unwrap_or_else(|| id.chars().take(12).collect::<String>());
+                    if id.starts_with("pi:") {
+                        format!("Pi · {name}")
                     } else {
-                        original_base
-                    },
-                    original_active,
-                )];
-                for entry in worktrees.iter().filter(|entry| entry.path != original_path) {
-                    let active = selected == Some(entry.path.as_str());
-                    let base = format!("{} ({})", entry.name, entry.branch);
-                    entries.push((
-                        Some(entry.path.clone()),
-                        if active {
-                            format!("{base} · Active")
-                        } else {
-                            base
-                        },
-                        active,
-                    ));
+                        name
+                    }
                 }
-                let mut row = div().flex().flex_wrap().items_center().gap_1();
-                row = row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Worktrees:"),
-                );
-                for (ix, (path, label, active)) in entries.into_iter().enumerate() {
-                    row = row.child(
-                        Button::new(format!("worktree-{ix}"))
-                            .label(label)
-                            .disabled(self.switching || active)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.reset_comparison(window, cx);
-                                this.switch_worktree(
-                                    path.clone(),
-                                    is_dark(window.appearance()),
-                                    cx,
-                                );
-                            })),
-                    );
-                }
-                source_bar = source_bar.child(row);
-            }
-        }
-        if let Some(timeline) = self.render_timeline(loaded, cx) {
-            source_bar = source_bar.child(timeline);
-        }
-        if let Some(warning) = self.state_warning {
-            source_bar = source_bar.child(div().text_sm().text_color(theme.danger).child(warning));
-        }
-        for message in [&self.switch_error, &self.ref_error, &self.worktree_error]
-            .into_iter()
-            .flatten()
-        {
-            source_bar = source_bar.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.danger)
-                    .child(message.clone()),
-            );
-        }
+                SelectedSession::Manual => "Local captures".to_string(),
+                SelectedSession::Unselected => "Sessions".to_string(),
+            })
+            .unwrap_or_else(|| "Sessions".to_string());
+        let comparison_label = if diff.label.is_empty() {
+            format!("{} vs {}", diff.target, diff.base)
+        } else {
+            diff.label.clone()
+        };
+        let view_label = if split { "Split" } else { "Unified" };
+        let entity_for_content = entity.clone();
+        let compare_popover = Popover::new("compare-picker")
+            .trigger(
+                Button::new("compare")
+                    .label(format!("{comparison_label} \u{25be}"))
+                    .debug_selector(|| "compare-picker".into()),
+            )
+            .content(move |_, _, cx| compare_content(&entity_for_content, cx));
+        let entity_for_view = entity.clone();
+        let view_popover = Popover::new("view-picker")
+            .trigger(
+                Button::new("view")
+                    .label(format!("{view_label} \u{25be}"))
+                    .debug_selector(|| "view-picker".into()),
+            )
+            .content(move |_, _, cx| view_content(&entity_for_view, cx));
+        let entity_for_session = entity.clone();
+        let session_popover =
+            (self.connection.is_some() && !self.on_linked_worktree(loaded)).then(|| {
+                Popover::new("session-picker")
+                    .trigger(
+                        Button::new("session")
+                            .label(format!("{session_label} \u{25be}"))
+                            .debug_selector(|| "session-picker".into()),
+                    )
+                    .content(move |_, _, cx| {
+                        let review = entity_for_session.read(cx);
+                        let Some(loaded) = review.loaded.as_ref() else {
+                            return div().into_any_element();
+                        };
+                        review
+                            .timeline_element(loaded, &entity_for_session, cx)
+                            .unwrap_or_else(|| div().into_any_element())
+                    })
+            });
+        let status_items: Vec<(String, gpui::Hsla)> = [
+            self.switch_error.clone().map(|m| (m, theme.danger)),
+            self.ref_error.clone().map(|m| (m, theme.danger)),
+            self.worktree_error.clone().map(|m| (m, theme.danger)),
+            self.state_warning.map(|m| (m.to_string(), theme.danger)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
 
         let mode_label = if diff.files.is_empty() {
             "No files".to_string()
@@ -1863,17 +1831,22 @@ impl Review {
         } else {
             format!("Continuous · {} files", diff.files.len())
         };
+        // Bottom navigation bar: one quiet row that keeps the mode label
+        // and the step actions visible on a laptop window.
         let nav_bar = div()
+            .flex_none()
             .flex()
             .items_center()
             .gap_1()
-            .px_4()
+            .px_3()
             .py_1()
-            .border_b_1()
+            .border_t_1()
             .border_color(theme.border)
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(mode_label),
@@ -1976,13 +1949,21 @@ impl Review {
                 .child("No changes in this comparison.")
                 .into_any_element()
         } else {
+            // Long lines scroll inside the code pane instead of wrapping:
+            // rows keep their height and the gutters stay put. The pane width
+            // grows to the longest line, capped so one huge line cannot
+            // stretch the layout without bound.
+            let min_width = px(paint::code_pane_min_width(&diff, split));
             div()
+                .id("code-pane")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
+                .overflow_x_scroll()
+                .debug_selector(|| "code-pane".into())
                 .track_focus(&self.diff_focus)
                 .key_context(DIFF_CONTEXT)
                 .on_action(cx.listener(Self::on_copy_selection))
@@ -1994,26 +1975,75 @@ impl Review {
                 .on_action(cx.listener(Self::on_move_selection_up))
                 .on_action(cx.listener(Self::on_extend_selection_down))
                 .on_action(cx.listener(Self::on_extend_selection_up))
+                // Visible keyboard focus on the code pane, in the one accent
+                // the theme defines.
+                .when(self.diff_focus.is_focused(window), |el| {
+                    el.focus_ring_style(window, cx)
+                })
                 .child(
-                    list(loaded.list.clone(), {
-                        let main_diff = diff.clone();
-                        let highlights = loaded.highlights.clone();
-                        move |ix, _, cx| {
-                            let view = paint::RowView {
-                                split,
-                                row_ix: ix,
-                                highlights: Some(highlights.as_ref()),
-                                selection: selection.as_ref(),
-                                select: Some(&select),
-                            };
-                            paint::row(&main_diff, indexed[ix], view, cx)
-                        }
-                    })
-                    .flex_1()
-                    .min_h_0(),
+                    div()
+                        .w_full()
+                        .min_w(min_width)
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            list(loaded.list.clone(), {
+                                let main_diff = diff.clone();
+                                let highlights = loaded.highlights.clone();
+                                move |ix, _, cx| {
+                                    let view = paint::RowView {
+                                        split,
+                                        row_ix: ix,
+                                        highlights: Some(highlights.as_ref()),
+                                        selection: selection.as_ref(),
+                                        select: Some(&select),
+                                    };
+                                    paint::row(&main_diff, indexed[ix], view, cx)
+                                }
+                            })
+                            .flex_1()
+                            .min_h_0(),
+                        ),
                 )
                 .into_any_element()
         };
+
+        // One 40 px toolbar: repo and worktree on the left, then the
+        // comparison, view and session pickers, then the summary. Narrow
+        // windows truncate the repo label first and collapse the rail before
+        // any control clips.
+        let toolbar = div()
+            .flex_none()
+            .h(px(40.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(repo_label),
+            )
+            .child(compare_popover)
+            .child(view_popover)
+            .children(session_popover)
+            .child(
+                div()
+                    .flex_none()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "+{} −{} · {} files",
+                        summary.additions, summary.deletions, summary.files
+                    )),
+            );
 
         div()
             .size_full()
@@ -2025,58 +2055,374 @@ impl Review {
             // filter as well; the binding contexts keep text-field editing.
             .on_action(cx.listener(Self::on_focus_file_search))
             .on_action(cx.listener(Self::on_return_to_diff))
+            .child(toolbar)
+            .children((!status_items.is_empty()).then(|| {
+                let mut strip = div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(theme.border);
+                for (message, color) in status_items {
+                    strip = strip.child(div().text_sm().text_color(color).child(message));
+                }
+                strip
+            }))
+            .child(div().flex().flex_1().min_h_0().child(rail).child(main))
+            .child(nav_bar)
+    }
+}
+
+/// The Compare popover: ref search, commit and branch targets, the optional
+/// base ref, and worktree switching. Driven through the owning entity because
+/// it renders under the popover's own state.
+fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
+    let review = entity.read(cx);
+    let Some(loaded) = review.loaded.as_ref() else {
+        return div().into_any_element();
+    };
+    let theme = cx.theme().clone();
+    let mut content = div().flex().flex_col().gap_2().min_w(px(320.));
+    content = content.child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .py_2()
-                    .gap_3()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(div().flex_1().min_w_0().truncate().child(format!(
-                        "{}  ·  {}  ·  {} ({} → {})",
-                        repo.name, repo.branch, diff.label, diff.base, diff.target
-                    )))
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} files  +{} −{}",
-                                summary.files, summary.additions, summary.deletions
-                            )),
-                    )
-                    .child(
-                        Button::new("view-mode")
-                            .label(if single_file {
-                                "Continuous"
-                            } else {
-                                "Single file"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_file_mode(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("layout")
-                            .label(if split { "Unified" } else { "Split view" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_layout(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("disconnect")
-                            .label("Change link")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.disconnect(window, cx);
-                            })),
-                    ),
+                    .w(px(240.))
+                    .child(Input::new(&review.ref_input).aria_label("Search branches and commits")),
             )
-            .child(source_bar)
-            .child(nav_bar)
-            .child(div().flex().flex_1().min_h_0().child(rail).child(main))
+            .children(
+                [
+                    review.switching.then_some("Loading…"),
+                    (!review.switching && review.ref_searching).then_some("Searching…"),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|text| {
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(text)
+                }),
+            ),
+    );
+    if !review.ref_results.is_empty() {
+        let mut chips = div().flex().flex_wrap().gap_1();
+        for (ix, suggestion) in review.ref_results.iter().enumerate() {
+            let suggestion = suggestion.clone();
+            let kind = match suggestion.kind {
+                RefKind::Branch => "branch",
+                RefKind::Tag => "tag",
+                RefKind::Commit => "commit",
+            };
+            chips = chips.child(
+                Button::new(format!("ref-chip-{ix}"))
+                    .label(format!("{} · {kind}", suggestion.name))
+                    .disabled(review.switching)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.ref_results.clear();
+                                let source = if suggestion.kind == RefKind::Commit {
+                                    DiffSource::Commit
+                                } else {
+                                    DiffSource::Branch
+                                };
+                                let dark = is_dark(window.appearance());
+                                this.switch_to(
+                                    source,
+                                    Some(suggestion.name.clone()),
+                                    None,
+                                    None,
+                                    dark,
+                                    cx,
+                                );
+                            });
+                        }
+                    }),
+            );
+        }
+        content = content.child(chips);
     }
+    content = content.child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Compare:"),
+            )
+            .child(
+                div()
+                    .w(px(180.))
+                    .child(Input::new(&review.target_input).aria_label("Target ref")),
+            )
+            .child(
+                div()
+                    .w(px(180.))
+                    .child(Input::new(&review.base_input).aria_label("Optional base ref")),
+            )
+            .child(
+                Button::new("src-worktree")
+                    .label("Worktree")
+                    .small()
+                    .disabled(review.switching)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.apply_comparison(DiffSource::Worktree, window, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Button::new("cmp-commit")
+                    .label("Commit")
+                    .small()
+                    .disabled(review.switching)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.apply_comparison(DiffSource::Commit, window, cx);
+                            });
+                        }
+                    }),
+            )
+            .child(
+                Button::new("cmp-branch")
+                    .label("Branch")
+                    .small()
+                    .disabled(review.switching)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.apply_comparison(DiffSource::Branch, window, cx);
+                            });
+                        }
+                    }),
+            ),
+    );
+    match &review.worktrees {
+        Some(worktrees) if worktrees.is_empty() => {
+            content = content.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No worktrees found"),
+            );
+        }
+        Some(worktrees) => {
+            let selected = review
+                .connection
+                .as_ref()
+                .and_then(Connection::selected_worktree);
+            let original_path = loaded.bootstrap.repo.path.as_str();
+            let original_entry = worktrees.iter().find(|entry| entry.path == original_path);
+            let original_name = original_entry
+                .map(|entry| entry.name.clone())
+                .unwrap_or_else(|| loaded.bootstrap.repo.name.clone());
+            let original_branch = original_entry
+                .map(|entry| entry.branch.clone())
+                .unwrap_or_else(|| loaded.bootstrap.repo.branch.clone());
+            let original_active = selected.is_none() || selected == Some(original_path);
+            let original_base = format!("Original · {original_name} ({original_branch})");
+            let mut entries = vec![(
+                None,
+                if original_active {
+                    format!("{original_base} · Active")
+                } else {
+                    original_base
+                },
+                original_active,
+            )];
+            for entry in worktrees.iter().filter(|entry| entry.path != original_path) {
+                let active = selected == Some(entry.path.as_str());
+                let base = format!("{} ({})", entry.name, entry.branch);
+                entries.push((
+                    Some(entry.path.clone()),
+                    if active {
+                        format!("{base} · Active")
+                    } else {
+                        base
+                    },
+                    active,
+                ));
+            }
+            let mut row = div().flex().flex_wrap().items_center().gap_1();
+            row = row.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Worktrees:"),
+            );
+            for (ix, (path, label, active)) in entries.into_iter().enumerate() {
+                row = row.child(
+                    Button::new(format!("worktree-{ix}"))
+                        .label(label)
+                        .disabled(review.switching || active)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.reset_comparison(window, cx);
+                                    this.switch_worktree(
+                                        path.clone(),
+                                        is_dark(window.appearance()),
+                                        cx,
+                                    );
+                                });
+                            }
+                        }),
+                );
+            }
+            content = content.child(row);
+        }
+        None => {
+            content = content.child(
+                Button::new("worktrees")
+                    .label(if review.worktrees_loading {
+                        "Loading worktrees…"
+                    } else {
+                        "Load worktrees"
+                    })
+                    .disabled(review.worktrees_loading || review.switching)
+                    .on_click({
+                        let entity = entity.clone();
+                        move |_, _, cx| {
+                            entity.update(cx, |this, cx| this.load_worktrees(cx));
+                        }
+                    }),
+            );
+        }
+    }
+    content.into_any_element()
+}
+
+/// The View popover: layout (unified or split), file mode, and the way back
+/// to the link screen.
+fn view_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
+    let review = entity.read(cx);
+    let theme = cx.theme().clone();
+    let split = review.split;
+    let single_file = review.single_file;
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Layout:"),
+                )
+                .child(
+                    Button::new("view-unified")
+                        .label("Unified")
+                        .small()
+                        .disabled(!split)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if this.split {
+                                        this.toggle_layout(cx);
+                                    }
+                                });
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("view-split")
+                        .label("Split")
+                        .small()
+                        .disabled(split)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if !this.split {
+                                        this.toggle_layout(cx);
+                                    }
+                                });
+                            }
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Files:"),
+                )
+                .child(
+                    Button::new("view-continuous")
+                        .label("Continuous")
+                        .small()
+                        .disabled(!single_file)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if this.single_file {
+                                        this.toggle_file_mode(cx);
+                                    }
+                                });
+                            }
+                        }),
+                )
+                .child(
+                    Button::new("view-single")
+                        .label("Single file")
+                        .small()
+                        .disabled(single_file)
+                        .on_click({
+                            let entity = entity.clone();
+                            move |_, _, cx| {
+                                entity.update(cx, |this, cx| {
+                                    if !this.single_file {
+                                        this.toggle_file_mode(cx);
+                                    }
+                                });
+                            }
+                        }),
+                ),
+        )
+        .child(
+            Button::new("disconnect")
+                .label("Change link")
+                .small()
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        entity.update(cx, |this, cx| this.disconnect(window, cx));
+                    }
+                }),
+        )
+        .into_any_element()
 }
 
 fn row_for_position(rows: &[Row], position: Position) -> Option<usize> {
@@ -2597,7 +2943,11 @@ mod tests {
     }
 
     fn shrink_for_scroll(cx: &mut gpui::VisualTestContext) {
-        cx.simulate_resize(size(px(1800.), px(280.)));
+        // Make the code pane ~60 px: tall enough to scroll, short enough that
+        // the rows below an anchor cannot fill it, so the list keeps the
+        // anchor at the top instead of pulling earlier content into view.
+        // Calibrated against the shell's 40 px toolbar and bottom nav bar.
+        cx.simulate_resize(size(px(1800.), px(104.)));
         draw_window(cx);
     }
 
@@ -2610,7 +2960,15 @@ mod tests {
         let bounds = cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("missing debug selector {selector}"));
-        cx.simulate_click(bounds.center(), modifiers);
+        // Code rows can be wider than the window now that long lines scroll
+        // horizontally, so click the visible part of the row, not its center.
+        let position = cx.update(|window, _| {
+            let visible_right =
+                (bounds.origin.x + bounds.size.width).min(window.viewport_size().width);
+            let center_x = (bounds.origin.x.max(px(0.)) + visible_right) / 2.;
+            gpui::point(center_x, bounds.center().y)
+        });
+        cx.simulate_click(position, modifiers);
         draw_window(cx);
     }
 
@@ -4119,6 +4477,11 @@ mod tests {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let loaded = view.read(cx).loaded.as_ref().unwrap();
+            eprintln!(
+                "DBG mine after next_file+draw: top={:?} b0={:?}",
+                loaded.list.logical_scroll_top(),
+                loaded.list.bounds_for_item(0)
+            );
             assert_eq!(loaded.selected_file, 1);
             assert_eq!(loaded.list.logical_scroll_top().item_ix, 6);
             assert_eq!(loaded.rows[6].file(), 1);
@@ -4520,6 +4883,45 @@ mod tests {
     /// Single-file review of a later file keeps its anchors through layout
     /// switches, and switching the reviewed file keeps the original indexes.
     #[gpui::test]
+    fn dbg_scroll_after_goto(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-dbg-scroll-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.goto_file(1, cx));
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            eprintln!(
+                "DBG after goto_file(1): top={:?} sel={}",
+                loaded.list.logical_scroll_top(),
+                loaded.selected_file
+            );
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.set_single_file(true, cx));
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            eprintln!(
+                "DBG after single: top={:?} sel={} rows0={:?}",
+                loaded.list.logical_scroll_top(),
+                loaded.selected_file,
+                loaded.rows.first()
+            );
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
     fn single_file_layout_round_trip_keeps_anchor_on_a_later_file(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let url = service_with_gate(anchor_diff, None);
@@ -4758,12 +5160,16 @@ mod tests {
             assert_eq!(view.read(cx).selection_text().as_deref(), Some("café\t "));
         });
         let input = cx.update(|_, cx| view.read(cx).target_input.clone());
+        // The target ref lives in the compare popover now; open it so the
+        // input is painted before it receives the copy keystroke.
+        click_selector(cx, "compare-picker", gpui::Modifiers::none());
         cx.update(|window, cx| {
             input.update(cx, |state, cx| {
                 state.set_value("hello from input", window, cx);
             });
             input.focus_handle(cx).focus(window, cx);
         });
+        draw_window(cx);
         draw_window(cx);
         cx.dispatch_action(SelectAll);
         cx.update(|_, cx| {
