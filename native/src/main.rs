@@ -71,6 +71,9 @@ struct Review {
     ref_results: Vec<RefSuggestion>,
     ref_searching: bool,
     ref_generation: u64,
+    ref_task: Option<Task<()>>,
+    ref_query: Option<String>,
+    ref_error: Option<String>,
     store: UiState,
     state_file: Option<std::path::PathBuf>,
 }
@@ -98,10 +101,16 @@ impl Review {
         cx.subscribe_in(
             &ref_input,
             window,
-            |this, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.search_refs(window, cx);
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.search_refs(window, cx),
+                InputEvent::Change
+                    if this.ref_query.as_deref()
+                        != Some(this.ref_input.read(cx).value().trim()) =>
+                {
+                    this.reset_refs();
+                    cx.notify();
                 }
+                _ => {}
             },
         )
         .detach();
@@ -131,6 +140,9 @@ impl Review {
             ref_results: Vec::new(),
             ref_searching: false,
             ref_generation: 0,
+            ref_task: None,
+            ref_query: None,
+            ref_error: None,
             store,
             state_file,
         }
@@ -278,16 +290,31 @@ impl Review {
         }));
     }
 
+    fn reset_refs(&mut self) {
+        self.ref_generation += 1;
+        self.ref_task = None;
+        self.ref_searching = false;
+        self.ref_query = None;
+        self.ref_error = None;
+        self.ref_results.clear();
+    }
+
     fn search_refs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(connection) = self.connection.clone() else {
             return;
         };
         let query = self.ref_input.read(cx).value().trim().to_string();
-        self.ref_generation += 1;
+        self.reset_refs();
+        self.ref_query = Some(query.clone());
         let generation = self.ref_generation;
+        if query.encode_utf16().count() > 120 {
+            self.ref_error = Some("Search must be at most 120 characters".into());
+            cx.notify();
+            return;
+        }
         self.ref_searching = true;
         cx.notify();
-        self.load_task = Some(cx.spawn(async move |this, cx| {
+        self.ref_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { connection.refs(&query) })
@@ -299,11 +326,10 @@ impl Review {
                 view.ref_searching = false;
                 match result {
                     Ok(found) => {
-                        view.ref_results = found.refs.into_iter().take(8).collect();
+                        view.ref_results = found.refs.into_iter().take(20).collect();
                     }
                     Err(message) => {
-                        view.ref_results.clear();
-                        view.switch_error = Some(message);
+                        view.ref_error = Some(message);
                     }
                 }
                 cx.notify();
@@ -318,7 +344,9 @@ impl Review {
         self.connection = None;
         self.switching = false;
         self.switch_error = None;
-        self.ref_results.clear();
+        self.reset_refs();
+        self.ref_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
         self.phase = Phase::Link;
         let link = self.link.clone();
         link.update(cx, |state, cx| state.set_value("", window, cx));
@@ -719,6 +747,7 @@ impl Review {
                 chips = chips.child(
                     Button::new(format!("ref-chip-{ix}"))
                         .label(format!("{} · {kind}", suggestion.name))
+                        .disabled(self.switching)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.ref_results.clear();
                             let source = if suggestion.kind == RefKind::Commit {
@@ -779,7 +808,7 @@ impl Review {
             }
             source_bar = source_bar.child(row);
         }
-        if let Some(message) = &self.switch_error {
+        for message in [&self.switch_error, &self.ref_error].into_iter().flatten() {
             source_bar = source_bar.child(
                 div()
                     .text_sm()
@@ -1428,6 +1457,31 @@ mod tests {
                 DiffSource::Worktree
             );
         });
+        cx.update(|window, cx| {
+            ref_input.update(cx, |state, cx| state.set_value("🦀".repeat(61), window, cx));
+            view.update(cx, |view, cx| {
+                view.search_refs(window, cx);
+                assert!(view.ref_error.is_some());
+                assert!(view.ref_results.is_empty());
+            });
+        });
+        cx.update(|window, cx| {
+            ref_input.update(cx, |state, cx| state.set_value("new", window, cx));
+            view.update(cx, |view, cx| {
+                view.search_refs(window, cx);
+                assert!(view.ref_error.is_none());
+                let generation = view.ref_generation;
+                view.disconnect(window, cx);
+                assert!(view.ref_generation > generation);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(!view.ref_searching);
+            assert!(view.ref_results.is_empty());
+            assert!(view.ref_input.read(cx).value().is_empty());
+        });
     }
 
     #[gpui::test]
@@ -1760,13 +1814,20 @@ mod tests {
                 view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
             });
         });
-        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.search_refs(window, cx);
+                assert!(view.ref_searching && view.switching);
+                view.toggle_layout(cx);
+            })
+        });
         gate.store(true, std::sync::atomic::Ordering::SeqCst);
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
             assert!(!view.switching);
+            assert!(!view.ref_searching);
             assert!(view.split);
             let loaded = view.loaded.as_ref().unwrap();
             assert_eq!(loaded.diff.source, DiffSource::Commit);
