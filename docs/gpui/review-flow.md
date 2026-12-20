@@ -8,7 +8,7 @@ Keyboard shortcuts, panels and measurements here are inventions to be tested.
 ## Main window — macOS *proposed*
 
 ```text
-diff-tool-gpui-sketch   Worktree vs HEAD ▾   Unified ▾      session A · Pi
+parser / main           Worktree vs HEAD ▾   Unified ▾      session A · Pi
 ──────────────────────────────────────────────────────────────────────────
 Files 3/12  ⌕          │  src/parser.rs        −2 +4              ✓ reviewed
  ● lib.rs              │  @@ parse_record
@@ -24,19 +24,26 @@ Files 3/12  ⌕          │  src/parser.rs        −2 +4              ✓ revi
 
 ## Main window — Windows *proposed*
 
-Same layout, native chrome: title bar with min/max/close at the right,
-`Ctrl+F` find, `Ctrl+↩` send, `Ctrl+Shift+B` batch. Menus live in the title
-bar, not a macOS menu bar. Scroll and text editing follow Windows conventions
-(wheel scrolling, IME composition). Layout, tints and actions identical —
-native, not identical.
+```text
+parser / main — Diff Tool                                 ─    □    ×
+File   Edit   View     Worktree vs HEAD ▾   Unified ▾    session A · Pi
+Files 3/12   Ctrl+F    │ src/parser.rs                     −2 +4
+  lib.rs               │  41    − parse(input)
+  parser.rs            │     41 + parse(input.trim())            [+]
+  tests.rs             │  Ask clarification · Queued for session A
+                       │  Why trim here?                       Remove
+Previous change        Next change            Batch (3) Ctrl+Shift+B ↑
+```
+
+Use Ctrl+Enter for Send on Windows. Follow system conventions for wheel scrolling, text selection and input methods.
 
 ## Key states *proposed*
 
 ```text
-Loading     rail rows pulse; last diff stays visible; quiet "stale" chip
-Clean       file list + diff as above
+Loading     show progress; keep a stale marker on same-review refresh
+Clean       show “No changes” and the selected comparison
 Disconnected banner above diff: "Connection lost — retrying (3s)"; actions disabled
-Denied      banner: "This link is not authorized for session A"; read-only
+Denied      hide protected content; request a new review link
 Failed      banner with reason + "Retry"; draft text preserved
 Answer      card under the question line; scrolls in above viewport without
             moving the line under the cursor
@@ -50,7 +57,7 @@ Answer      card under the question line; scrolls in above viewport without
 
 ## Quick usability script (both platforms, ~10 min)
 
-For each participant: no hints, observe only.
+Use synthetic code and a fake recipient. Give no hints.
 
 1. Open a review. "Point to what changed in this file." (find + read)
 2. Select a line and draft a question. "Who will receive it?" (recipient)
