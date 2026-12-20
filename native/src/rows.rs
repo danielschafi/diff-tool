@@ -24,6 +24,13 @@ impl Row {
             Row::File { file } | Row::Hunk { file, .. } | Row::Line { file, .. } => file,
         }
     }
+
+    /// A split replacement pair: both sides present with different line
+    /// indexes. It stands for two unified rows, so an anchor on it is
+    /// ambiguous without a side.
+    pub fn replacement_pair(self) -> bool {
+        matches!(self, Row::Line { left: Some(l), right: Some(r), .. } if l != r)
+    }
 }
 
 pub fn index(diff: &DiffResponse, split: bool) -> Vec<Row> {
@@ -81,8 +88,27 @@ pub fn index_view(diff: &DiffResponse, split: bool, only_file: Option<usize>) ->
     rows
 }
 
-/// Preserve the selected side. For a paired row without a selection, prefer new code.
+/// Which side of a split replacement pair an anchor refers to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorSide {
+    Left,
+    Right,
+}
+
+/// Resolve an anchor row without a remembered side: a split pair keeps the
+/// old-text (top) row of the pair, everything else matches its own side.
 pub fn matching_row(rows: &[Row], old: Row) -> Option<usize> {
+    matching_row_side(rows, old, None)
+}
+
+/// Resolve an anchor row in a rebuilt view.
+///
+/// One split replacement pair stands for two unified rows: the deleted line
+/// first, then the added line. `side` says which of the two keeps the anchor
+/// when a pair resolves into separate rows; without a hint the first
+/// (old-text) row keeps it, so the round trip stays on the row that was at
+/// the top of the viewport. Every other shape resolves by its own side.
+pub fn matching_row_side(rows: &[Row], old: Row, side: Option<AnchorSide>) -> Option<usize> {
     rows.iter().position(|&row| match (old, row) {
         (
             Row::Line {
@@ -100,10 +126,15 @@ pub fn matching_row(rows: &[Row], old: Row) -> Option<usize> {
         ) => {
             file == f
                 && hunk == h
-                && if right.is_some() {
-                    right == r
-                } else {
-                    left.is_some() && left == l
+                && match (left, right, side) {
+                    (Some(old_left), Some(_), Some(AnchorSide::Left)) => l == Some(old_left),
+                    (Some(_), Some(old_right), Some(AnchorSide::Right)) => r == Some(old_right),
+                    // A pair with no remembered side keeps the top line of the
+                    // pair, which is the old-text row in the unified view.
+                    (Some(old_left), Some(_), None) => l == Some(old_left),
+                    (None, Some(old_right), _) => r == Some(old_right),
+                    (Some(old_left), None, _) => l == Some(old_left),
+                    (None, None, _) => false,
                 }
         }
         _ => row == old,
@@ -171,7 +202,56 @@ mod tests {
         assert_eq!(split[3], line(Some(1), Some(2)));
         assert_eq!(matching_row(&split, unified[3]), Some(3));
         assert_eq!(matching_row(&split, unified[4]), Some(3));
-        assert_eq!(matching_row(&unified, split[3]), Some(4));
+        // A pair resolves to the old-text row first; a remembered side picks
+        // the other one so anchors survive unified → split → unified.
+        assert_eq!(matching_row(&unified, split[3]), Some(3));
+        assert_eq!(
+            matching_row_side(&unified, split[3], Some(AnchorSide::Left)),
+            Some(3)
+        );
+        assert_eq!(
+            matching_row_side(&unified, split[3], Some(AnchorSide::Right)),
+            Some(4)
+        );
+    }
+
+    #[test]
+    fn uneven_replacement_deleted_run_and_meta_anchors_resolve_per_side() {
+        // Old lines 2 and 3 are replaced by one addition, so the pair is
+        // uneven: unified lists both deletions, split pairs only the first.
+        let unified = vec![
+            Row::File { file: 0 },
+            Row::Hunk { file: 0, hunk: 0 },
+            line(Some(0), Some(0)),
+            line(Some(1), None),
+            line(Some(2), None),
+            line(None, Some(3)),
+            line(Some(4), Some(4)),
+        ];
+        let split = vec![
+            Row::File { file: 0 },
+            Row::Hunk { file: 0, hunk: 0 },
+            line(Some(0), Some(0)),
+            line(Some(1), Some(3)),
+            line(Some(2), None),
+            line(Some(4), Some(4)),
+        ];
+        // The deleted and the added line of the pair both return to
+        // themselves after unified → split → unified.
+        for (side_ix, side) in [(3, AnchorSide::Left), (5, AnchorSide::Right)] {
+            let pair_ix = matching_row(&split, unified[side_ix]).unwrap();
+            assert_eq!(pair_ix, 3);
+            assert_eq!(
+                matching_row_side(&unified, split[pair_ix], Some(side)),
+                Some(side_ix)
+            );
+        }
+        // The delete beyond the pair keeps its shape, and meta anchors are
+        // unambiguous.
+        assert_eq!(matching_row(&split, unified[4]), Some(4));
+        assert_eq!(matching_row(&unified, split[4]), Some(4));
+        assert_eq!(matching_row(&split, unified[6]), Some(5));
+        assert_eq!(matching_row(&unified, split[5]), Some(6));
     }
 
     #[test]
