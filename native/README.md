@@ -28,6 +28,24 @@ The benchmark loads 500 files before opening the window. Its clock excludes file
 
 The probe advances four lines per frame callback. Every 240 callbacks it alternates between inserting or removing answers and switching layouts. It checks the anchor again on the next callback. Callback intervals include display scheduling. They do not measure GPU time or guarantee presentation. Compare against the 16.7 ms p95 and 100 ms maximum targets on a 60 Hz display.
 
+## Check text input
+
+GPUI Kit owns selection, undo history, input composition and accessibility. The prototype keeps one textarea alive when changing modes. Nothing is saved. The automated test exercises a Japanese pre-edit, emoji, a multiline paste, undo, Shift+Tab, focus and accessible labels.
+
+On macOS with VoiceOver and Windows with Narrator:
+
+1. Focus the textarea. Verify the screen reader announces “Request change details”.
+2. Compose text with an input method. Add an emoji and a second line.
+3. Select all, paste different text and undo. Verify the original text returns.
+4. Press Shift+Tab. Verify the label changes to “Clarification question” without moving the caret.
+5. Use the mode buttons with the keyboard. Confirm their names and selected states.
+
+An accessible tree in a test window does not prove screen reader behavior. Both manual checks remain open.
+
+## Prototype results
+
+The release build opened on a 32 GiB Apple M6 Mac. A 30-second run with the large fixture and composer recorded 1,067 callbacks. The p95 interval was 33.35 ms and the maximum was 43.75 ms. The window was inactive or hidden for 844 callbacks. The display reported 8.33 ms between refreshes. An earlier run also recorded a 9.5-second gap. The benchmark now reports inactive callbacks and disables GPUI’s inactive-window throttle only in benchmark mode. A foreground run recorded 3,591 callbacks, no inactive callbacks, p95 8.38 ms, maximum 68.91 ms and 131 MiB peak resident memory. Repeat at 60 Hz on both platforms before sign-off.
+
 ## Development checks
 
 ```sh
