@@ -57,6 +57,13 @@ struct Loaded {
     selected_file: usize,
     reviewed: Vec<String>,
     highlights: Rc<Highlights>,
+    /// How the split replacement pair at the top of the viewport maps back
+    /// to the unified view: the pair row and the side that keeps the anchor.
+    /// One split pair stands for two unified rows, so the side must be
+    /// remembered across the toggle. The pin stays until another pair is
+    /// anchored, so returning to the same pair keeps its side; any other pair
+    /// falls back to the old-text row.
+    anchor_side: Option<(Row, rows::AnchorSide)>,
 }
 
 fn is_dark(appearance: gpui::WindowAppearance) -> bool {
@@ -64,6 +71,39 @@ fn is_dark(appearance: gpui::WindowAppearance) -> bool {
         appearance,
         gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
     )
+}
+
+/// A row that shows only one diff side pins that side of the pair it becomes.
+fn anchor_side_of(row: &Row) -> Option<rows::AnchorSide> {
+    match row {
+        Row::Line {
+            left: Some(_),
+            right: None,
+            ..
+        } => Some(rows::AnchorSide::Left),
+        Row::Line {
+            left: None,
+            right: Some(_),
+            ..
+        } => Some(rows::AnchorSide::Right),
+        _ => None,
+    }
+}
+
+/// Side that keeps the viewport anchor when a split pair separates back into
+/// unified rows. Only the remembered pair itself keeps its side; any other
+/// pair keeps the old-text (top) row.
+fn pair_anchor_side(
+    row: Option<&Row>,
+    pinned: Option<(Row, rows::AnchorSide)>,
+) -> Option<rows::AnchorSide> {
+    let row = row?;
+    if !row.replacement_pair() {
+        return None;
+    }
+    pinned
+        .filter(|(pinned_row, _)| pinned_row == row)
+        .map(|(_, side)| side)
 }
 
 #[derive(Debug, PartialEq)]
@@ -395,6 +435,7 @@ impl Review {
                             selected_file,
                             reviewed,
                             highlights: Rc::new(highlights),
+                            anchor_side: None,
                         });
                         view.phase = Phase::Loaded;
                     }
@@ -501,6 +542,7 @@ impl Review {
             loaded.rows = Rc::new(indexed);
             loaded.diff = Rc::new(diff);
             loaded.highlights = Rc::new(highlights);
+            loaded.anchor_side = None;
         }
     }
 
@@ -893,6 +935,8 @@ impl Review {
         };
         let anchor = loaded.list.logical_scroll_top();
         let old_row = loaded.rows.get(anchor.item_ix).copied();
+        let side = pair_anchor_side(old_row.as_ref(), loaded.anchor_side);
+        let origin = old_row.and_then(|row| anchor_side_of(&row)).or(side);
         self.split = !self.split;
         if loaded.selected_file >= loaded.diff.files.len() {
             loaded.selected_file = 0;
@@ -904,13 +948,19 @@ impl Review {
         ));
         loaded.list.reset(new_rows.len());
         if let Some(old) = old_row
-            && let Some(ix) = rows::matching_row(&new_rows, old)
+            && let Some(ix) = rows::matching_row_side(&new_rows, old, side)
             && !new_rows.is_empty()
         {
             loaded.list.scroll_to(ListOffset {
                 item_ix: ix,
                 offset_in_item: anchor.offset_in_item,
             });
+            if let Some(pair) = new_rows.get(ix)
+                && pair.replacement_pair()
+                && let Some(origin) = origin
+            {
+                loaded.anchor_side = Some((*pair, origin));
+            }
         }
         loaded.rows = new_rows;
         self.store.split = self.split;
@@ -939,6 +989,8 @@ impl Review {
                 }
                 let anchor = loaded.list.logical_scroll_top();
                 let old_row = loaded.rows.get(anchor.item_ix).copied();
+                let side = pair_anchor_side(old_row.as_ref(), loaded.anchor_side);
+                let origin = old_row.and_then(|row| anchor_side_of(&row)).or(side);
                 if single
                     && let Some(row) = old_row
                     && row.file() < files
@@ -953,13 +1005,19 @@ impl Review {
                 ));
                 loaded.list.reset(new_rows.len());
                 if let Some(old) = old_row
-                    && let Some(ix) = rows::matching_row(&new_rows, old)
+                    && let Some(ix) = rows::matching_row_side(&new_rows, old, side)
                     && !new_rows.is_empty()
                 {
                     loaded.list.scroll_to(ListOffset {
                         item_ix: ix,
                         offset_in_item: anchor.offset_in_item,
                     });
+                    if let Some(pair) = new_rows.get(ix)
+                        && pair.replacement_pair()
+                        && let Some(origin) = origin
+                    {
+                        loaded.anchor_side = Some((*pair, origin));
+                    }
                 }
                 loaded.rows = new_rows;
             }
@@ -2128,9 +2186,114 @@ mod tests {
         serde_json::to_string(&diff).unwrap()
     }
 
+    /// Two files with a hunk gap, an uneven replacement, a pure deletion run
+    /// and a meta line, so anchors must survive layout switches by file, hunk,
+    /// side, line and pixel offset.
+    fn anchor_diff(source: &str) -> String {
+        use diff_tool_native::wire::{
+            DiffFile, DiffHunk, DiffLine, DiffLineType, DiffSummary, FileStatus,
+        };
+        let source = match source {
+            "commit" => DiffSource::Commit,
+            "branch" => DiffSource::Branch,
+            "turn" => DiffSource::Turn,
+            _ => DiffSource::Worktree,
+        };
+        let line = |kind, text: String, old_line, new_line| DiffLine {
+            kind,
+            text,
+            old_line,
+            new_line,
+        };
+        let diff = DiffResponse {
+            id: format!("d-{source:?}"),
+            revision: "r1".into(),
+            source,
+            label: "Anchors".into(),
+            base: "HEAD".into(),
+            target: "worktree".into(),
+            files: vec![
+                DiffFile {
+                    id: "f1".into(),
+                    submodule_path: None,
+                    old_path: "a.ts".into(),
+                    new_path: "a.ts".into(),
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 4,
+                    hunks: vec![
+                        DiffHunk {
+                            header: "@@ -1,4 +1,3 @@".into(),
+                            old_start: 1,
+                            new_start: 1,
+                            lines: vec![
+                                line(DiffLineType::Context, "c1".into(), Some(1), Some(1)),
+                                line(DiffLineType::Delete, "old one".into(), Some(2), None),
+                                line(DiffLineType::Delete, "old two".into(), Some(3), None),
+                                line(DiffLineType::Add, "new one".into(), None, Some(2)),
+                                line(
+                                    DiffLineType::Meta,
+                                    "\\ No newline at end of file".into(),
+                                    None,
+                                    None,
+                                ),
+                                line(DiffLineType::Context, "c2".into(), Some(4), Some(3)),
+                            ],
+                        },
+                        // Old lines 5..9 are uncovered: a gap between hunks.
+                        DiffHunk {
+                            header: "@@ -10,3 +9,2 @@".into(),
+                            old_start: 10,
+                            new_start: 9,
+                            lines: vec![
+                                line(DiffLineType::Delete, "gone a".into(), Some(10), None),
+                                line(DiffLineType::Delete, "gone b".into(), Some(11), None),
+                                line(DiffLineType::Context, "c3".into(), Some(12), Some(10)),
+                            ],
+                        },
+                    ],
+                },
+                DiffFile {
+                    id: "f2".into(),
+                    submodule_path: None,
+                    old_path: "b.ts".into(),
+                    new_path: "b.ts".into(),
+                    status: FileStatus::Modified,
+                    additions: 1,
+                    deletions: 0,
+                    hunks: vec![DiffHunk {
+                        header: "@@ -1,2 +1,3 @@".into(),
+                        old_start: 1,
+                        new_start: 1,
+                        lines: vec![
+                            line(DiffLineType::Context, "b1".into(), Some(1), Some(1)),
+                            line(DiffLineType::Add, "b2".into(), None, Some(2)),
+                        ],
+                    }],
+                },
+            ],
+            summary: DiffSummary {
+                files: 2,
+                additions: 2,
+                deletions: 4,
+            },
+        };
+        serde_json::to_string(&diff).unwrap()
+    }
+
     fn draw_window(cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
+        });
+    }
+
+    fn assert_top(cx: &mut gpui::VisualTestContext, view: &Entity<Review>, ix: usize, offset: f32) {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            let top = loaded.list.logical_scroll_top();
+            assert_eq!(top.item_ix, ix);
+            assert_eq!(top.offset_in_item, px(offset));
         });
     }
 
@@ -3881,6 +4044,296 @@ mod tests {
             assert!(selection.contains(old(4)));
             assert!(!selection.contains(new(4)));
             assert_eq!(view.selection_text().as_deref(), Some("end"));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    /// Unified → split → unified must keep the anchored line and its pixel
+    /// offset, including on the deleted side of an uneven replacement, across
+    /// a hunk gap, and while a selection is active.
+    #[gpui::test]
+    fn layout_round_trip_keeps_top_line_and_selection_across_gap(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(anchor_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-scroll-gap-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
+
+        let scroll = |ix: usize, offset: f32, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.update(cx, |view, _| {
+                    if let Some(loaded) = view.loaded.as_mut() {
+                        loaded.list.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(offset),
+                        });
+                    }
+                });
+            });
+            draw_window(cx);
+        };
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+            draw_window(cx);
+        };
+        let read_top = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let view = view.read(cx);
+                let loaded = view.loaded.as_ref().unwrap();
+                (
+                    loaded.list.logical_scroll_top(),
+                    loaded.rows[loaded.list.logical_scroll_top().item_ix],
+                )
+            })
+        };
+        let expected = "old one\nold two";
+        let old = |line| Position {
+            file: 0,
+            hunk: 0,
+            line,
+            side: AnchorSide::Old,
+        };
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_at(old(1), false, cx);
+                view.select_at(old(2), true, cx);
+                assert_eq!(view.selection_text().as_deref(), Some(expected));
+            })
+        });
+
+        // Anchor the first deleted line of the uneven replacement.
+        scroll(3, 6., cx);
+        toggle(cx);
+        let (top, row) = read_top(cx);
+        assert_eq!(top.item_ix, 3);
+        assert_eq!(top.offset_in_item, px(6.));
+        // The pair old 2 / new 2 keeps the anchor in the split view.
+        assert_eq!(
+            row,
+            Row::Line {
+                file: 0,
+                hunk: 0,
+                left: Some(1),
+                right: Some(3),
+            }
+        );
+        toggle(cx);
+        let (top, row) = read_top(cx);
+        // The same deleted line keeps the anchor, not the paired addition.
+        assert_eq!(top.item_ix, 3);
+        assert_eq!(top.offset_in_item, px(6.));
+        assert_eq!(
+            row,
+            Row::Line {
+                file: 0,
+                hunk: 0,
+                left: Some(1),
+                right: None,
+            }
+        );
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).selection_text().as_deref(), Some(expected));
+        });
+
+        // The added line of the same pair returns to itself as well.
+        scroll(5, 4., cx);
+        toggle(cx);
+        let (top, _) = read_top(cx);
+        assert_eq!(top.item_ix, 3);
+        assert_eq!(top.offset_in_item, px(4.));
+        toggle(cx);
+        let (top, row) = read_top(cx);
+        assert_eq!(top.item_ix, 5);
+        assert_eq!(top.offset_in_item, px(4.));
+        assert_eq!(
+            row,
+            Row::Line {
+                file: 0,
+                hunk: 0,
+                left: None,
+                right: Some(3),
+            }
+        );
+
+        // Meta rows and the pure deletion run after the hunk gap are
+        // unambiguous and keep their offsets.
+        for ix in [6, 9, 10] {
+            scroll(ix, 7., cx);
+            toggle(cx);
+            toggle(cx);
+            let (top, _) = read_top(cx);
+            assert_eq!(top.item_ix, ix);
+            assert_eq!(top.offset_in_item, px(7.));
+        }
+
+        // A nonzero file index across the gap: the second file's rows keep
+        // the anchor too. The 16-row list can scroll to the last file, but
+        // only with no offset left in the item.
+        scroll(14, 0., cx);
+        toggle(cx);
+        toggle(cx);
+        let (top, row) = read_top(cx);
+        assert_eq!(top.item_ix, 14);
+        assert_eq!(top.offset_in_item, px(0.));
+        assert_eq!(row.file(), 1);
+
+        // The deleted range after the gap also copies identically.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_at(
+                    Position {
+                        file: 0,
+                        hunk: 1,
+                        line: 0,
+                        side: AnchorSide::Old,
+                    },
+                    false,
+                    cx,
+                );
+                view.select_at(
+                    Position {
+                        file: 0,
+                        hunk: 1,
+                        line: 1,
+                        side: AnchorSide::Old,
+                    },
+                    true,
+                    cx,
+                );
+                assert_eq!(view.selection_text().as_deref(), Some("gone a\ngone b"));
+            })
+        });
+        toggle(cx);
+        toggle(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).selection_text().as_deref(),
+                Some("gone a\ngone b")
+            );
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    /// Single-file review of a later file keeps its anchors through layout
+    /// switches, and switching the reviewed file keeps the original indexes.
+    #[gpui::test]
+    fn single_file_layout_round_trip_keeps_anchor_on_a_later_file(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(anchor_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-scroll-single-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
+
+        let scroll = |ix: usize, offset: f32, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                view.update(cx, |view, _| {
+                    if let Some(loaded) = view.loaded.as_mut() {
+                        loaded.list.scroll_to(ListOffset {
+                            item_ix: ix,
+                            offset_in_item: px(offset),
+                        });
+                    }
+                });
+            });
+            draw_window(cx);
+        };
+        let toggle = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_layout(cx)));
+            draw_window(cx);
+        };
+
+        // Jump to the second file, then review only that file.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(1, cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert!(view.single_file);
+            assert_eq!(loaded.selected_file, 1);
+            assert_eq!(loaded.rows[0], Row::File { file: 1 });
+            assert!(loaded.rows.iter().all(|row| row.file() == 1));
+        });
+
+        // The later file's view survives unified → split → unified. The
+        // four-row pane here barely scrolls, so anchor from the top.
+        toggle(cx);
+        toggle(cx);
+        assert_top(cx, &view, 0, 0.);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert_eq!(loaded.rows[0], Row::File { file: 1 });
+            assert!(loaded.rows.iter().all(|row| row.file() == 1));
+        });
+
+        // Back to the first file with its uneven replacement, meta line and
+        // hunk gap: the same side rules hold in single-file mode.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(0, cx)));
+        let expected = "old one\nold two";
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_at(
+                    Position {
+                        file: 0,
+                        hunk: 0,
+                        line: 1,
+                        side: AnchorSide::Old,
+                    },
+                    false,
+                    cx,
+                );
+                view.select_at(
+                    Position {
+                        file: 0,
+                        hunk: 0,
+                        line: 2,
+                        side: AnchorSide::Old,
+                    },
+                    true,
+                    cx,
+                );
+                assert_eq!(view.selection_text().as_deref(), Some(expected));
+            })
+        });
+        scroll(3, 6., cx);
+        toggle(cx);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            let top = loaded.list.logical_scroll_top();
+            assert_eq!(top.item_ix, 3);
+            assert_eq!(top.offset_in_item, px(6.));
+            assert!(loaded.rows.iter().all(|row| row.file() == 0));
+        });
+        toggle(cx);
+        assert_top(cx, &view, 3, 6.);
+        cx.update(|_, cx| {
+            assert_eq!(view.read(cx).selection_text().as_deref(), Some(expected));
         });
         let _ = std::fs::remove_file(&state_path);
     }
