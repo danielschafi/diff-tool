@@ -1,7 +1,7 @@
 import { isAbsolute, relative, sep } from 'node:path';
 import { HerdrClient, HerdrRpcError, type HerdrTerminal } from '../integrations/herdr/client.js';
 import type { Note } from '../shared/types.js';
-import { feedbackPayload } from './delivery.js';
+import { assertDeliveryFresh, feedbackPayload, StalePreviewError, type DeliveryExpectations } from './delivery.js';
 import type { Dispatch, Store } from './store.js';
 
 const client = new HerdrClient({ command: process.env.DIFF_TOOL_HC_COMMAND || 'hc' });
@@ -20,9 +20,15 @@ export async function herdrSessions(repo: string): Promise<{ sessions: HerdrTerm
   }
 }
 
-export async function deliverNotes(notes: Note[], store: Store, repo: string): Promise<{
+export async function deliverNotes(
+  notes: Note[],
+  store: Store,
+  repo: string,
+  expectations?: DeliveryExpectations,
+): Promise<{
   notes: Note[]; payload: string; delivered: boolean; error?: string;
 }> {
+  assertDeliveryFresh(notes, expectations);
   const payload = feedbackPayload(notes);
   const sessionId = notes[0]?.sessionId;
   if (!sessionId || notes.some(n => n.sessionId !== sessionId)) {
@@ -34,7 +40,7 @@ export async function deliverNotes(notes: Note[], store: Store, repo: string): P
   }
   try {
     if (sessionId.startsWith('pi:')) {
-      store.enqueueDispatch(notes, sessionId, payload);
+      store.enqueueDispatch(notes, sessionId, payload, expectations);
       return { notes: notes.map(note => store.getNote(note.id) || note), payload, delivered: false };
     }
     const available = await herdrSessions(repo);
@@ -42,11 +48,12 @@ export async function deliverNotes(notes: Note[], store: Store, repo: string): P
     if (!session) {
       return { notes, payload, delivered: false, error: 'Selected agent session is not in this worktree' };
     }
-    const dispatch = store.enqueueDispatch(notes, sessionId, payload);
+    const dispatch = store.enqueueDispatch(notes, sessionId, payload, expectations);
     const result = await sendDispatch(dispatch, store, repo, session);
     return { notes: dispatch.noteIds.map(id => store.getNote(id)!), payload,
       delivered: result === 'sent', ...(result === 'failed' ? { error: store.getDispatch(dispatch.id)?.error || 'Send failed' } : {}) };
   } catch (error) {
+    if (error instanceof StalePreviewError) throw error;
     return { notes, payload, delivered: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

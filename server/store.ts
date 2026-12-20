@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Anchor, Note, Turn } from '../shared/types.js';
+import { assertDeliveryFresh, hasDeliveryExpectations, StalePreviewError, type DeliveryExpectations } from './delivery.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
@@ -30,7 +31,7 @@ export interface Store {
   getTurn(id: string): Turn | null;
   startTurn(sessionId: string, beforeTree: string, label?: string): Turn;
   readyTurn(id: string, afterTree: string): Turn | null;
-  enqueueDispatch(notes: Note[], sessionId: string, payload: string): Dispatch;
+  enqueueDispatch(notes: Note[], sessionId: string, payload: string, expectations?: DeliveryExpectations): Dispatch;
   listQueuedDispatches(): Dispatch[];
   claimDispatch(id: string): boolean;
   finishDispatch(id: string, status: 'queued' | 'sent' | 'failed' | 'cancelled', error?: string): Dispatch | null;
@@ -208,7 +209,7 @@ export async function openStore(repo: string): Promise<Store> {
         .run('ready', now, afterTree, id);
       return { ...old, status: 'ready', readyAt: now, afterTree };
     },
-    enqueueDispatch(notes, sessionId, payload) {
+    enqueueDispatch(notes, sessionId, payload, expectations) {
       if (!notes.length || notes.some(note => note.sessionId !== sessionId)) {
         throw new Error('Dispatch needs notes for one selected session');
       }
@@ -219,9 +220,21 @@ export async function openStore(repo: string): Promise<Store> {
       };
       db.exec('BEGIN IMMEDIATE');
       try {
+        const currentNotes: Note[] = [];
         for (const note of notes) {
           const current = api.getNote(note.id);
-          if (!current || current.status !== 'draft') throw new Error('Only unsent drafts can be dispatched');
+          if (!current) {
+            if (hasDeliveryExpectations(expectations)) throw new StalePreviewError();
+            throw new Error('Only unsent drafts can be dispatched');
+          }
+          currentNotes.push(current);
+        }
+        assertDeliveryFresh(currentNotes, expectations);
+        if (currentNotes.some(current => current.status !== 'draft')) {
+          throw new Error('Only unsent drafts can be dispatched');
+        }
+        if (currentNotes.some(current => current.sessionId !== sessionId)) {
+          throw new Error('Dispatch needs notes for one selected session');
         }
         db.prepare(`INSERT INTO dispatches (id, note_ids_json, session_id, payload, status, error, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
