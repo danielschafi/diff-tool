@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { api, type Worktree, type Anchor, type Bootstrap, type DiffFile, type DiffHunk, type DiffLine, type DiffResponse, type Note, type NoteMode, type Source } from './api'
 import { RefPicker } from './RefPicker'
+import { highlightFile, type SyntaxToken } from './syntax'
 
 type ViewMode = 'file' | 'stream'
 type Layout = 'unified' | 'split'
@@ -196,6 +197,12 @@ function InlineComposer({ composer, onMode, onBody, onClose, onSave, busy, targe
   </div>
 }
 
+function CodeLine({ text, tokens }: { text?: string; tokens?: SyntaxToken[] }) {
+  return <code>{tokens ? tokens.map(({ text, className }, index) => (
+    className ? <span key={index} className={className}>{text}</span> : text
+  )) : text || ' '}</code>
+}
+
 function FileDiff({ file, notes, composer, onOpenComposer, onComposerMode, onComposerBody, onComposerClose, onComposerSave, onSendNote, onCancelNote, busy, targetRequired, reviewed, onReviewed, layout }: {
   file: DiffFile
   notes: Note[]
@@ -214,6 +221,7 @@ function FileDiff({ file, notes, composer, onOpenComposer, onComposerMode, onCom
   layout: Layout
 }) {
   const { mapping, detached } = useMemo(() => matchingNotes(file, notes), [file, notes])
+  const syntax = useMemo(() => highlightFile(file), [file])
   const path = pathName(file)
   function splitCell(entry: IndexedLine | undefined, side: 'old' | 'new', hunkIndex: number) {
     const line = entry?.line
@@ -222,7 +230,7 @@ function FileDiff({ file, notes, composer, onOpenComposer, onComposerMode, onCom
       {canComment ? <button className="line-add" title="Add comment (Shift+click to select a range)" aria-label={`Add comment on ${path} line ${line.newLine ?? line.oldLine ?? ''}`} onClick={(event) => onOpenComposer(file, line, `${file.id}:${hunkIndex}:${entry.index}`, event.shiftKey)}><Icon name="plus" size={14} /></button> : <span className="split-gutter" />}
       <span className="line-number">{side === 'old' ? line?.oldLine ?? '' : line?.newLine ?? ''}</span>
       <span className="line-sign">{line?.type === 'add' ? '+' : line?.type === 'delete' ? '−' : ' '}</span>
-      <code>{line?.text || ' '}</code>
+      <CodeLine text={line?.text} tokens={entry && syntax[hunkIndex][side]?.get(entry.index)} />
     </div>
   }
   return <section className="file-section" id={`file-${CSS.escape(file.id)}`}>
@@ -257,7 +265,7 @@ function FileDiff({ file, notes, composer, onOpenComposer, onComposerMode, onCom
               <span className="line-number old-number">{line.oldLine ?? ''}</span>
               <span className="line-number new-number">{line.newLine ?? ''}</span>
               <span className="line-sign">{line.type === 'add' ? '+' : line.type === 'delete' ? '−' : ' '}</span>
-              <code>{line.text || ' '}</code>
+              <CodeLine text={line.text} tokens={syntax[hi][line.type === 'delete' ? 'old' : 'new']?.get(li)} />
             </div>
             {active && <InlineComposer composer={composer} onMode={onComposerMode} onBody={onComposerBody} onClose={onComposerClose} onSave={onComposerSave} busy={busy} targetRequired={targetRequired} />}
             {noteList.map((note) => <NoteCard note={note} key={note.id} onSend={onSendNote} onCancel={onCancelNote} />)}
