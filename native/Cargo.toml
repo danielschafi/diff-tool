@@ -11,6 +11,7 @@ url = "2.5"
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json"] }
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+syntect = "5"
 
 [dev-dependencies]
 gpui = { version = "=0.3.0", features = ["test-support"] }
