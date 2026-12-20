@@ -84,6 +84,8 @@ struct Review {
     ref_task: Option<Task<()>>,
     ref_query: Option<String>,
     ref_error: Option<String>,
+    target_input: Entity<InputState>,
+    base_input: Entity<InputState>,
     file_filter: Entity<InputState>,
     file_query: String,
     selected_session: SelectedSession,
@@ -128,6 +130,10 @@ impl Review {
             },
         )
         .detach();
+        let target_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Target ref (default HEAD)"));
+        let base_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Base ref (optional)"));
         let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a file…"));
         cx.subscribe_in(
             &file_filter,
@@ -185,6 +191,8 @@ impl Review {
             ref_task: None,
             ref_query: None,
             ref_error: None,
+            target_input,
+            base_input,
             file_filter,
             file_query: String::new(),
             selected_session: SelectedSession::Unselected,
@@ -299,47 +307,50 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
-                    Ok((diff, highlights)) => {
-                        let previous_id = view
-                            .loaded
-                            .as_ref()
-                            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
-                            .map(|file| file.id.clone());
-                        let selected_file = previous_id
-                            .and_then(|id| diff.files.iter().position(|file| file.id == id))
-                            .unwrap_or(0);
-                        // Build the row view from the layout and mode at completion,
-                        // not from values captured when the switch started.
-                        let indexed = rows::index_view(
-                            &diff,
-                            view.split,
-                            view.single_file.then_some(selected_file),
-                        );
-                        let count = indexed.len();
-                        let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
-                        let files = file_map.len();
-                        let reviewed = view
-                            .store
-                            .reviewed
-                            .get(&diff.id)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some(loaded) = &mut view.loaded {
-                            loaded.reviewed = reviewed;
-                            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
-                            loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
-                            loaded.file_map = file_map;
-                            loaded.selected_file = selected_file;
-                            loaded.rows = Rc::new(indexed);
-                            loaded.diff = Rc::new(diff);
-                            loaded.highlights = Rc::new(highlights);
-                        }
-                    }
+                    Ok((diff, highlights)) => view.apply_loaded_diff(diff, highlights),
                     Err(message) => view.switch_error = Some(message),
                 }
                 cx.notify();
             });
         }));
+    }
+
+    /// Swap in a freshly loaded diff, keeping the review view alive.
+    ///
+    /// The previously selected file is followed across diffs when it still
+    /// exists, and the row view is built from the layout, mode, reviewed
+    /// markers and file filter that are current at completion, not from the
+    /// values captured when the switch started.
+    fn apply_loaded_diff(&mut self, diff: DiffResponse, highlights: Highlights) {
+        let previous_id = self
+            .loaded
+            .as_ref()
+            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
+            .map(|file| file.id.clone());
+        let selected_file = previous_id
+            .and_then(|id| diff.files.iter().position(|file| file.id == id))
+            .unwrap_or(0);
+        let indexed =
+            rows::index_view(&diff, self.split, self.single_file.then_some(selected_file));
+        let count = indexed.len();
+        let file_map = Rc::new(filtered_file_indexes(&diff, &self.file_query));
+        let files = file_map.len();
+        let reviewed = self
+            .store
+            .reviewed
+            .get(&diff.id)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(loaded) = &mut self.loaded {
+            loaded.reviewed = reviewed;
+            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
+            loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
+            loaded.file_map = file_map;
+            loaded.selected_file = selected_file;
+            loaded.rows = Rc::new(indexed);
+            loaded.diff = Rc::new(diff);
+            loaded.highlights = Rc::new(highlights);
+        }
     }
 
     fn reset_worktrees(&mut self) {
@@ -414,38 +425,7 @@ impl Review {
                 view.switching = false;
                 match result {
                     Ok((diff, highlights)) => {
-                        let previous_id = view
-                            .loaded
-                            .as_ref()
-                            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
-                            .map(|file| file.id.clone());
-                        let selected_file = previous_id
-                            .and_then(|id| diff.files.iter().position(|file| file.id == id))
-                            .unwrap_or(0);
-                        let indexed = rows::index_view(
-                            &diff,
-                            view.split,
-                            view.single_file.then_some(selected_file),
-                        );
-                        let count = indexed.len();
-                        let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
-                        let files = file_map.len();
-                        let reviewed = view
-                            .store
-                            .reviewed
-                            .get(&diff.id)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some(loaded) = &mut view.loaded {
-                            loaded.reviewed = reviewed;
-                            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
-                            loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
-                            loaded.file_map = file_map;
-                            loaded.selected_file = selected_file;
-                            loaded.rows = Rc::new(indexed);
-                            loaded.diff = Rc::new(diff);
-                            loaded.highlights = Rc::new(highlights);
-                        }
+                        view.apply_loaded_diff(diff, highlights);
                         view.connection = Some(candidate);
                     }
                     Err(message) => view.switch_error = Some(message),
@@ -623,6 +603,43 @@ impl Review {
         )
     }
 
+    /// Apply the comparison chosen in the target and base inputs.
+    ///
+    /// Mirrors the browser's compare form and the server's diff semantics: the
+    /// target ref applies to commit and branch sources only (the worktree is
+    /// always compared against its live snapshot), the base ref is optional
+    /// everywhere, and an empty field keeps the server's simple default (HEAD,
+    /// parent commit, or the default-branch merge base). A failed load keeps
+    /// the currently visible diff intact.
+    fn apply_comparison(
+        &mut self,
+        source: DiffSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.input_value(&self.target_input, cx);
+        let base = self.input_value(&self.base_input, cx);
+        let dark = is_dark(window.appearance());
+        let (target, base) = if source == DiffSource::Worktree {
+            (None, base)
+        } else {
+            (target, base)
+        };
+        self.switch_to(source, target, base, None, dark, cx);
+    }
+
+    fn input_value(&self, input: &Entity<InputState>, cx: &Context<Self>) -> Option<String> {
+        let value = input.read(cx).value().trim().to_string();
+        (!value.is_empty()).then_some(value)
+    }
+
+    fn reset_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.target_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.base_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+    }
+
     fn on_linked_worktree(&self, loaded: &Loaded) -> bool {
         self.connection
             .as_ref()
@@ -703,6 +720,7 @@ impl Review {
         self.reset_worktrees();
         self.reset_refs();
         self.selected_session = SelectedSession::Unselected;
+        self.reset_comparison(window, cx);
         self.file_query.clear();
         self.file_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1130,8 +1148,7 @@ impl Review {
                             .label("Worktree")
                             .disabled(self.switching)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                let dark = is_dark(window.appearance());
-                                this.switch_to(DiffSource::Worktree, None, None, None, dark, cx);
+                                this.apply_comparison(DiffSource::Worktree, window, cx);
                             })),
                     )
                     .child(
@@ -1160,6 +1177,47 @@ impl Review {
                                 .text_color(theme.muted_foreground)
                                 .child(text)
                         }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Compare:"),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(&self.target_input).aria_label("Target ref")),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .child(Input::new(&self.base_input).aria_label("Optional base ref")),
+                    )
+                    .child(
+                        Button::new("cmp-commit")
+                            .label("Commit")
+                            .small()
+                            .disabled(self.switching)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_comparison(DiffSource::Commit, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cmp-branch")
+                            .label("Branch")
+                            .small()
+                            .disabled(self.switching)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.apply_comparison(DiffSource::Branch, window, cx);
+                            })),
                     ),
             );
         if !self.ref_results.is_empty() {
@@ -1254,8 +1312,12 @@ impl Review {
                             .label(label)
                             .disabled(self.switching || active)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                let dark = is_dark(window.appearance());
-                                this.switch_worktree(path.clone(), dark, cx);
+                                this.reset_comparison(window, cx);
+                                this.switch_worktree(
+                                    path.clone(),
+                                    is_dark(window.appearance()),
+                                    cx,
+                                );
                             })),
                     );
                 }
@@ -2348,6 +2410,239 @@ mod tests {
             let expected = rows::index_view(&loaded.diff, true, None);
             assert_eq!(loaded.rows.len(), expected.len());
             assert_eq!(loaded.rows.len(), 9);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    /// Serves a bootstrap and one diff per request, recording the exact
+    /// path+query of every `/api/diff` request for encoding assertions.
+    fn comparison_service(record: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let first_line = request.lines().next().unwrap_or("").to_string();
+                let source = if request.contains("source=turn") {
+                    "turn"
+                } else if request.contains("source=commit") {
+                    "commit"
+                } else if request.contains("source=branch") {
+                    "branch"
+                } else {
+                    "worktree"
+                };
+                let body = if request.contains("/api/bootstrap") {
+                    r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/refs") {
+                    r#"{"refs":[]}"#.to_string()
+                } else {
+                    if first_line.contains("/api/diff") {
+                        record
+                            .lock()
+                            .unwrap()
+                            .push(first_line.split(' ').nth(1).unwrap_or("").to_string());
+                    }
+                    diff(source)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    fn diff(source: &str) -> String {
+        format!(
+            r#"{{"id":"d1","revision":"r1","source":"{source}","label":"L","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}}]}}],"summary":{{"files":1,"additions":1,"deletions":1}}}}"#
+        )
+    }
+
+    fn set_compare_inputs(
+        cx: &mut gpui::VisualTestContext,
+        view: Entity<Review>,
+        target: &str,
+        base: &str,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.target_input.update(cx, |state, cx| {
+                    state.set_value(target.to_string(), window, cx)
+                });
+                view.base_input.update(cx, |state, cx| {
+                    state.set_value(base.to_string(), window, cx)
+                });
+            })
+        });
+    }
+
+    fn apply_compare_source(
+        cx: &mut gpui::VisualTestContext,
+        view: Entity<Review>,
+        source: DiffSource,
+    ) {
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| view.apply_comparison(source, window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn comparison_query_encoding_and_optional_base(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let record = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let url = comparison_service(record.clone());
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-compare-encoding-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+
+        // Simple default: empty inputs apply the worktree source only.
+        apply_compare_source(cx, view.clone(), DiffSource::Worktree);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Worktree
+            );
+        });
+
+        // Target and base refs are form-encoded in the actual URL query.
+        set_compare_inputs(cx, view.clone(), "feature/x y", "main v1");
+        apply_compare_source(cx, view.clone(), DiffSource::Commit);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Commit
+            );
+            assert!(view.switch_error.is_none());
+        });
+
+        // An empty target is omitted; only the base is sent for a branch source.
+        set_compare_inputs(cx, view.clone(), "", "refs/heads/main");
+        apply_compare_source(cx, view.clone(), DiffSource::Branch);
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Branch
+            );
+        });
+
+        let queries = record.lock().unwrap().clone();
+        assert_eq!(queries.len(), 4, "queries: {queries:?}");
+        assert_eq!(queries[0], "/api/diff?source=turn&turnId=turn-1");
+        assert_eq!(queries[1], "/api/diff?source=worktree");
+        assert_eq!(
+            queries[2],
+            "/api/diff?source=commit&target=feature%2Fx+y&base=main+v1"
+        );
+        assert_eq!(
+            queries[3],
+            "/api/diff?source=branch&base=refs%2Fheads%2Fmain"
+        );
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    /// Serves the bootstrap normally but fails `/api/diff` for commit
+    /// comparisons, to check that a failed load keeps the visible diff.
+    fn failing_compare_service() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let source = if request.contains("source=turn") {
+                    "turn"
+                } else {
+                    "worktree"
+                };
+                let body = if request.contains("/api/bootstrap") {
+                    r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("source=commit") {
+                    let error = r#"{"error":"comparison failed"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error.len(),
+                        error
+                    );
+                    continue;
+                } else {
+                    diff(source)
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[gpui::test]
+    fn failed_comparison_preserves_visible_diff(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = failing_compare_service();
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-compare-failure-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        set_compare_inputs(cx, view.clone(), "abc123", "");
+        apply_compare_source(cx, view.clone(), DiffSource::Commit);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            assert!(
+                view.switch_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("comparison failed")),
+                "error: {:?}",
+                view.switch_error
+            );
+            assert_eq!(view.phase, Phase::Loaded);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.id, "d1");
+            assert_eq!(loaded.diff.source, DiffSource::Turn);
+            assert_eq!(loaded.rows.len(), 4);
+            assert_eq!(loaded.selected_file, 0);
         });
         let _ = std::fs::remove_file(&state_path);
     }
