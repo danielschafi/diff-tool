@@ -56,11 +56,11 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 
 ### A · Prove the risky parts
 
-- [ ] A1 **Record the browser baseline.** Use a disposable Git repo and fake sessions. Record screenshots, clicks, keyboard steps and timings for the demo. Reopen a saved draft and match its line.
+- [ ] A1 **Record the browser baseline.** Use a disposable Git repo and fake sessions. Create repeatable generators for both performance fixtures below. Record the commands, browser measurements, screenshots and keyboard steps for the demo. Reopen a saved draft and match its line.
 - [ ] A2 **Freeze the wire examples.** Capture sanitized requests, responses and errors from `client/src/api.ts`, `shared/types.ts` and `server/index.ts`. Include Pi access denial and copy-only sends. Replay against Node without real credentials.
 - [ ] A3 **Prove GPUI builds.** Pin a tested GPUI revision, Rust toolchain and lockfile. Check licenses, macOS prerequisites and clean CI builds. Open a release window on a second Mac.
-- [ ] A4 **Prove text input.** Test a multiline field with composition, emoji, paste, undo, selection and keyboard focus. Verify VoiceOver can identify the field and actions. Stop if the chosen control loses input.
-- [ ] A5 **Prove scrolling.** Render 100,000 synthetic rows with expanding answers above the viewport. Resize, scroll and switch layouts. Measure frame times and verify the top line stays fixed.
+- [ ] A4 **Prove text input.** Test a multiline field with composition, emoji, paste, undo, selection and keyboard focus. Verify VoiceOver can identify the field and actions. Compare a maintained GPUI text field with a minimal custom input handler. If neither passes, stop the port and keep the browser.
+- [ ] A5 **Prove scrolling.** Replay A1's large fixture without HTTP. Insert full answers above the viewport. Resize, scroll and switch layouts. Measure frame times and verify the top line stays fixed.
 
 **Gate:** publish evidence and the dependency choice. Resolve input, accessibility or scrolling failures before building the real window.
 
@@ -73,8 +73,9 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 - [ ] B5 **Navigate.** Add file and hunk actions, reviewed marks and continuous mode. Persist layout and navigation locally. Scope reviewed marks to worktree and range. Restart and verify isolation.
 - [ ] B6 **Choose a range.** Port ref search, commit, branch and linked-worktree selection from `client/src/RefPicker.tsx` and `App.tsx`. Reject stale search responses. Verify refs resolve to the intended comparison.
 - [ ] B7 **Open turns.** Show capture status and the selected session's timeline. Reject turns from another worktree. Show a labeled fallback for missing capture. Never present a worktree diff as an exact turn.
-- [ ] B8 **Add split view.** Align replacements, gaps and selections. Switch layouts on a deleted range. Verify identical side, code and viewport position.
-- [ ] B9 **Polish code.** Match `client/src/syntax.test.ts` with cached syntax spans. Add word changes and whitespace display. Fall back to plain text on long lines. Copy the original text byte-for-byte for valid UTF-8.
+- [ ] B8 **Add split view.** Align replacements, gaps and selections. Switch layouts on a deleted range. Verify identical file, side, code and pixel offset from the top visible line.
+- [ ] B9 **Polish code.** Match `client/src/syntax.test.ts` with cached syntax spans. Fall back to plain text on long lines. Verify byte-exact copy for valid UTF-8. Defer word changes and whitespace controls.
+- [ ] B10 **Measure the real app.** Cap revision caches by bytes. Switch connections and verify eviction. Run A1's commands against Node and GPUI. Publish browser and native results side by side.
 
 **Gate:** review a real repository with no agent using keyboard and pointer. Compare both palettes at laptop size and high DPI. Run the performance checks below.
 
@@ -82,19 +83,21 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 
 - [ ] C1 **Select and compose.** Support line and same-side range selection. Default to Request change. Switch explicitly with Shift+Tab. Verify Escape, reopen and source changes preserve text or ask before discarding it.
 - [ ] C2 **Save a draft.** Create, list, edit and remove unsent notes via `/api/notes`. Keep unknown anchor fields. Show unsaved state on failure. Reopen in the browser and verify revision, range and text.
-- [ ] C3 **Refresh safely.** Poll live worktree changes and notes independently. Keep completed turns and resolved refs fixed. Simulate a slow old response after switching reviews. Verify no stale content or lost edits.
+- [ ] C3 **Refresh safely.** Allow one outstanding poll per resource. Test backoff and recovery during a stalled connection. Poll live worktree changes and notes independently. Keep completed turns and resolved refs fixed. Simulate a slow old response after switching reviews. Verify no stale content or lost edits.
 - [ ] C4 **Move markers.** Match same-side text at the old line, then nearest matching text, then nearest suitable line. Retain original context in history for removed files. Test duplicates, renames and deletion.
-- [ ] C5 **Show answers.** Route answers and replies by note ID. Expand a long answer above the cursor. Verify out-of-order replies neither steal focus nor shift the selected line.
+- [ ] C5 **Show answers.** Route answers and replies by note ID. Insert a full answer beneath an earlier question above the viewport. Verify out-of-order replies neither steal focus nor shift the selected line.
 
 **Gate:** edit a file during composition. Save, reconnect and reopen. Recover the original selection and one saved note, not two.
 
 ### D · Deliver feedback
 
+- [ ] D0a **Protect previews on Node.** Add a non-sending preview for single and batch sends. Return the exact payload, destination and an opaque version for each note. Test against `server/delivery.test.ts` and add examples to A2.
+- [ ] D0b **Reject stale sends.** Check authorization, versions, destination and payload atomically when reserving the send. Keep legacy callers compatible. Disable native sends without this capability. Edit one note in the browser after preview. Verify zero dispatches and require a fresh preview.
 - [ ] D1 **Preview and copy.** Show selected IDs, code, body and pinned destination. Use the server's returned payload for copy mode. Test Codex and Antigravity without Herdr. Never label a copied prompt delivered.
 - [ ] D2 **Send one.** Send only the selected note. Disable repeat clicks. Drop the response after delivery and reconcile with saved status. Show uncertainty instead of resending.
 - [ ] D3 **Send a batch.** Preview the exact list. Reject mixed destinations. Test two questions and an excluded draft. Match reversed answers to their own lines.
 - [ ] D4 **Exercise Pi.** Follow `server/pi.ts` and `bin/pi-bridge.ts`. Use two sessions in one worktree. Confirm direct delivery and replies stay private to the selected session.
-- [ ] D5 **Exercise Herdr.** Pin the terminal ID. Test busy, cancellation, idle race and missing terminal against `server/delivery.test.ts`. Verify once with real `hc` before enabling direct send.
+- [ ] D5 **Exercise Herdr.** Pin the terminal ID. Extend `integrations/herdr/client.test.ts` for busy, idle race and missing terminal. Add queue and cancellation tests for `server/herdr.ts`. Verify once with real `hc` before enabling direct send.
 - [ ] D6 **Launch and reconnect.** Add an opt-in native launcher beside `bin/launch.ts`. Hand off credentials privately, not through process arguments. Preserve browser fallback. Drop an SSH tunnel and reconnect to the same verified review.
 
 **Gate:** complete the demo with Pi, Herdr and copy mode. Test an SSH-hosted repo without a display. Keep unavailable connectors disabled. Publish an opt-in signed and notarized Mac build with install and rollback steps.
@@ -103,18 +106,21 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 
 Use separate temporary repos and database copies for Node and Rust comparisons. Never run both against one live store. Normalize only documented differences such as timestamps and generated IDs. Never shadow real sends.
 
-- [ ] E1 **Start a headless Rust service.** Match health, loopback binding, origin checks, token handling and Pi authorization. Run negative tests before exposing review data.
+- [ ] E1 **Start a headless Rust service.** Match the worktree port file and `/api/health` fields `ok`, `repo`, `pid` and `pi: 1`. Match loopback binding, origin checks, token handling and Pi authorization. Run negative tests before exposing review data.
 - [ ] E2 **Read Git ranges.** Port root discovery, linked worktrees, refs, commit parents and merge bases from `server/git.ts`. Use argument arrays and path separators. Compare tricky paths and unborn HEAD behavior.
 - [ ] E3 **Snapshot worktrees.** Use a temporary index. Test ignored files, submodules, capture failures and cleanup. Compare real index bytes and working files before and after.
 - [ ] E4 **Parse diffs.** Match IDs, revision, paths, hunks, counts and binary placeholders. Run the B4 corpus through both servers. Reject unexplained differences.
-- [ ] E5 **Read SQLite copies.** Map `server/store.ts` tables and schema versions. Reject unknown versions without writing. Compare notes, turns and anchors with `server/store.test.ts`.
+- [ ] E5 **Read SQLite copies.** Inspect `server/store.ts` read-only before opening a writer. Legacy stores have no explicit version. Match tables, columns, keys and constraints against approved layouts. Reject altered version-zero and unknown future fixtures without writing. Compare notes, turns and anchors with `server/store.test.ts`.
+- [ ] E5a **Exclude concurrent writers.** Give both services one worktree lifetime lock before opening SQLite. Use one backend choice across CLI, Pi and MCP. Block cutover until old launchers that bypass the lock are disabled or upgraded. Race startup and rollback. Verify only one process runs interrupted-send recovery.
+- [ ] E5b **Protect historical turns.** Preserve `refs/diff-tool/turns/<id>/{before,after}` and reachable objects alongside SQLite backups. Inject a crash between ref and database writes. Repair missing refs from verified objects or mark capture unavailable. Restore into a disposable repo, run Git garbage collection and reopen old turns.
 - [ ] E6 **Write review state.** Match draft transitions, capture boundaries and structured answers. Inject a crash mid-write. Reopen the copy with Node and verify committed data only.
-- [ ] E7 **Port delivery.** Match copy formatting, queue persistence, cancellation and restart behavior. Repeat D1–D5 against fake transports before separate live trials.
+- [ ] E7 **Port delivery.** Match D0a–D0b, copy formatting, queue persistence, cancellation and restart behavior. Repeat D1–D5 against fake transports before separate live trials.
 - [ ] E8 **Serve both clients.** Serve the built browser assets and all remaining HTTP routes. Run A2 plus browser and GPUI smoke tests against Rust. Verify SSH forwarding on Linux.
 - [ ] E9 **Replace standalone commands.** Match launch, discovery, remote links and manual hooks. Run `server/launch.test.ts` scenarios against packaged binaries with Node absent.
-- [ ] E10 **Keep agent entry points working.** Match MCP stdio and setup behavior in `bin/mcp.test.ts` and `bin/setup.test.ts`. Test repeat setup in a disposable home. Verify the existing Pi extension can start and find the Rust service.
+- [ ] E10 **Keep agent entry points working.** Match MCP stdio and setup behavior in `bin/mcp.test.ts` and `bin/setup.test.ts`. Test repeat setup in a disposable home. Verify MCP uses the selected service without starting Node.
+- [ ] E11 **Adapt Pi launch.** Route `bin/pi-bridge.ts` through the shared launcher instead of always spawning Node on a miss. Keep Pi's host runtime. Compare its `snapshotWorktree` results with Rust. Test cold start, reuse, stale port, wrong repo and missing `pi: 1`.
 
-**Gate:** compare all supported flows with Node. Stop the old service, back up SQLite consistently, verify restore, then start Rust by explicit choice. Rehearse switching back with newly saved notes intact. Block rollout on incompatible writes, missing data, duplicate delivery or access changes. Keep the old package available. Removing it needs a separate decision.
+**Gate:** compare all supported flows with Node. Stop the old service, back up SQLite and retained Git objects together, verify restore, then start Rust by explicit choice. Rehearse switching back with newly saved notes intact. Block rollout on incompatible writes, missing data, duplicate delivery or access changes. Keep the old package available. Removing it needs a separate decision.
 
 ## Performance checks
 
