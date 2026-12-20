@@ -29,7 +29,7 @@
     "install:pi": "npm run build && pi install .",
     "start": "tsx server/index.ts",
     "hook": "node bin/diff-tool.ts",
-    "test": "tsx --test server/*.test.ts bin/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
+    "test": "tsx --test client/src/*.test.ts server/*.test.ts bin/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
   },
   "dependencies": {
     "@fastify/static": "^8.2.0",
@@ -46,6 +46,7 @@
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.1.0",
     "concurrently": "^9.2.1",
+    "lowlight": "^3.3.0",
     "typescript": "^5.9.0",
     "vite": "^7.1.0"
   }
