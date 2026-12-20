@@ -2,6 +2,7 @@ mod composer;
 #[path = "delivery/preview.rs"]
 mod delivery;
 mod keys;
+mod menus;
 #[cfg(test)]
 mod screenshots;
 mod stream;
@@ -226,6 +227,10 @@ struct Review {
     worktrees: Option<Vec<Worktree>>,
     worktrees_loading: bool,
     show_worktrees: bool,
+    compare_open: bool,
+    compare_source: Option<DiffSource>,
+    comparison_drafts: Vec<(DiffSource, gpui::SharedString, gpui::SharedString)>,
+    picking_ref: Option<CompareRole>,
     worktree_error: Option<String>,
     worktree_generation: u64,
     worktree_task: Option<Task<()>>,
@@ -435,9 +440,8 @@ impl Review {
         )
         .detach();
         let target_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Target ref (default HEAD)"));
-        let base_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Base ref (optional)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Current revision (HEAD)"));
+        let base_input = cx.new(|cx| InputState::new(window, cx).placeholder("Use default"));
         let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a file…"));
         cx.subscribe_in(
             &file_filter,
@@ -473,9 +477,9 @@ impl Review {
         let split = bench.is_none() && store.split;
         let single_file = bench.is_none() && store.single_file;
         let diff_focus = cx.focus_handle();
-        gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+        menus::set_theme(window.appearance().into(), window, cx);
         cx.observe_window_appearance(window, |_, window, cx| {
-            gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+            menus::set_theme(window.appearance().into(), window, cx);
             cx.notify();
         })
         .detach();
@@ -512,6 +516,10 @@ impl Review {
             worktrees: None,
             worktrees_loading: false,
             show_worktrees: false,
+            compare_open: false,
+            compare_source: None,
+            comparison_drafts: Vec::new(),
+            picking_ref: None,
             worktree_error: None,
             worktree_generation: 0,
             worktree_task: None,
@@ -1053,143 +1061,7 @@ impl Review {
         entity: &Entity<Self>,
         cx: &App,
     ) -> Option<gpui::AnyElement> {
-        let connection = self.connection.as_ref()?;
-        let theme = cx.theme().clone();
-        let bootstrap = &loaded.bootstrap;
-        let sessions = connection.sessions(bootstrap);
-        let linked = self.on_linked_worktree(loaded);
-
-        let mut session_row = div().flex().flex_wrap().items_center().gap_1().child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Target:"),
-        );
-        if sessions.len() > 1 {
-            let choice = SelectedSession::Unselected;
-            let active = self.selected_session == choice;
-            session_row = session_row.child(
-                Button::new("session-none")
-                    .label(if active {
-                        "Select agent session · Active"
-                    } else {
-                        "Select agent session"
-                    })
-                    .disabled(self.switching || active)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            let dark = is_dark(window.appearance());
-                            entity.update(cx, |this, cx| {
-                                this.select_session(SelectedSession::Unselected, dark, cx);
-                            });
-                        }
-                    }),
-            );
-        }
-        for (ix, session) in sessions.iter().enumerate() {
-            let choice = SelectedSession::Session(session.id.clone());
-            let active = self.selected_session == choice;
-            let label = session.name.clone().unwrap_or_else(|| session.id.clone());
-            let label = if active {
-                format!("{label} · Active")
-            } else {
-                label
-            };
-            session_row = session_row.child(
-                Button::new(format!("session-{ix}"))
-                    .label(label)
-                    .disabled(self.switching || active)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            let dark = is_dark(window.appearance());
-                            entity.update(cx, |this, cx| {
-                                this.select_session(choice.clone(), dark, cx);
-                            });
-                        }
-                    }),
-            );
-        }
-        let local_choice = SelectedSession::Manual;
-        let local_active = self.selected_session == local_choice;
-        session_row = session_row.child(
-            Button::new("session-local")
-                .label(if local_active {
-                    "Copy prompt manually · Active"
-                } else {
-                    "Copy prompt manually"
-                })
-                .disabled(self.switching || local_active)
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        let dark = is_dark(window.appearance());
-                        entity.update(cx, |this, cx| {
-                            this.select_session(SelectedSession::Manual, dark, cx);
-                        });
-                    }
-                }),
-        );
-
-        let mut container = div().flex().flex_col().gap_1().child(session_row);
-
-        if !linked {
-            let timeline = self.timeline_turns(loaded);
-            let mut timeline_row = div().flex().flex_wrap().items_center().gap_1().child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Turns:"),
-            );
-            let mut has_ready = false;
-            for turn in &timeline {
-                let label = timeline_turn_label(turn);
-                if turn.status == TurnStatus::Ready {
-                    has_ready = true;
-                    let turn_id = turn.id.clone();
-                    timeline_row = timeline_row.child(
-                        Button::new(format!("turn-{turn_id}"))
-                            .label(label)
-                            .disabled(self.switching)
-                            .on_click({
-                                let entity = entity.clone();
-                                move |_, window, cx| {
-                                    let dark = is_dark(window.appearance());
-                                    entity.update(cx, |this, cx| {
-                                        this.switch_to(
-                                            DiffSource::Turn,
-                                            None,
-                                            None,
-                                            Some(turn_id.clone()),
-                                            dark,
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    );
-                } else {
-                    timeline_row = timeline_row.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{label} (capturing)")),
-                    );
-                }
-            }
-            if !has_ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
-                timeline_row = timeline_row.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(message),
-                );
-            }
-            container = container.child(timeline_row);
-        }
-
-        Some(container.into_any_element())
+        menus::sessions(self, loaded, entity, cx)
     }
 
     /// Apply the comparison chosen in the target and base inputs.
@@ -1203,12 +1075,12 @@ impl Review {
     fn apply_comparison(
         &mut self,
         source: DiffSource,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let target = self.input_value(&self.target_input, cx);
         let base = self.input_value(&self.base_input, cx);
-        let dark = is_dark(window.appearance());
+        let dark = cx.theme().mode.is_dark();
         let (target, base) = if source == DiffSource::Worktree {
             (None, base)
         } else {
@@ -1217,11 +1089,8 @@ impl Review {
         self.switch_to(source, target, base, None, dark, cx);
     }
 
-    /// Apply one quick choice from the comparison picker, updating the field
-    /// it represents before running the same compare handler as the form.
-    fn apply_comparison_choice(
+    fn set_comparison_ref(
         &mut self,
-        source: DiffSource,
         role: CompareRole,
         value: String,
         window: &mut Window,
@@ -1235,7 +1104,8 @@ impl Review {
                 .base_input
                 .update(cx, |state, cx| state.set_value(value, window, cx)),
         }
-        self.apply_comparison(source, window, cx);
+        self.picking_ref = None;
+        cx.notify();
     }
 
     fn input_value(&self, input: &Entity<InputState>, cx: &Context<Self>) -> Option<String> {
@@ -1244,6 +1114,10 @@ impl Review {
     }
 
     fn reset_comparison(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.compare_source = None;
+        self.comparison_drafts.clear();
+        self.picking_ref = None;
+        self.compare_open = false;
         self.target_input
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.base_input
@@ -3267,6 +3141,7 @@ impl Review {
         let file_map = loaded.file_map.clone();
         let split = self.split;
         let rows_split = loaded.rows_split;
+        let wrap = self.store.wrap;
         let single_file = self.single_file;
         let selected_file = loaded.selected_file;
         let selection = self.selection;
@@ -3586,27 +3461,27 @@ impl Review {
                 text
             }
         };
+        let comparison_detail = comparison_label.clone();
         let comparison_label = limit_label(comparison_label, if compact { 18 } else { 32 });
         let session_label = limit_label(session_label, if compact { 14 } else { 24 });
         let view_label = if split { "Split" } else { "Unified" };
         let entity_for_content = entity.clone();
         let entity_for_compare_open = entity.clone();
         let compare_popover = Popover::new("compare-picker")
+            .open(self.compare_open)
             .trigger(
                 Button::new("compare")
+                    .tooltip(comparison_detail)
                     .label(format!("{comparison_label} \u{25be}"))
                     .debug_selector(|| "compare-picker".into()),
             )
-            .on_open_change(move |open, window, cx| {
-                if !*open {
-                    return;
-                }
+            .on_open_change(move |open, _, cx| {
                 entity_for_compare_open.update(cx, |this, cx| {
+                    this.compare_open = *open;
                     this.show_worktrees = false;
-                    if this.ref_results.is_empty() && !this.ref_searching {
-                        this.search_refs(window, cx);
-                    }
-                    if !this.worktrees_loading {
+                    this.picking_ref = None;
+                    cx.notify();
+                    if *open && !this.worktrees_loading {
                         this.load_worktrees(cx);
                     }
                 });
@@ -3950,7 +3825,7 @@ impl Review {
                     let delta = event.delta.pixel_delta(px(21.));
                     let dx = f32::from(delta.x);
                     let dy = f32::from(delta.y);
-                    if dx.abs() > 2. * dy.abs() && dx.abs() >= 1. {
+                    if !wrap && dx.abs() > 2. * dy.abs() && dx.abs() >= 1. {
                         view.scroll_x = (view.scroll_x.min(max_x) - dx).clamp(0., max_x);
                         cx.notify();
                     }
@@ -4029,6 +3904,7 @@ impl Review {
                                     };
                                     let view = paint::RowView {
                                         split: rows_split,
+                                        wrap,
                                         scroll_x,
                                         row_ix: ix,
                                         highlights: Some(highlights.as_ref()),
@@ -4402,298 +4278,7 @@ fn comparison_presets(
 /// base ref, quick defaults, and worktree switching. Driven through the
 /// owning entity because it renders under the popover's own state.
 fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
-    let review = entity.read(cx);
-    let Some(loaded) = review.loaded.as_ref() else {
-        return div().into_any_element();
-    };
-    let theme = cx.theme().clone();
-    let mut content = div()
-        .id("comparison-picker-content")
-        .debug_selector(|| "comparison-picker-content".into())
-        .w(px(400.))
-        .max_h(px(330.))
-        .overflow_y_scroll()
-        .overflow_x_hidden();
-
-    let toggle = entity.clone();
-    content = content.child(
-        div()
-            .mb_2()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(if review.show_worktrees {
-                "Worktrees"
-            } else {
-                "Compare"
-            })
-            .child(
-                Button::new("switch-picker")
-                    .small()
-                    .debug_selector(|| "switch-picker".into())
-                    .label(if review.show_worktrees {
-                        "← Compare"
-                    } else {
-                        "Switch worktree…"
-                    })
-                    .on_click(move |_, _, cx| {
-                        toggle.update(cx, |review, cx| {
-                            review.show_worktrees = !review.show_worktrees;
-                            cx.notify();
-                        })
-                    }),
-            ),
-    );
-    if review.show_worktrees {
-        return worktree_choices(entity, loaded, content, cx);
-    }
-    content = content.child(
-        div()
-            .flex()
-            .flex_col()
-            .mb_2()
-            .gap_1()
-            .min_w_0()
-            .child(Input::new(&review.ref_input).aria_label("Search branches and commits"))
-            .children(
-                [
-                    review.switching.then_some("Loading…"),
-                    (!review.switching && review.ref_searching).then_some("Searching…"),
-                ]
-                .into_iter()
-                .flatten()
-                .map(|text| {
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(text)
-                }),
-            ),
-    );
-
-    if !review.ref_results.is_empty() {
-        let mut results = div()
-            .id("comparison-ref-results")
-            .debug_selector(|| "comparison-ref-results".into())
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .w_full()
-            .min_w_0()
-            .max_h(px(98.))
-            .mb_2()
-            .overflow_y_scroll();
-        for (ix, suggestion) in review.ref_results.iter().enumerate() {
-            let suggestion = suggestion.clone();
-            let kind = match suggestion.kind {
-                RefKind::Branch => "branch",
-                RefKind::Tag => "tag",
-                RefKind::Commit => "commit",
-            };
-            let detail = suggestion.detail.clone().unwrap_or_default();
-            let selector = format!("ref-chip-{ix}");
-            results = results.child(
-                Button::new(selector.clone())
-                    .debug_selector(move || selector.clone())
-                    .label(format!("{} · {kind}", suggestion.name))
-                    .tooltip(detail)
-                    .ghost()
-                    .compact()
-                    .w_full()
-                    .justify_start()
-                    .disabled(review.switching)
-                    .on_click({
-                        let entity = entity.clone();
-                        let suggestion = suggestion.clone();
-                        move |_, window, cx| {
-                            let suggestion = suggestion.clone();
-                            entity.update(cx, |this, cx| {
-                                this.ref_results.clear();
-                                let source = if suggestion.kind == RefKind::Commit {
-                                    DiffSource::Commit
-                                } else {
-                                    DiffSource::Branch
-                                };
-                                let dark = is_dark(window.appearance());
-                                this.switch_to(
-                                    source,
-                                    Some(suggestion.name.clone()),
-                                    None,
-                                    None,
-                                    dark,
-                                    cx,
-                                );
-                            });
-                        }
-                    }),
-            );
-        }
-        content = content.child(results);
-    }
-
-    content = content.child(
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Target"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&review.target_input).aria_label("Target ref")),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .w(px(58.))
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child("Base"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&review.base_input).aria_label("Optional base ref")),
-                    ),
-            ),
-    );
-
-    content = content.child(
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Source:"),
-            )
-            .child(
-                Button::new("src-worktree")
-                    .label("Worktree")
-                    .small()
-                    .disabled(review.switching)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.apply_comparison(DiffSource::Worktree, window, cx);
-                            });
-                        }
-                    }),
-            )
-            .child(
-                Button::new("cmp-commit")
-                    .label("Commit")
-                    .small()
-                    .disabled(review.switching)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.apply_comparison(DiffSource::Commit, window, cx);
-                            });
-                        }
-                    }),
-            )
-            .child(
-                Button::new("cmp-branch")
-                    .label("Branch")
-                    .small()
-                    .disabled(review.switching)
-                    .on_click({
-                        let entity = entity.clone();
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                this.apply_comparison(DiffSource::Branch, window, cx);
-                            });
-                        }
-                    }),
-            ),
-    );
-
-    // Quick choices follow the active source, like the browser's RefPicker.
-    // Turn content has no comparison form, so it shows the worktree defaults
-    // that are useful when switching into a comparison.
-    let preset_source = match loaded.diff.source {
-        DiffSource::Commit => DiffSource::Commit,
-        DiffSource::Branch => DiffSource::Branch,
-        _ => DiffSource::Worktree,
-    };
-    let target_presets = if preset_source == DiffSource::Worktree {
-        Vec::new()
-    } else {
-        comparison_presets(preset_source, CompareRole::Target, &review.ref_results)
-    };
-    let base_presets = comparison_presets(preset_source, CompareRole::Base, &review.ref_results);
-    for (role, label, presets) in [
-        (CompareRole::Target, "Target", target_presets),
-        (CompareRole::Base, "Base", base_presets),
-    ] {
-        if presets.is_empty() {
-            continue;
-        }
-        let mut choices = div()
-            .mt_1()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(label),
-            );
-        for (ix, choice) in presets.into_iter().enumerate() {
-            let selector = format!("compare-{}-choice-{ix}", label.to_lowercase());
-            let entity = entity.clone();
-            choices = choices.child(
-                Button::new(selector.clone())
-                    .debug_selector(move || selector.clone())
-                    .tooltip(choice.display_label())
-                    .label(if choice.value.is_empty() {
-                        choice.label.to_string()
-                    } else {
-                        choice.value.clone()
-                    })
-                    .small()
-                    .disabled(review.switching)
-                    .on_click(move |_, window, cx| {
-                        entity.update(cx, |this, cx| {
-                            this.apply_comparison_choice(
-                                preset_source,
-                                role,
-                                choice.value.clone(),
-                                window,
-                                cx,
-                            );
-                        })
-                    }),
-            );
-        }
-        content = content.child(choices);
-    }
-    content.into_any_element()
+    menus::comparison(entity, cx)
 }
 
 fn worktree_choices(
@@ -4730,27 +4315,14 @@ fn worktree_choices(
             let original_base = format!("Original · {original_name} ({original_branch})");
             let mut entries = vec![(
                 None,
-                if original_active {
-                    format!("{original_base} · Active")
-                } else {
-                    original_base
-                },
+                original_base,
                 original_active,
                 original_path.to_string(),
             )];
             for entry in worktrees.iter().filter(|entry| entry.path != original_path) {
                 let active = selected == Some(entry.path.as_str());
                 let base = format!("{} ({})", entry.name, entry.branch);
-                entries.push((
-                    Some(entry.path.clone()),
-                    if active {
-                        format!("{base} · Active")
-                    } else {
-                        base
-                    },
-                    active,
-                    entry.path.clone(),
-                ));
+                entries.push((Some(entry.path.clone()), base, active, entry.path.clone()));
             }
             let mut list = div()
                 .id("comparison-worktrees")
@@ -4763,16 +4335,8 @@ fn worktree_choices(
             for (ix, (path, label, active, tooltip)) in entries.into_iter().enumerate() {
                 let selector = format!("worktree-{ix}");
                 list = list.child(
-                    Button::new(selector.clone())
-                        .debug_selector(move || selector.clone())
-                        .label(label)
+                    menus::choice(selector, label, active)
                         .tooltip(tooltip)
-                        .ghost()
-                        .compact()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .justify_start()
                         .disabled(review.switching || active)
                         .on_click({
                             let entity = entity.clone();
@@ -4816,137 +4380,7 @@ fn worktree_choices(
 /// The View popover: layout (unified or split), file mode, and the way back
 /// to the link screen.
 fn view_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
-    let review = entity.read(cx);
-    let theme = cx.theme().clone();
-    let split = review.split;
-    let single_file = review.single_file;
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Layout:"),
-                )
-                .child(
-                    Button::new("view-unified")
-                        .label("Unified")
-                        .small()
-                        .disabled(!split)
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    if this.split {
-                                        this.toggle_layout(cx);
-                                    }
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("view-split")
-                        .label("Split")
-                        .small()
-                        .disabled(split)
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    if !this.split {
-                                        this.toggle_layout(cx);
-                                    }
-                                });
-                            }
-                        }),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Files:"),
-                )
-                .child(
-                    Button::new("view-continuous")
-                        .label("Continuous")
-                        .small()
-                        .disabled(!single_file)
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    if this.single_file {
-                                        this.toggle_file_mode(cx);
-                                    }
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("view-single")
-                        .label("Single file")
-                        .small()
-                        .disabled(single_file)
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                entity.update(cx, |this, cx| {
-                                    if !this.single_file {
-                                        this.toggle_file_mode(cx);
-                                    }
-                                });
-                            }
-                        }),
-                ),
-        )
-        .child(
-            Button::new("theme-toggle")
-                .debug_selector(|| "theme-toggle".into())
-                .small()
-                .label(if theme.mode.is_dark() {
-                    "Light mode"
-                } else {
-                    "Dark mode"
-                })
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        use gpui_kit::component::{Theme, ThemeMode};
-                        let mode = if cx.theme().mode.is_dark() {
-                            ThemeMode::Light
-                        } else {
-                            ThemeMode::Dark
-                        };
-                        Theme::change(mode, Some(window), cx);
-                        entity.update(cx, |_, cx| cx.notify());
-                    }
-                }),
-        )
-        .child(
-            Button::new("disconnect")
-                .label("Change link")
-                .small()
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, window, cx| {
-                        entity.update(cx, |this, cx| this.disconnect(window, cx));
-                    }
-                }),
-        )
-        .into_any_element()
+    menus::view(entity, cx)
 }
 
 fn row_for_position(rows: &[Row], position: Position) -> Option<usize> {
@@ -5866,6 +5300,17 @@ mod tests {
             cx.debug_bounds("diff-row-2-new").unwrap().left(),
             right.left()
         );
+        click_selector(cx, "view-picker", Default::default());
+        click_selector(cx, "view-wrap", Default::default());
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        let wrapped = cx.debug_bounds("diff-row-2-new").unwrap();
+        assert!(wrapped.size.height > right.size.height, "{wrapped:?}");
+        assert_eq!(
+            wrapped.size.height,
+            cx.debug_bounds("diff-row-2-old").unwrap().size.height
+        );
+        assert_eq!(wheel(cx, -52., 0.), 0.);
         cx.simulate_resize(size(px(640.), px(440.)));
         draw_window(cx);
         for selector in [
@@ -6710,7 +6155,6 @@ mod tests {
             );
         });
         cx.simulate_keystrokes("escape");
-        set_compare_inputs(cx, view.clone(), "", "main");
         click_selector(cx, "compare-picker", Default::default());
         cx.run_until_parked();
         draw_window(cx);
@@ -6719,9 +6163,42 @@ mod tests {
             bounds.right() <= px(640.) && bounds.bottom() <= px(440.),
             "{bounds:?}"
         );
+        click_selector(cx, "compare-Branch", Default::default());
+        set_compare_inputs(cx, view.clone(), "feature", "main");
+        click_selector(cx, "compare-Commit", Default::default());
+        cx.update(|_, cx| assert!(view.read(cx).target_input.read(cx).value().is_empty()));
+        click_selector(cx, "compare-Branch", Default::default());
+        cx.update(|_, cx| assert_eq!(view.read(cx).base_input.read(cx).value().as_ref(), "main"));
+        click_selector(cx, "choose-base", Default::default());
+        cx.run_until_parked();
         click_selector(cx, "compare-base-choice-0", Default::default());
         cx.run_until_parked();
-        cx.update(|_, cx| assert!(view.read(cx).base_input.read(cx).value().is_empty()));
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert!(review.base_input.read(cx).value().is_empty());
+            assert_eq!(review.target_input.read(cx).value().as_ref(), "feature");
+            assert_eq!(
+                review.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Turn
+            );
+        });
+        click_selector(cx, "apply-comparison", Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        assert!(cx.debug_bounds("comparison-picker-content").is_none());
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).loaded.as_ref().unwrap().diff.source,
+                DiffSource::Branch
+            )
+        });
+        click_selector(cx, "compare-picker", Default::default());
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).target_input.read(cx).value().as_ref(),
+                "feature"
+            )
+        });
         let _ = std::fs::remove_file(path);
     }
 
@@ -8113,9 +7590,9 @@ mod tests {
             assert_eq!(view.read(cx).selection_text().as_deref(), Some("café\t "));
         });
         let input = cx.update(|_, cx| view.read(cx).target_input.clone());
-        // The target ref lives in the compare popover now; open it so the
-        // input is painted before it receives the copy keystroke.
+        // Worktree comparisons only show the base. Branch also shows the target.
         click_selector(cx, "compare-picker", gpui::Modifiers::none());
+        click_selector(cx, "compare-Branch", gpui::Modifiers::none());
         cx.update(|window, cx| {
             input.update(cx, |state, cx| {
                 state.set_value("hello from input", window, cx);

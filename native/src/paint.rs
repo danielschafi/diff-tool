@@ -25,6 +25,7 @@ pub type CommentHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
 #[derive(Clone, Copy)]
 pub struct RowView<'a> {
     pub split: bool,
+    pub wrap: bool,
     pub row_ix: usize,
     pub scroll_x: f32,
     pub highlights: Option<&'a Highlights>,
@@ -285,18 +286,24 @@ pub fn max_scroll_x(longest: usize, split: bool, width: f32) -> f32 {
     (longest as f32 * FONT_SIZE * 0.62 - available).max(0.)
 }
 
-fn code_cell(text: String, spans: Option<&[Span]>, scroll_x: f32, cx: &App) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .text_color(cx.theme().foreground)
-        .child(
+fn code_cell(text: String, spans: Option<&[Span]>, scroll_x: f32, wrap: bool, cx: &App) -> Div {
+    let el = div().flex_1().min_w_0().text_color(cx.theme().foreground);
+    if wrap {
+        el.child(
+            div()
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .child(code_text(text, spans)),
+        )
+    } else {
+        el.overflow_hidden().child(
             div()
                 .ml(px(-scroll_x))
                 .whitespace_nowrap()
                 .child(code_text(text, spans)),
         )
+    }
 }
 
 fn line_number(line: &DiffLine, old_side: bool) -> Option<u32> {
@@ -344,19 +351,34 @@ fn unified_line_row(
     let line = left_line.or(right_line);
     if is_meta(line) {
         // Meta lines span the whole row, unnumbered, like the browser.
-        let mut el = div().w_full().min_w_0().h(px(LINE_HEIGHT)).px_3();
+        let mut el = div().w_full().min_w_0().px_3();
+        el = if view.wrap {
+            el.min_h(px(LINE_HEIGHT))
+        } else {
+            el.h(px(LINE_HEIGHT))
+        };
         el = el
             .line_height(px(LINE_HEIGHT))
             .bg(theme.muted.opacity(0.35));
         let text = line.map(|line| line.text.clone()).unwrap_or_default();
-        return el.child(meta_text(text)).into_any_element();
+        return el.child(meta_text(text, view.wrap)).into_any_element();
     }
     let (bg, marker, marker_color) = line_style(line.map(|line| line.kind), cx);
     let selected = unified_selected(view, diff, file, hunk, left, right);
     let bg = if selected { theme.selection } else { bg };
     let selector = format!("diff-row-{}", view.row_ix);
-    let mut el = div().id(selector.clone()).flex().items_center();
-    el = el.gap_1().w_full().min_w_0().h(px(LINE_HEIGHT)).px_3();
+    let mut el = div().id(selector.clone()).flex();
+    el = if view.wrap {
+        el.items_start()
+    } else {
+        el.items_center()
+    };
+    el = el.gap_1().w_full().min_w_0().px_3();
+    el = if view.wrap {
+        el.min_h(px(LINE_HEIGHT))
+    } else {
+        el.h(px(LINE_HEIGHT))
+    };
     el = el.line_height(px(LINE_HEIGHT)).bg(bg);
     el = el
         .text_size(px(FONT_SIZE))
@@ -382,7 +404,7 @@ fn unified_line_row(
         };
         index.and_then(|i| h.get(file, hunk, side, i))
     });
-    let code = code_cell(text, spans, view.scroll_x, cx);
+    let code = code_cell(text, spans, view.scroll_x, view.wrap, cx);
     el = wire_select(el, position, view.select, selector);
     el.child(code).into_any_element()
 }
@@ -407,7 +429,12 @@ fn split_line_row(
         .and_then(|h| right.and_then(|i| h.get(file, hunk, Side::New, i)));
     if is_meta(left_line.or(right_line)) {
         // Meta lines span both split columns once, unnumbered, not twice.
-        let mut el = div().w_full().min_w_0().h(px(LINE_HEIGHT)).px_3();
+        let mut el = div().w_full().min_w_0().px_3();
+        el = if view.wrap {
+            el.min_h(px(LINE_HEIGHT))
+        } else {
+            el.h(px(LINE_HEIGHT))
+        };
         el = el
             .line_height(px(LINE_HEIGHT))
             .bg(theme.muted.opacity(0.35));
@@ -415,14 +442,24 @@ fn split_line_row(
             .or(right_line)
             .map(|l| l.text.clone())
             .unwrap_or_default();
-        return el.child(meta_text(text)).into_any_element();
+        return el.child(meta_text(text, view.wrap)).into_any_element();
     }
     let old_position = side_position(diff, file, hunk, left, AnchorSide::Old);
     let new_position = side_position(diff, file, hunk, right, AnchorSide::New);
     let old_selected = is_selected(view.selection, old_position);
     let new_selected = is_selected(view.selection, new_position);
-    let mut el = div().flex().items_center();
-    el = el.w_full().min_w_0().h(px(LINE_HEIGHT));
+    let mut el = div().flex();
+    el = if view.wrap {
+        el.items_stretch()
+    } else {
+        el.items_center()
+    };
+    el = el.w_full().min_w_0();
+    el = if view.wrap {
+        el.min_h(px(LINE_HEIGHT))
+    } else {
+        el.h(px(LINE_HEIGHT))
+    };
     el = el.line_height(px(LINE_HEIGHT)).text_size(px(FONT_SIZE));
     el = el.font_family(theme.mono_font_family.clone());
     el = el.child(split_cell(
@@ -432,6 +469,7 @@ fn split_line_row(
             divider: true,
             spans: left_spans,
             scroll_x: view.scroll_x,
+            wrap: view.wrap,
             selected: old_selected,
             position: old_position,
             select: view.select,
@@ -447,6 +485,7 @@ fn split_line_row(
             divider: false,
             spans: right_spans,
             scroll_x: view.scroll_x,
+            wrap: view.wrap,
             selected: new_selected,
             position: new_position,
             select: view.select,
@@ -463,6 +502,7 @@ struct SplitCell<'a> {
     old_side: bool,
     divider: bool,
     scroll_x: f32,
+    wrap: bool,
     spans: Option<&'a [Span]>,
     selected: bool,
     position: Option<Position>,
@@ -478,6 +518,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         old_side,
         divider,
         scroll_x,
+        wrap,
         spans,
         selected,
         position,
@@ -497,8 +538,18 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     let side = if old_side { "old" } else { "new" };
     let selector = format!("diff-row-{row_ix}-{side}");
     let add_selector = format!("diff-add-{row_ix}-{side}");
-    let mut el = div().id(selector.clone()).flex().items_center();
-    el = el.flex_1().min_w_0().h(px(LINE_HEIGHT)).gap_1().px_3();
+    let mut el = div().id(selector.clone()).flex();
+    el = if wrap {
+        el.items_start()
+    } else {
+        el.items_center()
+    };
+    el = el.flex_1().min_w_0().gap_1().px_3();
+    el = if wrap {
+        el.min_h(px(LINE_HEIGHT))
+    } else {
+        el.h(px(LINE_HEIGHT))
+    };
     el = el.bg(bg);
     if divider {
         el = el.border_r_1().border_color(theme.border);
@@ -506,7 +557,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     if let Some(line) = line {
         let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
         let sign = sign.text_color(marker_color);
-        let code = code_cell(line.text.clone(), spans, scroll_x, cx);
+        let code = code_cell(line.text.clone(), spans, scroll_x, wrap, cx);
         el = el.child(gutter(number, cx));
         el = el.child(action_slot(position, comment, add_selector, cx));
         el = el.child(sign.child(marker.to_string()));
@@ -515,14 +566,14 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     wire_select(el, position, select, selector).into_any_element()
 }
 
-fn meta_text(text: String) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .truncate()
-        .italic()
-        .child(text)
-        .into_any_element()
+fn meta_text(text: String, wrap: bool) -> AnyElement {
+    let el = div().flex_1().min_w_0().italic();
+    let el = if wrap {
+        el.whitespace_normal()
+    } else {
+        el.truncate()
+    };
+    el.child(text).into_any_element()
 }
 
 #[cfg(test)]
@@ -644,6 +695,7 @@ mod tests {
             .unwrap();
         let view = RowView {
             split: false,
+            wrap: false,
             row_ix: 0,
             scroll_x: 0.,
             highlights: None,
