@@ -1,0 +1,104 @@
+{
+  "name": "draft-anchor-fields",
+  "description": "Unknown anchor fields survive create and list unchanged.",
+  "steps": [
+    {
+      "name": "create-draft-with-extra-fields",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "change",
+          "body": "Keep the extra anchor context.",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "$REVISION",
+            "originalText": "  return `Hello, ${name.trim()}.`;",
+            "worktree": "$REPO",
+            "column": 2
+          }
+        }
+      },
+      "capture": {
+        "NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "change",
+            "body": "Keep the extra anchor context.",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "$REVISION",
+              "originalText": "  return `Hello, ${name.trim()}.`;",
+              "worktree": "$REPO",
+              "column": 2
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "list-drafts",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "change",
+              "body": "Keep the extra anchor context.",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "newLine": 2,
+                "side": "new",
+                "revision": "$REVISION",
+                "originalText": "  return `Hello, ${name.trim()}.`;",
+                "worktree": "$REPO",
+                "column": 2
+              },
+              "sessionId": null,
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
