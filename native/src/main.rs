@@ -6,7 +6,7 @@ use diff_tool_native::{
     api::Connection,
     paint,
     rows::{self, Row},
-    wire::{BootstrapResponse, DiffResponse},
+    wire::{BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus},
 };
 
 use gpui::{
@@ -49,9 +49,16 @@ struct Review {
     link: Entity<InputState>,
     phase: Phase,
     loaded: Option<Loaded>,
+    connection: Option<Connection>,
     split: bool,
     generation: u64,
     load_task: Option<Task<()>>,
+    switching: bool,
+    switch_error: Option<String>,
+    ref_input: Entity<InputState>,
+    ref_results: Vec<RefSuggestion>,
+    ref_searching: bool,
+    ref_generation: u64,
 }
 
 struct BenchState {
@@ -72,6 +79,18 @@ impl Review {
             }
         })
         .detach();
+        let ref_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Branch, tag or commit…"));
+        cx.subscribe_in(
+            &ref_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.search_refs(window, cx);
+                }
+            },
+        )
+        .detach();
         if bench.is_none() {
             link.focus_handle(cx).focus(window, cx);
         }
@@ -80,9 +99,16 @@ impl Review {
             link,
             phase: Phase::Link,
             loaded: None,
+            connection: None,
             split: false,
             generation: 0,
             load_task: None,
+            switching: false,
+            switch_error: None,
+            ref_input,
+            ref_results: Vec::new(),
+            ref_searching: false,
+            ref_generation: 0,
         }
     }
 
@@ -100,9 +126,10 @@ impl Review {
                 .background_executor()
                 .spawn(async move {
                     let connection = Connection::parse(&text)?;
+                    let stored = connection.clone();
                     let (bootstrap, diff) = connection.load()?;
                     let indexed = rows::index(&diff, false);
-                    Ok::<_, String>((bootstrap, diff, indexed))
+                    Ok::<_, String>((stored, bootstrap, diff, indexed))
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
@@ -110,7 +137,8 @@ impl Review {
                     return; // Superseded by a newer connect or a disconnect.
                 }
                 match result {
-                    Ok((bootstrap, diff, indexed)) => {
+                    Ok((stored, bootstrap, diff, indexed)) => {
+                        view.connection = Some(stored);
                         let count = indexed.len();
                         let files = diff.files.len();
                         view.loaded = Some(Loaded {
@@ -131,10 +159,105 @@ impl Review {
         }));
     }
 
+    fn switch_to(
+        &mut self,
+        source: DiffSource,
+        target: Option<String>,
+        base: Option<String>,
+        turn_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        if self.switching {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.switching = true;
+        self.switch_error = None;
+        let split = self.split;
+        cx.notify();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff = connection.load_diff(
+                        source,
+                        target.as_deref(),
+                        base.as_deref(),
+                        turn_id.as_deref(),
+                    )?;
+                    let indexed = rows::index(&diff, split);
+                    Ok::<_, String>((diff, indexed))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.switching = false;
+                match result {
+                    Ok((diff, indexed)) => {
+                        if let Some(loaded) = &mut view.loaded {
+                            let count = indexed.len();
+                            let files = diff.files.len();
+                            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
+                            loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
+                            loaded.selected_file = 0;
+                            loaded.rows = Rc::new(indexed);
+                            loaded.diff = Rc::new(diff);
+                        }
+                    }
+                    Err(message) => view.switch_error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn search_refs(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        let query = self.ref_input.read(cx).value().trim().to_string();
+        self.ref_generation += 1;
+        let generation = self.ref_generation;
+        self.ref_searching = true;
+        cx.notify();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.refs(&query) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.ref_generation != generation {
+                    return;
+                }
+                view.ref_searching = false;
+                match result {
+                    Ok(found) => {
+                        view.ref_results = found.refs.into_iter().take(8).collect();
+                    }
+                    Err(message) => {
+                        view.ref_results.clear();
+                        view.switch_error = Some(message);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
     fn disconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.generation += 1;
         self.load_task = None;
         self.loaded = None;
+        self.connection = None;
+        self.switching = false;
+        self.switch_error = None;
+        self.ref_results.clear();
         self.phase = Phase::Link;
         let link = self.link.clone();
         link.update(cx, |state, cx| state.set_value("", window, cx));
@@ -295,6 +418,116 @@ impl Review {
                 },
             )));
 
+        let mut source_bar = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("src-worktree")
+                            .label("Worktree")
+                            .disabled(self.switching)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.switch_to(DiffSource::Worktree, None, None, None, cx);
+                            })),
+                    )
+                    .child(div().w(px(260.)).child(
+                        Input::new(&self.ref_input).aria_label("Search branches and commits"),
+                    ))
+                    .children(
+                        [
+                            self.switching.then_some("Loading…"),
+                            (!self.switching && self.ref_searching).then_some("Searching…"),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .map(|text| {
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(text)
+                        }),
+                    ),
+            );
+        if !self.ref_results.is_empty() {
+            let mut chips = div().flex().flex_wrap().gap_1();
+            for (ix, suggestion) in self.ref_results.iter().enumerate() {
+                let suggestion = suggestion.clone();
+                let kind = match suggestion.kind {
+                    RefKind::Branch => "branch",
+                    RefKind::Tag => "tag",
+                    RefKind::Commit => "commit",
+                };
+                chips = chips.child(
+                    Button::new(format!("ref-chip-{ix}"))
+                        .label(format!("{} · {kind}", suggestion.name))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.ref_results.clear();
+                            let source = if suggestion.kind == RefKind::Commit {
+                                DiffSource::Commit
+                            } else {
+                                DiffSource::Branch
+                            };
+                            this.switch_to(source, Some(suggestion.name.clone()), None, None, cx);
+                        })),
+                );
+            }
+            source_bar = source_bar.child(chips);
+        }
+        if !loaded.bootstrap.turns.is_empty() {
+            let mut row = div().flex().flex_wrap().items_center().gap_1();
+            row = row.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Turns:"),
+            );
+            for turn in &loaded.bootstrap.turns {
+                let label = turn_label(turn);
+                if turn.status == TurnStatus::Ready {
+                    let turn_id = turn.id.clone();
+                    row = row.child(
+                        Button::new(format!("turn-{turn_id}"))
+                            .label(label)
+                            .disabled(self.switching)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.switch_to(
+                                    DiffSource::Turn,
+                                    None,
+                                    None,
+                                    Some(turn_id.clone()),
+                                    cx,
+                                );
+                            })),
+                    );
+                } else {
+                    row = row.child(
+                        div()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{label} (capturing)")),
+                    );
+                }
+            }
+            source_bar = source_bar.child(row);
+        }
+        if let Some(message) = &self.switch_error {
+            source_bar = source_bar.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(message.clone()),
+            );
+        }
+
         let main = if diff.files.is_empty() {
             div()
                 .flex_1()
@@ -361,7 +594,20 @@ impl Review {
                             })),
                     ),
             )
+            .child(source_bar)
             .child(div().flex().flex_1().min_h_0().child(rail).child(main))
+    }
+}
+
+fn turn_label(turn: &Turn) -> String {
+    if let Some(label) = &turn.label {
+        return label.clone();
+    }
+    let started = &turn.started_at;
+    if started.len() >= 16 {
+        started[5..16].replace('T', " ")
+    } else {
+        started.clone()
     }
 }
 
@@ -581,10 +827,15 @@ mod tests {
     use std::io::{Read, Write};
 
     fn fake_service() -> String {
+        fn diff(source: &str) -> String {
+            format!(
+                r#"{{"id":"d1","revision":"r1","source":"{source}","label":"L","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}}]}}],"summary":{{"files":1,"additions":1,"deletions":1}}}}"#
+            )
+        }
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..20 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
@@ -592,9 +843,16 @@ mod tests {
                 let _ = stream.read(&mut buf);
                 let request = String::from_utf8_lossy(&buf);
                 let body = if request.contains("/api/bootstrap") {
-                    r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[],"sessions":[],"herdrAvailable":false}"#
+                    r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#.to_string()
+                } else if request.contains("/api/refs") {
+                    r#"{"refs":[{"name":"feature/x","kind":"branch","detail":"local branch"}]}"#
+                        .to_string()
+                } else if request.contains("source=turn") {
+                    diff("turn")
+                } else if request.contains("source=commit") {
+                    diff("commit")
                 } else {
-                    r#"{"id":"d1","revision":"r1","source":"worktree","label":"Worktree","base":"HEAD","target":"worktree","files":[{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{"type":"delete","text":"old","oldLine":1,"newLine":null},{"type":"add","text":"new","oldLine":null,"newLine":1}]}]}],"summary":{"files":1,"additions":1,"deletions":1}}"#
+                    diff("worktree")
                 };
                 let _ = write!(
                     stream,
@@ -668,6 +926,69 @@ mod tests {
                 matches!(view.phase, Phase::Failed(_)),
                 "phase: {:?}",
                 view.phase
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn searches_refs_and_switches_turn_then_worktree(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = fake_service();
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        let link = cx.update(|_, cx| view.read(cx).link.clone());
+        cx.update(|window, cx| {
+            link.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
+            link.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).phase, Phase::Loaded));
+
+        let ref_input = cx.update(|_, cx| view.read(cx).ref_input.clone());
+        cx.update(|window, cx| {
+            ref_input.update(cx, |state, cx| state.set_value("feat", window, cx));
+            view.update(cx, |view, cx| view.search_refs(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.ref_results.len(), 1);
+            assert_eq!(view.ref_results[0].name, "feature/x");
+            assert_eq!(view.ref_results[0].kind, RefKind::Branch);
+            assert!(!view.ref_searching);
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Turn, None, None, Some("turn-1".into()), cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            assert_eq!(view.loaded.as_ref().unwrap().diff.source, DiffSource::Turn);
+        });
+
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.switch_to(DiffSource::Worktree, None, None, None, cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(
+                view.loaded.as_ref().unwrap().diff.source,
+                DiffSource::Worktree
             );
         });
     }
