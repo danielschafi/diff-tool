@@ -790,12 +790,21 @@ mod tests {
         let pi = "pi:0123456789abcdef0123456789abcdef";
         let other = "pi:ffffffffffffffffffffffffffffffff";
         let server = FakeServer::start(vec![json_response(200, &bootstrap(vec![], vec![]))]);
+        // A connection closed before sending headers must not consume the bootstrap response.
+        let address = server
+            .url
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        drop(std::net::TcpStream::connect(address).unwrap());
         let link = format!(
             "{}?session={pi}&source=worktree#review=deadbeef",
             server.url
         );
         let connection = Connection::parse(&link).expect("link parses");
-        assert!(connection.load().is_err());
+        assert_eq!(
+            connection.load().unwrap_err(),
+            "This Pi session is unavailable; reopen the link from Pi"
+        );
         let requests = server.finish();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].target, "/api/bootstrap");
@@ -1240,7 +1249,7 @@ mod tests {
             let handle = thread::spawn(move || {
                 let mut queue: VecDeque<FakeResponse> = responses.into();
                 let deadline = Instant::now() + Duration::from_secs(5);
-                while !queue.is_empty() && Instant::now() < deadline {
+                'accept: while !queue.is_empty() && Instant::now() < deadline {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
                             stream
@@ -1251,7 +1260,7 @@ mod tests {
                             loop {
                                 let read = stream.read(&mut chunk).unwrap_or(0);
                                 if read == 0 {
-                                    break;
+                                    continue 'accept;
                                 }
                                 raw.extend_from_slice(&chunk[..read]);
                                 if raw.windows(4).any(|window| window == b"\r\n\r\n") {
