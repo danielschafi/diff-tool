@@ -6,13 +6,25 @@ Open a review, find the changed line, ask about it, and read the answer without 
 
 ## What ships when
 
-1. **Read-only preview:** a macOS GPUI app opens an existing local review. No agent or native database required.
+1. **Read-only preview:** the GPUI app on macOS and Windows opens an existing local review. No agent or native database required.
 2. **Daily use:** the app handles drafts, live refresh, delivery and SSH-forwarded reviews through the existing Node service.
 3. **Rust distribution:** a Rust service and CLI run without Node for standalone use. Keep the browser build for remote and unsupported desktops. Keep Pi's host extension in TypeScript.
 
-These are proposed release boundaries. Approve each independently. Keep the current CLI and browser as defaults until the last gate. Never require a native window on the repository host. Defer Windows and Linux desktop releases, PR review sources, an editor and new agent capabilities. Linux service support stays in scope.
+These are proposed release boundaries. Approve each independently. Keep the current CLI and browser as defaults until the last gate. Never require a native window on the repository host. Treat macOS and Windows as equal desktop targets from the first prototype. Run each stage gate on both. Defer the Linux desktop release, PR review sources, an editor and new agent capabilities. Linux service support stays in scope.
 
 Use [current setup](README.md), [remote and release flows](ADVANCED.md), and the actual code as the compatibility baseline. [Product goals](PRODUCT_SPEC.md) include future features. Do not silently turn those into parity requirements. Recheck `main` before each milestone, especially changes to highlighting and agent setup.
+
+## What should feel good
+
+Before A1, sketch the review flow on macOS and Windows. Use these rules to judge each design, not just the finished app.
+
+- **Make the next action obvious.** At a glance, I should know what changed, where I am and who will receive feedback. Give the current task one prominent action. Keep secondary actions nearby but quieter.
+- **Keep the page still.** Reserve space for line actions and status icons. Hover must not move text. When an answer arrives above me, the line I am reading stays under my eyes.
+- **Respond before the work finishes.** Show a pressed state or selection on the next frame. Keep scrolling and typing available while data loads. Only show “Saved” or “Sent” after confirmation.
+- **Make mistakes cheap.** Let me back out of a picker or composer with Escape. Restore focus to the control I came from. Keep my text. Put failures and a safe next step beside the affected item.
+- **Feel native, not identical.** Use each system’s window controls, menus, text editing and scrolling behavior. Show ⌘F on Mac and Ctrl+F on Windows. Test a trackpad and a wheel mouse. Keep labels and buttons sharp and usable when moving between displays.
+
+**Quick UX check:** Ask someone unfamiliar with the app to find a change, draft a question, switch files and return. Give no hints. Can they find their draft, name its recipient and tell whether it was sent? Repeat with only the keyboard. Record each hesitation or lost place and retest after fixes.
 
 ## The window
 
@@ -30,7 +42,7 @@ Files  3/12   ⌕  │ src/parser.rs                         −2  +4    ✓
 Previous change    Next change                          Batch (2)  ↑
 ```
 
-- Give code the space. Start with a 224 px collapsible file rail, a 40 px toolbar and a 20 px code line. Hide the empty batch tray.
+- Give code the space. Start with a 224 px collapsible file rail, a 40 px toolbar and a 20 px code line. Use logical pixels and let rows grow with text size. Hide the empty batch tray.
 - Use system UI type, aligned monospace gutters, quiet separators and one focus accent. Use light and dark system palettes. Reserve diff tints for changed spans and rows. Keep `+` and `−` visible without color.
 - At 1280 × 800, keep the selection and composer visible together. Scroll long lines inside the code pane. Collapse the rail before clipping controls. Start unified. Keep split panes vertically aligned across insertions and cards.
 - Show the line action on hover **and** keyboard focus. Escape returns focus to the line without dropping text. Keep one inline composer. Show answers beneath questions. Never slide a chat panel over code.
@@ -58,8 +70,8 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 
 - [ ] A1 **Record the browser baseline.** Use a disposable Git repo and fake sessions. Create repeatable generators for both performance fixtures below. Record the commands, browser measurements, screenshots and keyboard steps for the demo. Reopen a saved draft and match its line.
 - [ ] A2 **Freeze the wire examples.** Capture sanitized requests, responses and errors from `client/src/api.ts`, `shared/types.ts` and `server/index.ts`. Include Pi access denial and copy-only sends. Replay against Node without real credentials.
-- [ ] A3 **Prove GPUI builds.** Pin a tested GPUI revision, Rust toolchain and lockfile. Check licenses, macOS prerequisites and clean CI builds. Open a release window on a second Mac.
-- [ ] A4 **Prove text input.** Test a multiline field with composition, emoji, paste, undo, selection and keyboard focus. Verify VoiceOver can identify the field and actions. Compare a maintained GPUI text field with a minimal custom input handler. If neither passes, stop the port and keep the browser.
+- [ ] A3 **Prove GPUI builds.** Pin a tested GPUI revision, Rust toolchain and lockfile. Check licenses and document prerequisites for both platforms. Build in clean macOS and Windows CI jobs. Open each release build on a second machine running its target OS.
+- [ ] A4 **Prove text input.** Test a multiline field with composition, emoji, paste, undo, selection and keyboard focus. Verify VoiceOver on macOS and Narrator on Windows can identify the field and actions. Compare a maintained GPUI text field with a minimal custom input handler. If neither passes, stop the port and keep the browser.
 - [ ] A5 **Prove scrolling.** Replay A1's large fixture without HTTP. Insert full answers above the viewport. Resize, scroll and switch layouts. Measure frame times and verify the top line stays fixed.
 
 **Gate:** publish evidence and the dependency choice. Resolve input, accessibility or scrolling failures before building the real window.
@@ -77,7 +89,7 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 - [ ] B9 **Polish code.** Match `client/src/syntax.test.ts` with cached syntax spans. Fall back to plain text on long lines. Verify byte-exact copy for valid UTF-8. Defer word changes and whitespace controls.
 - [ ] B10 **Measure the real app.** Cap revision caches by bytes. Switch connections and verify eviction. Run A1's commands against Node and GPUI. Publish browser and native results side by side.
 
-**Gate:** review a real repository with no agent using keyboard and pointer. Compare both palettes at laptop size and high DPI. Run the performance checks below.
+**Gate:** review a real repository with no agent using keyboard and pointer. Compare both palettes at laptop size, on Retina and at 125% and 150% Windows scaling. Run the performance checks below.
 
 ### C · Keep review context
 
@@ -87,7 +99,7 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 - [ ] C4 **Move markers.** Match same-side text at the old line, then nearest matching text, then nearest suitable line. Retain original context in history for removed files. Test duplicates, renames and deletion.
 - [ ] C5 **Show answers.** Route answers and replies by note ID. Insert a full answer beneath an earlier question above the viewport. Verify out-of-order replies neither steal focus nor shift the selected line.
 
-**Gate:** edit a file during composition. Save, reconnect and reopen. Recover the original selection and one saved note, not two.
+**Gate:** run the quick UX check on both platforms. Edit a file during composition. Save, reconnect and reopen. Recover the original selection and one saved note, not two.
 
 ### D · Deliver feedback
 
@@ -100,7 +112,7 @@ Take one numbered card per PR, in order within each stage. Start each stage only
 - [ ] D5 **Exercise Herdr.** Pin the terminal ID. Extend `integrations/herdr/client.test.ts` for busy, idle race and missing terminal. Add queue and cancellation tests for `server/herdr.ts`. Verify once with real `hc` before enabling direct send.
 - [ ] D6 **Launch and reconnect.** Add an opt-in native launcher beside `bin/launch.ts`. Hand off credentials privately, not through process arguments. Preserve browser fallback. Drop an SSH tunnel and reconnect to the same verified review.
 
-**Gate:** complete the demo with Pi, Herdr and copy mode. Test an SSH-hosted repo without a display. Keep unavailable connectors disabled. Publish an opt-in signed and notarized Mac build with install and rollback steps.
+**Gate:** complete the demo with Pi, Herdr and copy mode. Test an SSH-hosted repo without a display. Keep unavailable connectors disabled. Publish opt-in builds: signed and notarized on macOS, signed on Windows. Verify install, launch, update and rollback on both.
 
 ### E · Replace the service behind the same API
 
@@ -124,7 +136,7 @@ Use separate temporary repos and database copies for Node and Rust comparisons. 
 
 ## Performance checks
 
-Proposed targets, not measurements. Use a release build on a documented 16 GB Apple silicon laptop at 60 Hz. Record OS, Git, display scale, toolchain and service version. Use the same machine and inputs for both clients.
+Proposed targets, not measurements. Test release builds on a 16 GB Apple silicon Mac and a 16 GB Windows laptop at 60 Hz. Record hardware and results separately. Both must meet the targets. Record OS, Git, display scale, toolchain and service version. Use the same machine and inputs for both clients.
 
 | Fixture | Measure | Target |
 | --- | --- | --- |
