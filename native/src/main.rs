@@ -1,4 +1,6 @@
 mod composer;
+#[path = "delivery/preview.rs"]
+mod delivery;
 mod keys;
 #[cfg(test)]
 mod screenshots;
@@ -246,6 +248,7 @@ struct Review {
     notes_generation: u64,
     notes_task: Option<Task<()>>,
     notes_error: Option<String>,
+    delivery: Option<delivery::Tray>,
     notes_notice: Option<String>,
     note_action_busy: Option<String>,
     draft_model: DraftModel,
@@ -508,6 +511,7 @@ impl Review {
             notes_generation: 0,
             notes_task: None,
             notes_error: None,
+            delivery: None,
             notes_notice: None,
             note_action_busy: None,
             draft_model: DraftModel::default(),
@@ -535,6 +539,10 @@ impl Review {
             return;
         }
         let text = self.link.read(cx).value().trim().to_string();
+        self.connect_link(text, window, cx);
+    }
+
+    fn connect_link(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.connection_id += 1;
         self.generation += 1;
         let generation = self.generation;
@@ -1667,6 +1675,7 @@ impl Review {
         self.notes_task = None;
         self.notes.clear();
         self.notes_error = None;
+        self.delivery = None;
         self.notes_notice = None;
         self.note_action_busy = None;
         self.composer = None;
@@ -3293,6 +3302,8 @@ impl Review {
                                 .child(
                                     Button::new(format!("rev-{file_ix}"))
                                         .small()
+                                        .flex_none()
+                                        .min_w(px(64.))
                                         .label(if is_reviewed {
                                             "✓".to_string()
                                         } else {
@@ -3508,6 +3519,11 @@ impl Review {
         };
         // Bottom navigation bar: one quiet row that keeps the mode label
         // and the step actions visible on a laptop window.
+        let drafts = self
+            .notes
+            .iter()
+            .filter(|n| n.status == NoteStatus::Draft)
+            .count();
         let nav_bar = div()
             .flex_none()
             .flex()
@@ -3525,6 +3541,19 @@ impl Review {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child(mode_label),
+            )
+            .child(
+                Button::new("batch")
+                    .small()
+                    .label(format!("Batch ({drafts})"))
+                    .disabled(
+                        drafts == 0
+                            || self.note_action_busy.is_some()
+                            || self.composer.is_some()
+                            || self.switching,
+                    )
+                    .debug_selector(|| "batch".into())
+                    .on_click(cx.listener(|view, _, _, cx| view.open_delivery(cx))),
             )
             .child(
                 Button::new("copy-selection")
@@ -4583,6 +4612,9 @@ impl Render for Review {
             return bench.render(cx).into_any_element();
         }
         if self.phase == Phase::Loaded && self.loaded.is_some() {
+            if let Some(tray) = &self.delivery {
+                return tray.render(cx).into_any_element();
+            }
             // Focus newly opened composer, or return keyboard focus to the diff.
             if self.pending_focus_composer {
                 self.pending_focus_composer = false;
@@ -4740,6 +4772,20 @@ impl Probe {
 
 fn main() -> std::io::Result<()> {
     let mut args = std::env::args_os().skip(1).peekable();
+    let handoff = if args
+        .next_if_eq(std::ffi::OsStr::new("--review-stdin"))
+        .is_some()
+    {
+        use std::io::Read;
+        let mut link = String::new();
+        std::io::stdin().take(65537).read_to_string(&mut link)?;
+        if link.len() > 65536 || args.peek().is_some() {
+            return Err(std::io::Error::other("Invalid review handoff"));
+        }
+        Some(link)
+    } else {
+        None
+    };
     let benchmark = args
         .next_if_eq(std::ffi::OsStr::new("--benchmark"))
         .is_some();
@@ -4789,7 +4835,13 @@ fn main() -> std::io::Result<()> {
                 } else {
                     None
                 };
-                cx.new(|cx| Review::new(window, cx, bench))
+                cx.new(|cx| {
+                    let mut review = Review::new(window, cx, bench);
+                    if let Some(link) = handoff {
+                        review.connect_link(link, window, cx);
+                    }
+                    review
+                })
             })
             .detach_and_log_err(cx);
             cx.activate(true);
@@ -7801,6 +7853,8 @@ mod tests {
     #[derive(Default)]
     struct MockNotesState {
         notes: Vec<Note>,
+        sends: Vec<serde_json::Value>,
+        stale_once: bool,
         created_requests: Vec<serde_json::Value>,
         fail_next_post: Option<(u16, String)>,
         drop_next_post: bool,
@@ -7912,6 +7966,37 @@ mod tests {
                         })
                         .unwrap(),
                     )
+                } else if path == "/api/notes/preview" {
+                    let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+                    let ids = body["ids"].as_array().unwrap();
+                    let guard = shared.lock().unwrap();
+                    let notes: Vec<_> = guard
+                        .notes
+                        .iter()
+                        .filter(|n| ids.contains(&serde_json::json!(n.id)))
+                        .collect();
+                    let versions: std::collections::BTreeMap<_, _> =
+                        notes.iter().map(|n| (&n.id, &n.updated_at)).collect();
+                    (200, "OK", serde_json::json!({"notes": notes, "versions": versions, "sessionId":"pi:a", "canSend":true,"destination":"pi", "payload":format!("  code β\n{}\n", notes[0].body)}).to_string())
+                } else if path == "/api/notes/send-batch" || path.ends_with("/send") {
+                    let mut guard = shared.lock().unwrap();
+                    guard
+                        .sends
+                        .push(serde_json::from_slice(&body_bytes).unwrap());
+                    if guard.stale_once {
+                        guard.stale_once = false;
+                        guard.notes[0].body = "changed".into();
+                        (409, "Conflict", r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into())
+                    } else if path.ends_with("/send") {
+                        guard.notes[0].status = NoteStatus::Sent;
+                        drop(stream);
+                        continue;
+                    } else {
+                        guard.notes[0].status = NoteStatus::Answered;
+                        guard.notes[0].answer = Some("first".into());
+                        guard.notes[1].status = NoteStatus::Error;
+                        (200, "OK", serde_json::json!({"notes":[guard.notes[1],guard.notes[0]],"delivered":false,"error":"partial", "payload":"batch"}).to_string())
+                    }
                 } else if path == "/api/notes" && method == "POST" {
                     let mut guard = shared.lock().unwrap();
                     if guard.drop_next_post {
@@ -8118,6 +8203,75 @@ mod tests {
             assert!(r.diff_focus.is_focused(window));
         });
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn delivery_refreshes_then_reconciles_by_id_without_retry(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let drafts = ["a", "b", "excluded"].map(|id| serde_json::from_value(serde_json::json!({
+            "id":id,"reviewId":"d-Worktree","mode":"ask","body":id,"anchor":{"path":"a.ts","newLine":2},
+            "sessionId":if id == "excluded" {"pi:b"} else {"pi:a"},"status":"draft","createdAt":"t","updatedAt":"v"
+        })).unwrap());
+        let (url, state) = notes_service(vec![], drafts.into());
+        state.lock().unwrap().stale_once = true;
+        let path = std::env::temp_dir().join(format!("diff-delivery-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "batch");
+        click(cx, "delivery-preview");
+        assert!(cx.debug_bounds("delivery-send").is_none());
+        click(cx, "delivery-copy");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "  code β\na\n"
+            )
+        });
+        click(cx, "delivery-close");
+        click(cx, "batch");
+        click(cx, "include-2");
+        click(cx, "delivery-preview");
+        click(cx, "delivery-send");
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        click(cx, "delivery-send");
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.sends.len(), 2);
+            assert_eq!(guard.sends[1]["ids"], serde_json::json!(["a", "b"]));
+            assert_eq!(guard.sends[1]["expectedPayload"], "  code β\nchanged\n");
+        }
+        cx.update(|_, cx| {
+            let notes = &view.read(cx).notes;
+            assert_eq!(notes[0].answer.as_deref(), Some("first"));
+            assert_eq!(notes[1].status, NoteStatus::Error);
+            assert_eq!(notes[2].status, NoteStatus::Draft);
+        });
+        click(cx, "delivery-close");
+        {
+            let mut guard = state.lock().unwrap();
+            guard.notes[0].status = NoteStatus::Draft;
+            guard.notes[0].answer = None;
+        }
+        cx.update(|_, cx| view.update(cx, |v, cx| v.reload_notes_and_reconcile(cx)));
+        cx.run_until_parked();
+        click(cx, "batch");
+        click(cx, "include-1");
+        click(cx, "delivery-preview");
+        click(cx, "delivery-send");
+        assert_eq!(state.lock().unwrap().sends.len(), 3);
+        cx.update(|_, cx| assert_eq!(view.read(cx).notes[0].status, NoteStatus::Sent));
+        let _ = std::fs::remove_file(path);
     }
 
     #[gpui::test]

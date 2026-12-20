@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -9,6 +9,30 @@ import { promisify } from 'node:util';
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/diff-tool.ts', import.meta.url));
+
+test('native opt-in sends the private review only through stdin', { skip: process.platform === 'win32' }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'diff-tool-native-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const executable = join(dir, 'fake-native');
+  const output = join(dir, 'received');
+  await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > "$OUTPUT"\ncat >> "$OUTPUT"\n`, { mode: 0o700 });
+  const launcher = new URL('../bin/launch.ts', import.meta.url).href;
+  const script = `import {openBrowser} from ${JSON.stringify(launcher)}; openBrowser(new URL('http://127.0.0.1:3000/?session=pi:a#review=' + 'private'));`;
+  const env = { PATH: process.env.PATH, DIFF_TOOL_NATIVE_BIN: executable, OUTPUT: output };
+  const invoke = (bin: string) => run(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    env: { ...env, DIFF_TOOL_NATIVE_BIN: bin },
+  });
+  const result = await invoke(executable);
+  assert.equal(result.stdout + result.stderr, '');
+  for (let i = 0; i < 50; i++) {
+    if ((await readFile(output, 'utf8').catch(() => '')).endsWith('private')) break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(await readFile(output, 'utf8'), '--review-stdin\nhttp://127.0.0.1:3000/?session=pi:a#review=private');
+  const missing = await invoke(join(dir, 'missing'));
+  assert.match(missing.stderr, /Native app unavailable/);
+  assert.doesNotMatch(missing.stdout + missing.stderr, /private/);
+});
 
 test('launcher isolates worktrees, reuses concurrent launches and routes agent hooks', async t => {
   const temp = await mkdtemp(join(tmpdir(), 'diff tool '));

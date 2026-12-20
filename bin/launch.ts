@@ -1,6 +1,6 @@
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { notifyDesktop } from './remote.ts';
@@ -77,6 +77,25 @@ export function openBrowser(url: URL) {
     return;
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP browser URL');
+  const native = process.env.DIFF_TOOL_NATIVE_BIN;
+  if (native && url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
+    const fallback = () => {
+      if (url.hash || url.searchParams.has('token') || url.username || url.password) {
+        console.error('Native app unavailable. Unset DIFF_TOOL_NATIVE_BIN and reopen the review in your browser.');
+      } else openSystemBrowser(url);
+    };
+    if (!isAbsolute(native) || !existsSync(native)) return fallback();
+    const app = spawn(native, ['--review-stdin'], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    app.once('error', fallback);
+    app.stdin.on('error', () => { /* The app may close before reading. */ });
+    app.stdin.end(url.href);
+    app.unref();
+    return;
+  }
+  openSystemBrowser(url);
+}
+
+function openSystemBrowser(url: URL) {
   let command: string;
   const args = [url.href];
   if (process.platform === 'win32') {
