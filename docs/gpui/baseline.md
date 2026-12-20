@@ -21,7 +21,9 @@ export BASELINE_BROWSER='/Applications/Google Chrome.app/Contents/MacOS/Google C
 Windows PowerShell example:
 
 ```powershell
-$env:BASELINE_BROWSER = 'C:\Program Files\Microsoft\Edge\Application\msedge.exe'
+$env:BASELINE_BROWSER = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+  ForEach-Object { Join-Path $_ 'Microsoft\Edge\Application\msedge.exe' } |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
 ```
 
 The runner starts a private browser profile and a temporary loopback service. It disables Herdr and uses synthetic files only. No feedback leaves the review. Find screenshots and `report.json` in the printed temporary directory. Remove that directory when finished.
@@ -52,7 +54,7 @@ macOS 27.3, Apple M6, 32 GiB, Node 26.13.1, Git 2.56.1, headless Brave (Chromium
 | Fixture | Fresh launches | First readable line | Draft after reload |
 | --- | ---: | --- | --- |
 | Small | 20 | 478 ms p95 (nearest rank) | Passed |
-| Large | 1 | 680 ms (single sample) | Passed |
+| Large | 2 separate smoke runs | 680 ms and 1,054 ms | Passed both times |
 
 Small samples in launch order, in milliseconds:
 
