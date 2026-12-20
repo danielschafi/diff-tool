@@ -1,8 +1,31 @@
 # Diff Tool
 
-Review Git changes in your browser. Select a line, ask a question or request a change. Your coding agent receives the feedback and answers under that line.
+Review Git changes in the native desktop app or your browser. Select a line, ask a question, or request a change. Your coding agent receives the feedback and answers under that line.
 
-Requires Node.js 24 and Git. Works with Pi, OpenAI Codex, Google Antigravity, and any other MCP agent.
+Requires Node.js 24 and Git (plus Rust via [rustup](https://rustup.rs/) for the native desktop app). Works with Pi, OpenAI Codex, Google Antigravity, and any other MCP agent.
+
+## Native desktop app
+
+From the Diff Tool checkout, build the native binary once:
+
+```sh
+cargo build --manifest-path native/Cargo.toml --release --locked
+```
+
+Set `DIFF_TOOL_NATIVE_BIN` to the absolute path of that binary so reviews open in the native app instead of the browser:
+
+- **macOS:** `export DIFF_TOOL_NATIVE_BIN="/path/to/diff-tool/native/target/release/diff-tool-native"`
+- **Windows:** `set DIFF_TOOL_NATIVE_BIN=C:\path\to\diff-tool\native\target\release\diff-tool-native.exe`
+
+Launch a review from any Git repository:
+
+```sh
+DIFF_TOOL_NATIVE_BIN="/path/to/diff-tool/native/target/release/diff-tool-native" node /path/to/diff-tool/bin/diff-tool.ts
+```
+
+Or run `./native/target/release/diff-tool-native` directly and paste a private review link. Unset `DIFF_TOOL_NATIVE_BIN` to open reviews in your browser instead.
+
+See [native/README.md](native/README.md) for macOS and Windows build prerequisites and development checks.
 
 ## Pi
 
@@ -34,11 +57,13 @@ One command: it registers Diff Tool with the Codex CLI. Start a new Codex sessio
 
 ## Antigravity
 
+From the same checkout, after `npm ci` and `npm run build` once:
+
 ```sh
 node bin/diff-tool.ts setup antigravity
 ```
 
-One command: it writes the MCP server into `~/.gemini/config/mcp_config.json`. Restart Antigravity, then work in a Git repository workspace. Review in the browser and paste the feedback into the chat.
+One command: it writes the MCP server into `~/.gemini/config/mcp_config.json`. Check registration with `agy mcp list`. Restart Antigravity, then work in a Git repository workspace. Review in the native app or browser and paste the feedback into the chat.
 
 ## Other agents
 
