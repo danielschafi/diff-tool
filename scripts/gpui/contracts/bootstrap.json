@@ -1,0 +1,33 @@
+{
+  "name": "bootstrap",
+  "description": "Initial client bootstrap on a clean tiny worktree with no connected agents or Pi sessions.",
+  "steps": [
+    {
+      "name": "bootstrap",
+      "request": {
+        "method": "GET",
+        "path": "/api/bootstrap",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "repo": {
+            "name": "contract-repo",
+            "path": "$REPO",
+            "branch": "main",
+            "head": "3f16f60c8e5ad0d2f2fe94d12e51d02dfc5b95bd"
+          },
+          "turns": [],
+          "sessions": [],
+          "herdrAvailable": false
+        }
+      }
+    }
+  ]
+}

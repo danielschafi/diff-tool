@@ -1,0 +1,61 @@
+{
+  "name": "refs",
+  "description": "Ref picker suggestions for the tiny fixture, unfiltered and filtered by branch name.",
+  "steps": [
+    {
+      "name": "refs-all",
+      "request": {
+        "method": "GET",
+        "path": "/api/refs?q=",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "refs": [
+            {
+              "name": "main",
+              "kind": "branch",
+              "detail": "Local branch · Contract fixture base"
+            },
+            {
+              "name": "3f16f60",
+              "kind": "commit",
+              "detail": "Contract fixture base"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "refs-filtered",
+      "request": {
+        "method": "GET",
+        "path": "/api/refs?q=main",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "refs": [
+            {
+              "name": "main",
+              "kind": "branch",
+              "detail": "Local branch · Contract fixture base"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

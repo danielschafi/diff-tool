@@ -1,0 +1,140 @@
+{
+  "name": "copy-send",
+  "description": "Copy-only send of a question with no target session returns the exact prompt and leaves the draft unsent.",
+  "steps": [
+    {
+      "name": "create-question",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {
+          "reviewId": "$DIFF_ID",
+          "mode": "ask",
+          "body": "Why trim only the name?",
+          "anchor": {
+            "path": "src/greeting.ts",
+            "newLine": 2,
+            "side": "new",
+            "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+            "originalText": "  return `Hello, ${name.trim()}.`;"
+          }
+        }
+      },
+      "capture": {
+        "NOTE_ID": "note.id"
+      },
+      "response": {
+        "status": 201,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "ask",
+            "body": "Why trim only the name?",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          }
+        }
+      }
+    },
+    {
+      "name": "send-copy",
+      "request": {
+        "method": "POST",
+        "path": "/api/notes/$NOTE_ID/send",
+        "headers": {
+          "content-type": "application/json",
+          "x-diff-tool-token": "$TOKEN"
+        },
+        "body": {}
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "note": {
+            "id": "$NOTE_ID",
+            "reviewId": "$DIFF_ID",
+            "mode": "ask",
+            "body": "Why trim only the name?",
+            "anchor": {
+              "path": "src/greeting.ts",
+              "newLine": 2,
+              "side": "new",
+              "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+              "originalText": "  return `Hello, ${name.trim()}.`;"
+            },
+            "sessionId": null,
+            "status": "draft",
+            "answer": null,
+            "reply": null,
+            "createdAt": "$TIMESTAMP",
+            "updatedAt": "$TIMESTAMP"
+          },
+          "payload": "Diff Tool review feedback. Each item names a file and the exact lines it refers to. Handle each item on its own and respond with its ID.\n\n[Question $NOTE_ID] src/greeting.ts, new lines 2\nQuestion: Why trim only the name?\nSelected code:\n  return `Hello, ${name.trim()}.`;\nLine check: 2#e903951c (SHA-256 prefix of the selected code). If the lines moved, find the selected code in the current file; the ID and the selected code stay the reference.\nDiff revision: adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78\nAnswer with question ID $NOTE_ID: call the diff_tool_answer MCP tool, or the answer hook command.",
+          "delivered": false,
+          "error": "Choose one agent session to send to"
+        }
+      }
+    },
+    {
+      "name": "list-after-copy",
+      "request": {
+        "method": "GET",
+        "path": "/api/notes?reviewId=$DIFF_ID",
+        "headers": {
+          "x-diff-tool-token": "$TOKEN"
+        }
+      },
+      "response": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json; charset=utf-8"
+        },
+        "body": {
+          "notes": [
+            {
+              "id": "$NOTE_ID",
+              "reviewId": "$DIFF_ID",
+              "mode": "ask",
+              "body": "Why trim only the name?",
+              "anchor": {
+                "path": "src/greeting.ts",
+                "newLine": 2,
+                "side": "new",
+                "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+                "originalText": "  return `Hello, ${name.trim()}.`;"
+              },
+              "sessionId": null,
+              "status": "draft",
+              "answer": null,
+              "reply": null,
+              "createdAt": "$TIMESTAMP",
+              "updatedAt": "$TIMESTAMP"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}
