@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
@@ -52,6 +52,19 @@ test('CLI ignores inherited Git settings and reproduces the same commit and file
   for (const args of [['rev-parse', 'HEAD'], ['write-tree']]) {
     assert.equal(await git(repo, ...args), await git(other, ...args));
   }
+});
+
+test('user ignore rules and attributes cannot hide the synthetic diff', async t => {
+  const repo = await createFixture('small');
+  cleanup(t, repo);
+  const config = join(repo, '.git', 'xdg');
+  await mkdir(join(config, 'git'), { recursive: true });
+  await writeFile(join(config, 'git', 'ignore'), '*.ts\n');
+  await writeFile(join(config, 'git', 'attributes'), '*.ts binary\n');
+  const env = { ...fixtureEnv(), XDG_CONFIG_HOME: config };
+  await exec('git', ['add', '.'], { cwd: repo, env });
+  const { stdout } = await exec('git', ['diff', '--cached', '--numstat'], { cwd: repo, env });
+  assert.equal(stdout.match(/^100\t0\t/gm)?.length, 50);
 });
 
 test('CLI rejects invalid sizes without printing a path', async () => {
