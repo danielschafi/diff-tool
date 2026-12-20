@@ -235,6 +235,53 @@ pub struct SendResponse {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateNoteRequest {
+    pub review_id: String,
+    pub mode: NoteMode,
+    pub body: String,
+    pub anchor: Anchor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateNoteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NoteMode>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteResponse {
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelResponse {
+    pub notes: Vec<Option<Note>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchSendResponse {
+    pub notes: Vec<Note>,
+    pub payload: String,
+    pub delivered: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendBatchRequest {
+    pub ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErrorResponse {
@@ -272,16 +319,34 @@ mod tests {
     const NOTES: &str = include_str!("../../scripts/gpui/contracts/notes.json");
     const REFS: &str = include_str!("../../scripts/gpui/contracts/refs.json");
     const WORKTREE_DIFF: &str = include_str!("../../scripts/gpui/contracts/worktree-diff.json");
+    const DRAFT_ANCHOR_FIELDS: &str =
+        include_str!("../../scripts/gpui/contracts/drafts/anchor-fields.json");
+    const DRAFT_CREATE_ASK: &str =
+        include_str!("../../scripts/gpui/contracts/drafts/create-ask.json");
+    const DRAFT_CREATE_LIST: &str =
+        include_str!("../../scripts/gpui/contracts/drafts/create-list.json");
+    const DRAFT_EDIT_DELETE: &str =
+        include_str!("../../scripts/gpui/contracts/drafts/edit-delete.json");
+    const DRAFT_SESSION_SCOPED: &str =
+        include_str!("../../scripts/gpui/contracts/drafts/session-scoped.json");
 
-    fn body(contract: &str, step: &str) -> Value {
-        let document: Value = serde_json::from_str(contract).expect("contract JSON");
+    fn step<'a>(document: &'a Value, name: &str) -> &'a Value {
         document["steps"]
             .as_array()
             .expect("steps array")
             .iter()
-            .find(|candidate| candidate["name"] == step)
-            .unwrap_or_else(|| panic!("missing step {step}"))["response"]["body"]
-            .clone()
+            .find(|candidate| candidate["name"] == name)
+            .unwrap_or_else(|| panic!("missing step {name}"))
+    }
+
+    fn request_body(contract: &str, name: &str) -> Value {
+        let document: Value = serde_json::from_str(contract).expect("contract JSON");
+        step(&document, name)["request"]["body"].clone()
+    }
+
+    fn body(contract: &str, step_name: &str) -> Value {
+        let document: Value = serde_json::from_str(contract).expect("contract JSON");
+        step(&document, step_name)["response"]["body"].clone()
     }
 
     fn parse<T: DeserializeOwned>(contract: &str, step: &str) -> T {
@@ -529,5 +594,148 @@ mod tests {
         .expect("session");
         assert_eq!(session.id, "herdr:1");
         assert_eq!(session.cwd.as_deref(), Some("/tmp/repo"));
+    }
+
+    #[test]
+    fn draft_contracts_match_crud_requests_responses_and_anchor_worktree() {
+        // anchor-fields.json: unknown anchor fields (including worktree) survive create & list.
+        let req_val = request_body(DRAFT_ANCHOR_FIELDS, "create-draft-with-extra-fields");
+        let req: CreateNoteRequest =
+            serde_json::from_value(req_val).expect("create request with extra anchor fields");
+        assert!(req.session_id.is_none());
+        assert_eq!(
+            req.anchor.extra.get("worktree").and_then(Value::as_str),
+            Some("$REPO")
+        );
+        assert_eq!(
+            req.anchor.extra.get("column").and_then(Value::as_u64),
+            Some(2)
+        );
+
+        let encoded_req = serde_json::to_value(&req).expect("serialize create request");
+        assert!(encoded_req.get("sessionId").is_none());
+        assert_eq!(encoded_req["anchor"]["worktree"], "$REPO");
+        assert_eq!(encoded_req["anchor"]["column"], 2);
+
+        let created: NoteResponse = parse(DRAFT_ANCHOR_FIELDS, "create-draft-with-extra-fields");
+        let encoded_note = serde_json::to_value(&created.note).expect("serialize note");
+        assert_eq!(encoded_note["anchor"]["worktree"], "$REPO");
+        assert_eq!(encoded_note["anchor"]["column"], 2);
+
+        let listed: NotesResponse = parse(DRAFT_ANCHOR_FIELDS, "list-drafts");
+        assert_eq!(listed.notes, vec![created.note]);
+
+        // create-ask.json and create-list.json.
+        let ask_req: CreateNoteRequest =
+            serde_json::from_value(request_body(DRAFT_CREATE_ASK, "create-ask-draft"))
+                .expect("create ask request");
+        assert_eq!(ask_req.mode, NoteMode::Ask);
+        assert_eq!(ask_req.anchor.side, Some(AnchorSide::Old));
+        assert_eq!(ask_req.anchor.old_line, Some(2));
+        let ask_listed: NotesResponse = parse(DRAFT_CREATE_ASK, "list-drafts");
+        assert_eq!(ask_listed.notes.len(), 1);
+        assert_eq!(ask_listed.notes[0].mode, NoteMode::Ask);
+
+        let list_req: CreateNoteRequest =
+            serde_json::from_value(request_body(DRAFT_CREATE_LIST, "create-change-draft"))
+                .expect("create list request");
+        assert_eq!(list_req.mode, NoteMode::Change);
+        let list_listed: NotesResponse = parse(DRAFT_CREATE_LIST, "list-drafts");
+        assert_eq!(list_listed.notes.len(), 1);
+        assert_eq!(list_listed.notes[0].mode, NoteMode::Change);
+
+        // edit-delete.json: range anchor, updates, rejected errors, delete, empty list.
+        let range_req: CreateNoteRequest =
+            serde_json::from_value(request_body(DRAFT_EDIT_DELETE, "create-range-draft"))
+                .expect("range draft request");
+        assert_eq!(range_req.anchor.new_line, Some(2));
+        assert_eq!(range_req.anchor.end_new_line, Some(3));
+        assert_eq!(range_req.anchor.end_old_line, Some(3));
+
+        let edit_body: UpdateNoteRequest =
+            serde_json::from_value(request_body(DRAFT_EDIT_DELETE, "edit-body"))
+                .expect("edit-body request");
+        assert_eq!(edit_body.mode, Some(NoteMode::Change));
+        let edited: NoteResponse = parse(DRAFT_EDIT_DELETE, "edit-mode");
+        assert_eq!(edited.note.mode, NoteMode::Ask);
+
+        let blank_err: ErrorResponse = parse(DRAFT_EDIT_DELETE, "rejected-edit-blank-body");
+        assert_eq!(blank_err.error, "Invalid note update");
+        let missing_err: ErrorResponse = parse(DRAFT_EDIT_DELETE, "rejected-edit-unknown-note");
+        assert_eq!(missing_err.error, "Unsent draft not found");
+
+        let deleted: DeleteResponse = parse(DRAFT_EDIT_DELETE, "delete-draft");
+        assert!(deleted.deleted);
+        let empty: NotesResponse = parse(DRAFT_EDIT_DELETE, "list-empty");
+        assert!(empty.notes.is_empty());
+
+        // session-scoped.json: scoped create and partial PATCH update.
+        let scoped_req: CreateNoteRequest =
+            serde_json::from_value(request_body(DRAFT_SESSION_SCOPED, "create-scoped-draft-a"))
+                .expect("scoped create request");
+        assert_eq!(scoped_req.session_id.as_deref(), Some("$SESSION_A"));
+        let encoded_scoped = serde_json::to_value(&scoped_req).expect("serialize scoped request");
+        assert_eq!(encoded_scoped["sessionId"], "$SESSION_A");
+
+        let partial_patch: UpdateNoteRequest = serde_json::from_value(request_body(
+            DRAFT_SESSION_SCOPED,
+            "deny-edit-from-session-b",
+        ))
+        .expect("partial patch request");
+        assert_eq!(
+            partial_patch.body.as_deref(),
+            Some("Edit from the wrong session.")
+        );
+        assert_eq!(partial_patch.mode, None);
+        let encoded_patch = serde_json::to_value(&partial_patch).expect("serialize partial patch");
+        assert!(encoded_patch.get("mode").is_none());
+    }
+
+    #[test]
+    fn request_and_delivery_types_omit_none_fields_and_round_trip() {
+        let null_session_req: CreateNoteRequest = serde_json::from_value(serde_json::json!({
+            "reviewId": "rev-1",
+            "mode": "ask",
+            "body": "Why?",
+            "anchor": { "path": "src/lib.rs", "worktree": "/tmp/wt" },
+            "sessionId": null
+        }))
+        .expect("null sessionId decodes to None");
+        assert!(null_session_req.session_id.is_none());
+        let reencoded = serde_json::to_value(&null_session_req).expect("re-encode");
+        assert!(reencoded.get("sessionId").is_none());
+        assert_eq!(reencoded["anchor"]["worktree"], "/tmp/wt");
+
+        let mode_only_patch = UpdateNoteRequest {
+            body: None,
+            mode: Some(NoteMode::Ask),
+        };
+        let encoded_patch = serde_json::to_value(&mode_only_patch).expect("serialize mode patch");
+        assert!(encoded_patch.get("body").is_none());
+        assert_eq!(encoded_patch["mode"], "ask");
+
+        let batch_req = SendBatchRequest {
+            ids: vec!["n1".to_string(), "n2".to_string()],
+        };
+        assert_eq!(
+            serde_json::to_value(&batch_req).expect("serialize send-batch"),
+            serde_json::json!({ "ids": ["n1", "n2"] })
+        );
+
+        let cancel: CancelResponse = serde_json::from_value(serde_json::json!({
+            "notes": [null]
+        }))
+        .expect("cancel response with null note");
+        assert_eq!(cancel.notes, vec![None]);
+
+        let batch_resp: BatchSendResponse = serde_json::from_value(serde_json::json!({
+            "notes": [],
+            "payload": "Diff Tool review feedback.",
+            "delivered": false,
+            "error": "No session"
+        }))
+        .expect("batch send response");
+        assert!(!batch_resp.delivered);
+        assert_eq!(batch_resp.error.as_deref(), Some("No session"));
     }
 }
