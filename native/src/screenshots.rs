@@ -22,7 +22,7 @@ fn save_ppm_as_png(width: u32, height: u32, rgba: &[u8], out_png: &Path) -> std:
     let mut file = std::fs::File::create(&ppm_path)?;
     writeln!(file, "P6\n{width} {height}\n255")?;
     let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         rgb.extend_from_slice(&px[..3]);
     }
     file.write_all(&rgb)?;

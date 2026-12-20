@@ -1,6 +1,8 @@
 pub mod api;
 pub mod highlight;
+pub mod notes_ui;
 pub mod paint;
+pub mod review;
 pub mod rows;
 pub mod selection;
 pub mod state;

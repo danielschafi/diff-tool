@@ -12,11 +12,15 @@ use std::rc::Rc;
 const LINE_HEIGHT: f32 = 21.;
 const FONT_SIZE: f32 = 13.;
 const GUTTER_WIDTH: f32 = 40.;
+const ACTION_WIDTH: f32 = 20.;
 const SIGN_WIDTH: f32 = 12.;
 const TINT_ALPHA: f32 = 0.12;
 
 /// Receives a clicked source position and whether Shift was held.
 pub type SelectHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
+
+/// Receives a clicked `+` comment trigger position and whether Shift was held.
+pub type CommentHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy)]
 pub struct RowView<'a> {
@@ -25,6 +29,7 @@ pub struct RowView<'a> {
     pub highlights: Option<&'a Highlights>,
     pub selection: Option<&'a Selection>,
     pub select: Option<&'a SelectHandler>,
+    pub comment: Option<&'a CommentHandler>,
 }
 
 /// Render a file, hunk or unified/split line row from the real wire diff.
@@ -227,10 +232,51 @@ fn gutter(number: Option<u32>, cx: &App) -> AnyElement {
     el.child(text).text_color(color).into_any_element()
 }
 
+fn action_slot(
+    position: Option<Position>,
+    comment: Option<&CommentHandler>,
+    selector: String,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let slot = div()
+        .flex_none()
+        .w(px(ACTION_WIDTH))
+        .h(px(18.))
+        .flex()
+        .items_center()
+        .justify_center();
+    let Some((position, comment)) = position.zip(comment) else {
+        return slot.into_any_element();
+    };
+    let comment = comment.clone();
+    slot.child(
+        div()
+            .id(selector.clone())
+            .debug_selector(move || selector)
+            .w(px(18.))
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+            .cursor_pointer()
+            .on_click(move |event, window, cx| {
+                cx.stop_propagation();
+                comment(position, event.modifiers().shift, window, cx);
+            })
+            .child("+"),
+    )
+    .into_any_element()
+}
+
 /// Horizontal room the code pane needs so the longest line never wraps or
-/// clips: gutters, sign column, padding and a generous monospace advance per
-/// character. Capped so one enormous line cannot stretch the layout without
-/// bound; anything beyond the cap keeps the per-row horizontal scroll.
+/// clips: gutters, action slot, sign column, padding and a generous monospace
+/// advance per character. Capped so one enormous line cannot stretch the layout
+/// without bound; anything beyond the cap keeps the per-row horizontal scroll.
 pub fn code_pane_min_width(diff: &DiffResponse, split: bool) -> f32 {
     const MAX_PANE_WIDTH: f32 = 8000.;
     let longest = diff
@@ -242,9 +288,9 @@ pub fn code_pane_min_width(diff: &DiffResponse, split: bool) -> f32 {
         .max()
         .unwrap_or(0) as f32;
     let char_width = FONT_SIZE * 0.62;
-    // Row padding plus the gaps between gutter, sign and code.
-    let chrome = GUTTER_WIDTH * 2. + SIGN_WIDTH + 36.;
-    let split_chrome = GUTTER_WIDTH + SIGN_WIDTH + 36.;
+    // Row padding plus the gaps between gutter, action slot, sign and code.
+    let chrome = GUTTER_WIDTH * 2. + ACTION_WIDTH + SIGN_WIDTH + 40.;
+    let split_chrome = GUTTER_WIDTH + ACTION_WIDTH + SIGN_WIDTH + 40.;
     let width = if split {
         (split_chrome + longest * char_width) * 2.
     } else {
@@ -315,8 +361,15 @@ fn unified_line_row(
     el = el
         .text_size(px(FONT_SIZE))
         .font_family(theme.mono_font_family.clone());
+    let position = unified_position(diff, file, hunk, left, right);
     el = el.child(gutter(left_line.and_then(|line| line.old_line), cx));
     el = el.child(gutter(right_line.and_then(|line| line.new_line), cx));
+    el = el.child(action_slot(
+        position,
+        view.comment,
+        format!("diff-add-{}", view.row_ix),
+        cx,
+    ));
     let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
     let sign = sign.text_color(marker_color);
     el = el.child(sign.child(marker.to_string()));
@@ -336,7 +389,6 @@ fn unified_line_row(
     let code = code
         .text_color(theme.foreground)
         .child(code_text(text, spans));
-    let position = unified_position(diff, file, hunk, left, right);
     el = wire_select(el, position, view.select, selector);
     el.child(code).into_any_element()
 }
@@ -388,6 +440,7 @@ fn split_line_row(
             selected: old_selected,
             position: old_position,
             select: view.select,
+            comment: view.comment,
             row_ix: view.row_ix,
         },
         cx,
@@ -401,6 +454,7 @@ fn split_line_row(
             selected: new_selected,
             position: new_position,
             select: view.select,
+            comment: view.comment,
             row_ix: view.row_ix,
         },
         cx,
@@ -416,6 +470,7 @@ struct SplitCell<'a> {
     selected: bool,
     position: Option<Position>,
     select: Option<&'a SelectHandler>,
+    comment: Option<&'a CommentHandler>,
     row_ix: usize,
 }
 
@@ -429,6 +484,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         selected,
         position,
         select,
+        comment,
         row_ix,
     } = cell;
     let (tint, marker, marker_color) = line_style(line.map(|l| l.kind), cx);
@@ -442,6 +498,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     let number = line.and_then(|line| line_number(line, old_side));
     let side = if old_side { "old" } else { "new" };
     let selector = format!("diff-row-{row_ix}-{side}");
+    let add_selector = format!("diff-add-{row_ix}-{side}");
     let mut el = div().id(selector.clone()).flex().items_center();
     el = el.flex_1().min_w_0().h(px(LINE_HEIGHT)).gap_1().px_3();
     el = el.bg(bg);
@@ -454,6 +511,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         let code = div().flex_1().min_w_0().truncate();
         let code = code.text_color(theme.foreground);
         el = el.child(gutter(number, cx));
+        el = el.child(action_slot(position, comment, add_selector, cx));
         el = el.child(sign.child(marker.to_string()));
         el = el.child(code.child(code_text(line.text.clone(), spans)));
     }
@@ -593,6 +651,7 @@ mod tests {
             highlights: None,
             selection: Some(&deleted),
             select: None,
+            comment: None,
         };
         assert!(unified_selected(view, &diff, 0, 0, Some(1), None));
         assert!(unified_selected(view, &diff, 0, 0, Some(2), None));

@@ -1,15 +1,39 @@
+use diff_tool_native::wire::NoteMode;
 use gpui::prelude::*;
-use gpui::{Context, Entity, Focusable as _, IntoElement, Render, Window};
-use gpui_kit::component::button::{Button, ButtonGroup};
-use gpui_kit::component::input::{OutdentInline, Textarea, TextareaState};
+use gpui::{
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, IntoElement, Render,
+    Subscription, Window, div, px,
+};
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::input::{Escape, InputEvent, OutdentInline, Textarea, TextareaState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{ActiveTheme, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub enum Mode {
     Change,
     Ask,
+}
+
+impl From<Mode> for NoteMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Change => Self::Change,
+            Mode::Ask => Self::Ask,
+        }
+    }
+}
+
+impl From<NoteMode> for Mode {
+    fn from(mode: NoteMode) -> Self {
+        match mode {
+            NoteMode::Change => Self::Change,
+            NoteMode::Ask => Self::Ask,
+        }
+    }
 }
 
 impl Mode {
@@ -36,24 +60,100 @@ impl Mode {
     }
 }
 
-/// Compact inline composer under the selected diff line. Local only: nothing is sent or saved.
-pub struct Composer {
-    text: Entity<TextareaState>,
-    mode: Mode,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerEvent {
+    BodyChanged(String),
+    ModeChanged(NoteMode),
+    SaveDraft,
+    Cancel,
+    ConfirmDiscard,
+    KeepEditing,
+    Delete,
+    ReloadNotes,
 }
+
+/// Compact inline composer under the selected diff line.
+pub struct Composer {
+    focus_handle: FocusHandle,
+    text: Entity<TextareaState>,
+    _text_sub: Subscription,
+    mode: Mode,
+    anchor_label: Option<String>,
+    editing_note_id: Option<String>,
+    saving: bool,
+    error: Option<String>,
+    ambiguous: bool,
+    target_hint: Option<String>,
+    confirm_discard: bool,
+}
+
+impl EventEmitter<ComposerEvent> for Composer {}
 
 impl Composer {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mode = Mode::Change;
+        let focus_handle = cx.focus_handle();
         let text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .placeholder(mode.placeholder())
         });
-        Self { text, mode }
+        let text_sub = cx.subscribe(&text, |this, entity, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let value = entity.read(cx).value().to_string();
+                this.error = None;
+                cx.emit(ComposerEvent::BodyChanged(value));
+                cx.notify();
+            }
+        });
+        Self {
+            focus_handle,
+            text,
+            _text_sub: text_sub,
+            mode,
+            anchor_label: None,
+            editing_note_id: None,
+            saving: false,
+            error: None,
+            ambiguous: false,
+            target_hint: None,
+            confirm_discard: false,
+        }
     }
 
-    fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+    #[allow(dead_code)]
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
+        self.text.focus_handle(cx).focus(window, cx);
+    }
+
+    pub fn text(&self, cx: &App) -> String {
+        self.text.read(cx).value().to_string()
+    }
+
+    pub fn set_text(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.text
+            .update(cx, |state, cx| state.set_value(value, window, cx));
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn note_mode(&self) -> NoteMode {
+        self.mode.into()
+    }
+
+    pub fn set_mode(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
         if self.mode == mode {
             return;
         }
@@ -62,10 +162,83 @@ impl Composer {
         self.text.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx)
         });
+        cx.emit(ComposerEvent::ModeChanged(mode.into()));
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn anchor_label(&self) -> Option<&str> {
+        self.anchor_label.as_deref()
+    }
+
+    pub fn set_anchor_label(&mut self, label: Option<String>, cx: &mut Context<Self>) {
+        self.anchor_label = label;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn editing_note_id(&self) -> Option<&str> {
+        self.editing_note_id.as_deref()
+    }
+
+    pub fn set_editing_note_id(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        self.editing_note_id = id;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn saving(&self) -> bool {
+        self.saving
+    }
+
+    pub fn set_saving(&mut self, saving: bool, cx: &mut Context<Self>) {
+        self.saving = saving;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.error = error;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn ambiguous(&self) -> bool {
+        self.ambiguous
+    }
+
+    pub fn set_ambiguous(&mut self, ambiguous: bool, cx: &mut Context<Self>) {
+        self.ambiguous = ambiguous;
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn target_hint(&self) -> Option<&str> {
+        self.target_hint.as_deref()
+    }
+
+    pub fn set_target_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        self.target_hint = hint;
+        cx.notify();
+    }
+
+    pub fn confirm_discard(&self) -> bool {
+        self.confirm_discard
+    }
+
+    pub fn set_confirm_discard(&mut self, confirm: bool, cx: &mut Context<Self>) {
+        self.confirm_discard = confirm;
         cx.notify();
     }
 
     fn on_mode_click(&mut self, clicks: &[usize], window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
         let Some(ix) = clicks.first() else {
             return;
         };
@@ -76,10 +249,31 @@ impl Composer {
 
     // Reclaim Shift+Tab from multiline outdent while our textarea is focused.
     fn on_shift_tab(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            cx.stop_propagation();
+            return;
+        }
         if self.text.focus_handle(cx).is_focused(window) {
             self.set_mode(self.mode.toggled(), window, cx);
             cx.stop_propagation();
         }
+    }
+
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            cx.stop_propagation();
+            return;
+        }
+        if self.confirm_discard {
+            self.confirm_discard = false;
+            self.focus_input(window, cx);
+            cx.emit(ComposerEvent::KeepEditing);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        cx.emit(ComposerEvent::Cancel);
+        cx.stop_propagation();
     }
 }
 
@@ -88,8 +282,22 @@ impl Render for Composer {
         let theme = cx.theme();
         let mode = self.mode;
         let aria_label = mode.aria_label();
+        let saving = self.saving;
+        let ambiguous = self.ambiguous;
+        let editing = self.editing_note_id.is_some();
+        let has_text = !self.text.read(cx).value().trim().is_empty();
+        let save_label = if saving {
+            "Saving…"
+        } else if editing {
+            "Save changes"
+        } else {
+            "Add to batch"
+        };
+
         v_flex()
             .id("composer")
+            .debug_selector(|| "composer".into())
+            .track_focus(&self.focus_handle)
             .w_full()
             .min_w_0()
             .gap_2()
@@ -101,31 +309,49 @@ impl Render for Composer {
             .text_color(theme.foreground)
             .shadow_sm()
             .capture_action(cx.listener(Self::on_shift_tab))
+            .on_action(cx.listener(Self::on_escape))
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap_2()
                     .child(
-                        ButtonGroup::new("composer-mode")
-                            .outline()
-                            .compact()
-                            .small()
-                            .flex_shrink_0()
+                        h_flex()
+                            .items_center()
+                            .gap_2()
                             .child(
-                                Button::new("composer-request-change")
-                                    .label("Request change")
-                                    .selected(mode == Mode::Change),
+                                ButtonGroup::new("composer-mode")
+                                    .outline()
+                                    .compact()
+                                    .small()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("composer-request-change")
+                                            .label("Request change")
+                                            .selected(mode == Mode::Change)
+                                            .disabled(saving),
+                                    )
+                                    .child(
+                                        Button::new("composer-ask-clarification")
+                                            .label("Ask clarification")
+                                            .selected(mode == Mode::Ask)
+                                            .disabled(saving),
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, clicks: &Vec<usize>, window, cx| {
+                                            this.on_mode_click(clicks, window, cx)
+                                        },
+                                    )),
                             )
-                            .child(
-                                Button::new("composer-ask-clarification")
-                                    .label("Ask clarification")
-                                    .selected(mode == Mode::Ask),
-                            )
-                            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
-                                this.on_mode_click(clicks, window, cx)
+                            .children(self.anchor_label.as_ref().map(|label| {
+                                div()
+                                    .text_xs()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_color(theme.muted_foreground)
+                                    .child(label.clone())
                             })),
                     )
                     .child(
@@ -138,7 +364,166 @@ impl Render for Composer {
                             .child(Label::new("switches mode")),
                     ),
             )
-            .child(Textarea::new(&self.text).aria_label(aria_label).w_full())
+            .child(
+                Textarea::new(&self.text)
+                    .aria_label(aria_label)
+                    .disabled(saving)
+                    .w_full(),
+            )
+            .children((ambiguous || self.error.is_some()).then(|| {
+                let message = self.error.clone().unwrap_or_else(|| {
+                    "Could not confirm whether this draft was saved. Reload notes before retrying."
+                        .to_string()
+                });
+                let accent = if ambiguous {
+                    theme.warning
+                } else {
+                    theme.danger
+                };
+                h_flex()
+                    .id("composer-error")
+                    .debug_selector(|| "composer-error".into())
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(accent)
+                    .bg(accent.opacity(0.1))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(message),
+                    )
+                    .children(ambiguous.then(|| {
+                        Button::new("composer-reload-notes")
+                            .small()
+                            .outline()
+                            .label("Reload notes")
+                            .disabled(saving)
+                            .debug_selector(|| "composer-reload-notes".into())
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(ComposerEvent::ReloadNotes);
+                            }))
+                    }))
+            }))
+            .children(self.confirm_discard.then(|| {
+                h_flex()
+                    .id("composer-discard-confirm")
+                    .debug_selector(|| "composer-discard-confirm".into())
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.5))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child("Discard unsaved text?"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("composer-keep-editing")
+                                    .small()
+                                    .outline()
+                                    .label("Keep editing")
+                                    .disabled(saving)
+                                    .debug_selector(|| "composer-keep-editing".into())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_discard = false;
+                                        this.focus_input(window, cx);
+                                        cx.emit(ComposerEvent::KeepEditing);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-discard")
+                                    .small()
+                                    .danger()
+                                    .label("Discard")
+                                    .disabled(saving)
+                                    .debug_selector(|| "composer-discard".into())
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ComposerEvent::ConfirmDiscard);
+                                    })),
+                            ),
+                    )
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(self.target_hint.clone().unwrap_or_default()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .children(editing.then(|| {
+                                Button::new("composer-delete")
+                                    .small()
+                                    .ghost()
+                                    .danger()
+                                    .label("Delete")
+                                    .disabled(saving)
+                                    .debug_selector(|| "composer-delete".into())
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ComposerEvent::Delete);
+                                    }))
+                            }))
+                            .child(
+                                Button::new("composer-cancel")
+                                    .small()
+                                    .outline()
+                                    .label("Cancel")
+                                    .disabled(saving)
+                                    .debug_selector(|| "composer-cancel".into())
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ComposerEvent::Cancel);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-save")
+                                    .small()
+                                    .primary()
+                                    .label(save_label)
+                                    .disabled(saving || ambiguous || !has_text)
+                                    .debug_selector(|| "composer-save".into())
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(ComposerEvent::SaveDraft);
+                                    })),
+                            ),
+                    ),
+            )
     }
 }
 
