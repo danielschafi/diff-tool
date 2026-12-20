@@ -6,6 +6,7 @@
 
 use crate::wire::{
     BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, RefsResponse, Turn, TurnStatus,
+    WorktreesResponse,
 };
 use reqwest::blocking::{Client, Response};
 use reqwest::header::HeaderValue;
@@ -204,11 +205,46 @@ impl Connection {
         })
     }
 
+    /// List the repository's registered git worktrees (`GET /api/worktrees`).
+    pub fn worktrees(&self) -> Result<WorktreesResponse, String> {
+        decode(&self.get("/api/worktrees", None)?)
+    }
+
+    /// The review worktree selected by the link, if any.
+    pub fn selected_worktree(&self) -> Option<&str> {
+        self.worktree.as_deref()
+    }
+
+    /// A copy of this connection pointed at another review worktree.
+    ///
+    /// Mirrors the browser's worktree switch: authentication (token and Pi
+    /// review token), the pinned loopback origin and the pinned session are
+    /// carried over, the diff source resets to the worktree, and the turn, base
+    /// and target selections are dropped. `self` is never mutated, so the
+    /// previous review stays intact. An empty path switches back to the
+    /// original worktree.
+    pub fn with_worktree(&self, worktree: Option<&str>) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            client: self.client.clone(),
+            token: self.token.clone(),
+            review: self.review.clone(),
+            session: self.session.clone(),
+            worktree: worktree.filter(|path| !path.is_empty()).map(str::to_string),
+            requested_source: Some(DiffSource::Worktree),
+            turn_id: None,
+            base: None,
+            target: None,
+        }
+    }
+
     /// Load the bootstrap snapshot and the selected read-only diff.
     ///
     /// Pi-scoped links fail closed when the Pi session is not authorized, when
     /// an explicitly requested turn is missing or not ready, or when a Pi turn
-    /// belongs to another session.
+    /// belongs to another session. A link that selects a linked worktree never
+    /// loads agent turns: an explicitly requested turn is refused and turn
+    /// selection is never automatic.
     pub fn load(&self) -> Result<(BootstrapResponse, DiffResponse), String> {
         let bootstrap: BootstrapResponse = decode(&self.get("/api/bootstrap", None)?)?;
         let selection = self.select(&bootstrap)?;
@@ -342,6 +378,58 @@ impl Connection {
         text.chars().take(200).collect()
     }
 
+    /// True when the link selects a linked worktree instead of the repository
+    /// root. Mirrors `reviewTree` on the service: an explicit `worktree` value
+    /// that differs from the repository path selects a linked tree, where agent
+    /// turns are unavailable. Comparison is exact, like the browser's
+    /// `tree.path === worktree` check.
+    fn linked_worktree(&self, bootstrap: &BootstrapResponse) -> bool {
+        self.worktree
+            .as_deref()
+            .is_some_and(|worktree| worktree != bootstrap.repo.path)
+    }
+
+    /// Ready turns visible to the given selected session, mirroring the
+    /// browser's turn dropdown (`None` = no session chosen). Only turns the
+    /// service exposes and this connection may access are listed; a linked
+    /// worktree lists no turns at all. Pi turns require the pinned session, so
+    /// an unpinned connection never gains access to them.
+    pub fn timeline<'a>(
+        &self,
+        bootstrap: &'a BootstrapResponse,
+        session: Option<&str>,
+    ) -> Vec<&'a Turn> {
+        if self.linked_worktree(bootstrap) {
+            return Vec::new();
+        }
+        let scoped = match (session, bootstrap.sessions.is_empty()) {
+            (_, true) => None,
+            (None, false) => None,
+            (Some(id), false) => Some(id),
+        };
+        bootstrap
+            .turns
+            .iter()
+            .filter(|turn| {
+                turn.status == TurnStatus::Ready
+                    && self.turn_accessible(turn, bootstrap)
+                    && scoped.is_none_or(|id| turn.session_id == id || turn.session_id == "local")
+            })
+            .collect()
+    }
+
+    /// Ready turns for the pinned Pi session, including local captures.
+    /// When the pinned session is not connected the browser falls back to the
+    /// manual target, so only local captures are listed.
+    pub fn pinned_timeline<'a>(&self, bootstrap: &'a BootstrapResponse) -> Vec<&'a Turn> {
+        let pinned = self
+            .session
+            .as_deref()
+            .filter(|session| session.starts_with("pi:"))
+            .filter(|session| bootstrap.sessions.iter().any(|s| s.id == *session));
+        self.timeline(bootstrap, pinned.or(Some("local")))
+    }
+
     fn select(&self, bootstrap: &BootstrapResponse) -> Result<Selection, String> {
         let sessions = &bootstrap.sessions;
         if let Some(session) = &self.session
@@ -360,6 +448,21 @@ impl Connection {
                 worktree: self.worktree.clone(),
                 target: self.target.clone(),
                 base: self.base.clone(),
+            });
+        }
+
+        if self.linked_worktree(bootstrap)
+            && (self.requested_source == Some(DiffSource::Turn) || self.turn_id.is_some())
+        {
+            return Err("Agent turns belong to the original worktree".to_string());
+        }
+        if self.linked_worktree(bootstrap) {
+            return Ok(Selection {
+                source: DiffSource::Worktree,
+                turn_id: None,
+                worktree: self.worktree.clone(),
+                target: None,
+                base: None,
             });
         }
 
@@ -550,6 +653,16 @@ mod tests {
     use std::time::Instant;
 
     fn assert_send<T: Send>() {}
+
+    trait ToJson {
+        fn to_json(&self) -> String;
+    }
+
+    impl ToJson for BootstrapResponse {
+        fn to_json(&self) -> String {
+            serde_json::to_string(self).expect("bootstrap JSON")
+        }
+    }
 
     #[test]
     fn connection_is_send() {
@@ -817,6 +930,208 @@ mod tests {
         assert!(error.contains("[redacted]"));
         assert!(!error.contains("127.0.0.1"));
         assert_eq!(server.finish().len(), 1);
+    }
+
+    fn bootstrap_value(turns: Vec<Turn>, sessions: Vec<Session>) -> BootstrapResponse {
+        BootstrapResponse {
+            repo: RepoInfo {
+                name: "repo".to_string(),
+                path: "/tmp/repo".to_string(),
+                branch: "main".to_string(),
+                head: None,
+            },
+            turns,
+            sessions,
+            herdr_available: false,
+        }
+    }
+
+    #[test]
+    fn lists_worktrees_with_bounded_authenticated_get() {
+        let body = serde_json::to_string(&WorktreesResponse {
+            worktrees: vec![
+                crate::wire::Worktree {
+                    path: "/tmp/repo".to_string(),
+                    name: "repo".to_string(),
+                    branch: "main".to_string(),
+                    current: true,
+                    changes: Some(3),
+                },
+                crate::wire::Worktree {
+                    path: "/tmp/linked".to_string(),
+                    name: "linked".to_string(),
+                    branch: "agent/task".to_string(),
+                    current: false,
+                    changes: None,
+                },
+            ],
+        })
+        .unwrap();
+        let server = FakeServer::start(vec![json_response(200, &body)]);
+        let connection = Connection::parse(&format!("{}?token=secret-token", server.url)).unwrap();
+        let found = connection.worktrees().expect("worktrees load");
+        assert_eq!(found.worktrees.len(), 2);
+        assert_eq!(found.worktrees[0].branch, "main");
+        assert_eq!(found.worktrees[0].changes, Some(3));
+        assert_eq!(found.worktrees[1].changes, None);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].target, "/api/worktrees");
+        assert_eq!(
+            requests[0].header("x-diff-tool-token"),
+            Some("secret-token")
+        );
+    }
+
+    #[test]
+    fn switches_worktree_in_query_without_touching_the_original() {
+        let server = FakeServer::start(vec![
+            json_response(200, &bootstrap_value(vec![], vec![]).to_json()),
+            json_response(200, &diff(DiffSource::Worktree)),
+        ]);
+        let link = format!(
+            "{}?token=switch-token&source=turn&turnId=turn-1&worktree=%2Ftmp%2Frepo",
+            server.url
+        );
+        let connection = Connection::parse(&link).expect("valid link");
+        assert_eq!(connection.selected_worktree(), Some("/tmp/repo"));
+
+        let switched = connection.with_worktree(Some("/tmp/work tree"));
+        assert_eq!(switched.selected_worktree(), Some("/tmp/work tree"));
+        assert_eq!(connection.selected_worktree(), Some("/tmp/repo"));
+        let (_, loaded) = switched.load().expect("switched load");
+        assert_eq!(loaded.source, DiffSource::Worktree);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].target, "/api/bootstrap");
+        assert_eq!(
+            requests[0].header("x-diff-tool-token"),
+            Some("switch-token")
+        );
+        assert_eq!(
+            requests[1].target,
+            "/api/diff?source=worktree&worktree=%2Ftmp%2Fwork+tree"
+        );
+        assert!(!requests[1].target.contains("turnId"));
+
+        let back = switched.with_worktree(Some(""));
+        assert_eq!(back.selected_worktree(), None);
+    }
+
+    #[test]
+    fn rejects_turns_on_linked_worktrees_fail_closed() {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let bootstrap = bootstrap_value(vec![ready_turn("turn-1", pi)], vec![session(pi)]);
+
+        // Explicit turn on a linked worktree is refused without a diff request.
+        let server = FakeServer::start(vec![json_response(200, &bootstrap.to_json())]);
+        let link = format!(
+            "{}?session={pi}&source=turn&turnId=turn-1&worktree=%2Ftmp%2Flinked#review=abcdef0123456789",
+            server.url
+        );
+        let connection = Connection::parse(&link).expect("link parses");
+        let error = connection.load().expect_err("linked turn refused");
+        assert!(error.contains("original worktree"));
+        assert_eq!(server.finish().len(), 1);
+
+        // Automatic selection on initial load falls back to the worktree diff.
+        let server = FakeServer::start(vec![
+            json_response(200, &bootstrap.to_json()),
+            json_response(200, &diff(DiffSource::Worktree)),
+        ]);
+        let link = format!(
+            "{}?session={pi}&worktree=%2Ftmp%2Flinked#review=abcdef0123456789",
+            server.url
+        );
+        let connection = Connection::parse(&link).expect("link parses");
+        let (_, loaded) = connection.load().expect("linked worktree load");
+        assert_eq!(loaded.source, DiffSource::Worktree);
+        let requests = server.finish();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].target,
+            "/api/diff?source=worktree&worktree=%2Ftmp%2Flinked"
+        );
+        assert_eq!(connection.pinned_timeline(&bootstrap).len(), 0);
+
+        // A worktree parameter equal to the repository path is not linked.
+        let server = FakeServer::start(vec![
+            json_response(200, &bootstrap.to_json()),
+            json_response(200, &diff_for(DiffSource::Turn, "turn-1")),
+        ]);
+        let link = format!(
+            "{}?session={pi}&source=turn&turnId=turn-1&worktree=%2Ftmp%2Frepo#review=abcdef0123456789",
+            server.url
+        );
+        let connection = Connection::parse(&link).expect("link parses");
+        let (_, loaded) = connection
+            .load()
+            .expect("original worktree turns stay allowed");
+        assert_eq!(loaded.source, DiffSource::Turn);
+        assert_eq!(server.finish().len(), 2);
+    }
+
+    #[test]
+    fn scopes_timeline_to_the_selected_session() {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        // The other session is a herdr session, whose turns stay accessible to
+        // any connection, unlike Pi turns.
+        let other = "herdr:ffffffffffffffffffffffffffffffff";
+        let mut capturing = ready_turn("capturing", "local");
+        capturing.status = TurnStatus::Capturing;
+        let bootstrap = bootstrap_value(
+            vec![
+                ready_turn("pi-turn", pi),
+                ready_turn("other-turn", other),
+                ready_turn("local-turn", "local"),
+                capturing,
+            ],
+            vec![session(pi), session(other)],
+        );
+
+        let server = FakeServer::start(vec![json_response(200, &bootstrap.to_json())]);
+        let unpinned = Connection::parse(&format!("{}?source=worktree", server.url)).unwrap();
+        assert_eq!(server.finish().len(), 0);
+        fn ids<'a>(turns: &[&'a Turn]) -> Vec<&'a str> {
+            turns.iter().map(|turn| turn.id.as_str()).collect()
+        }
+
+        // Unpinned: Pi turns stay inaccessible; unselected lists all accessible
+        // ready turns, like the browser dropdown before a session is chosen.
+        assert_eq!(
+            ids(&unpinned.timeline(&bootstrap, None)),
+            vec!["other-turn", "local-turn"]
+        );
+        assert_eq!(
+            ids(&unpinned.pinned_timeline(&bootstrap)),
+            vec!["local-turn"]
+        );
+
+        let server = FakeServer::start(vec![json_response(200, &bootstrap.to_json())]);
+        let link = format!("{}?session={pi}#review=abcdef0123456789", server.url);
+        let pinned = Connection::parse(&link).unwrap();
+        assert_eq!(server.finish().len(), 0);
+        assert_eq!(
+            ids(&pinned.timeline(&bootstrap, Some(pi))),
+            vec!["pi-turn", "local-turn"]
+        );
+        assert_eq!(
+            ids(&pinned.timeline(&bootstrap, Some(other))),
+            vec!["other-turn", "local-turn"]
+        );
+        assert_eq!(
+            ids(&pinned.timeline(&bootstrap, Some("local"))),
+            vec!["local-turn"]
+        );
+        assert_eq!(
+            ids(&pinned.pinned_timeline(&bootstrap)),
+            vec!["pi-turn", "local-turn"]
+        );
+
+        // A pinned session that is no longer connected falls back to local only.
+        let empty = bootstrap_value(vec![ready_turn("pi-turn", pi)], vec![]);
+        let none: Vec<&str> = Vec::new();
+        assert_eq!(ids(&pinned.pinned_timeline(&empty)), none);
     }
 
     struct FakeResponse {

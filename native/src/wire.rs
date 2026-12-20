@@ -241,6 +241,25 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
+/// Registered git worktree listed by `GET /api/worktrees`. Shapes mirror the
+/// entries produced by `listWorktrees` in `server/git.ts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Worktree {
+    pub path: String,
+    pub name: String,
+    pub branch: String,
+    pub current: bool,
+    /// Number of changed paths, or `None` when the status could not be read.
+    pub changes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreesResponse {
+    pub worktrees: Vec<Worktree>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
