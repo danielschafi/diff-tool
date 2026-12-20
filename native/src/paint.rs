@@ -227,6 +227,32 @@ fn gutter(number: Option<u32>, cx: &App) -> AnyElement {
     el.child(text).text_color(color).into_any_element()
 }
 
+/// Horizontal room the code pane needs so the longest line never wraps or
+/// clips: gutters, sign column, padding and a generous monospace advance per
+/// character. Capped so one enormous line cannot stretch the layout without
+/// bound; anything beyond the cap keeps the per-row horizontal scroll.
+pub fn code_pane_min_width(diff: &DiffResponse, split: bool) -> f32 {
+    const MAX_PANE_WIDTH: f32 = 8000.;
+    let longest = diff
+        .files
+        .iter()
+        .flat_map(|file| file.hunks.iter())
+        .flat_map(|hunk| hunk.lines.iter())
+        .map(|line| line.text.chars().count())
+        .max()
+        .unwrap_or(0) as f32;
+    let char_width = FONT_SIZE * 0.62;
+    // Row padding plus the gaps between gutter, sign and code.
+    let chrome = GUTTER_WIDTH * 2. + SIGN_WIDTH + 36.;
+    let split_chrome = GUTTER_WIDTH + SIGN_WIDTH + 36.;
+    let width = if split {
+        (split_chrome + longest * char_width) * 2.
+    } else {
+        chrome + longest * char_width
+    };
+    width.min(MAX_PANE_WIDTH)
+}
+
 fn line_number(line: &DiffLine, old_side: bool) -> Option<u32> {
     if old_side {
         line.old_line
@@ -294,6 +320,9 @@ fn unified_line_row(
     let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
     let sign = sign.text_color(marker_color);
     el = el.child(sign.child(marker.to_string()));
+    // The pane grows to the longest line (see `code_pane_min_width`), so
+    // code scrolls with the pane and never wraps. Cells still clip their
+    // overflow so one over-long line cannot push into the next row.
     let code = div().flex_1().min_w_0().truncate();
     let text = line.map(|line| line.text.clone()).unwrap_or_default();
     let spans = view.highlights.and_then(|h| {
