@@ -7,6 +7,8 @@
 //! has no highlightable rows, or when the block exceeds the same size limits as
 //! the client.
 
+use std::sync::OnceLock;
+
 use crate::wire::{DiffLine, DiffLineType, DiffResponse};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{Theme, ThemeSet};
@@ -57,30 +59,49 @@ impl Highlights {
     }
 }
 
-/// Compute syntax spans for a whole diff response.
-pub fn compute(diff: &DiffResponse, dark: bool) -> Highlights {
-    let syntaxes = SyntaxSet::load_defaults_newlines();
-    let themes = ThemeSet::load_defaults();
+/// The bundled default syntax set, loaded once and shared immutably.
+///
+/// Loading the dump is expensive, and the set is never mutated afterwards, so
+/// concurrent `compute` calls can share `&'static` references without a mutex.
+fn syntaxes() -> &'static SyntaxSet {
+    static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+    SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
+}
+
+/// The bundled default theme set, loaded once and shared immutably.
+fn themes() -> &'static ThemeSet {
+    static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+    THEMES.get_or_init(ThemeSet::load_defaults)
+}
+
+fn theme_for(dark: bool) -> Option<&'static Theme> {
+    let themes = themes();
     let theme_name = if dark {
         "base16-ocean.dark"
     } else {
         "base16-ocean.light"
     };
-    let theme = themes
+    themes
         .themes
         .get(theme_name)
-        .or_else(|| themes.themes.values().next());
+        .or_else(|| themes.themes.values().next())
+}
+
+/// Compute syntax spans for a whole diff response.
+pub fn compute(diff: &DiffResponse, dark: bool) -> Highlights {
+    let syntaxes = syntaxes();
+    let theme = theme_for(dark);
 
     let mut files = Vec::with_capacity(diff.files.len());
     for file in &diff.files {
-        let old_syntax = resolve_syntax(&syntaxes, &language_for_path(&file.old_path));
-        let new_syntax = resolve_syntax(&syntaxes, &language_for_path(&file.new_path));
+        let old_syntax = resolve_syntax(syntaxes, &language_for_path(&file.old_path));
+        let new_syntax = resolve_syntax(syntaxes, &language_for_path(&file.new_path));
         let hunks = file
             .hunks
             .iter()
             .map(|hunk| HunkHighlights {
-                old: highlight_side(&syntaxes, theme, old_syntax, &hunk.lines, Side::Old),
-                new: highlight_side(&syntaxes, theme, new_syntax, &hunk.lines, Side::New),
+                old: highlight_side(syntaxes, theme, old_syntax, &hunk.lines, Side::Old),
+                new: highlight_side(syntaxes, theme, new_syntax, &hunk.lines, Side::New),
             })
             .collect();
         files.push(hunks);
@@ -334,6 +355,110 @@ mod tests {
         assert!(highlights.get(0, 0, Side::New, 2).is_none());
         assert!(highlights.get(0, 0, Side::New, 4).is_none());
         assert!(highlights.get(0, 0, Side::Old, 4).is_none());
+    }
+
+    #[test]
+    fn repeated_compute_calls_reuse_the_shared_resources_in_both_themes() {
+        let response = diff(
+            "sample.js",
+            "sample.js",
+            &[
+                (DiffLineType::Delete, "const value = 1"),
+                (DiffLineType::Add, "const value = 2"),
+            ],
+        );
+
+        for dark in [true, false] {
+            // Run the same computation repeatedly to exercise the shared
+            // static syntax set and theme set across calls.
+            for _ in 0..3 {
+                let highlights = compute(&response, dark);
+                let old = highlights
+                    .get(0, 0, Side::Old, 0)
+                    .expect("old line highlighted");
+                assert_full_coverage("const value = 1", old);
+                let new = highlights
+                    .get(0, 0, Side::New, 1)
+                    .expect("new line highlighted");
+                assert_full_coverage("const value = 2", new);
+            }
+        }
+
+        // The two themes must actually differ so both paths are exercised.
+        // (Keywords share a palette color between the two base16-ocean
+        // variants, but comments do not. syntect may split a comment into
+        // adjacent spans, so match on the leading `//`.)
+        let with_comment = diff(
+            "sample.js",
+            "sample.js",
+            &[(DiffLineType::Add, "const value = 1 // note")],
+        );
+        let dark = compute(&with_comment, true);
+        let light = compute(&with_comment, false);
+        let dark_span = dark
+            .get(0, 0, Side::New, 0)
+            .and_then(|spans| span_covering("const value = 1 // note", spans, "//"))
+            .expect("dark theme comment span");
+        let light_span = light
+            .get(0, 0, Side::New, 0)
+            .and_then(|spans| span_covering("const value = 1 // note", spans, "//"))
+            .expect("light theme comment span");
+        assert_ne!(
+            dark_span.fg, light_span.fg,
+            "expected different colors between themes"
+        );
+    }
+
+    #[test]
+    fn spans_use_exact_byte_offsets_on_utf8_char_boundaries() {
+        // "const café = \"日本語\" // 😀" — multibyte characters in the
+        // identifier, a string literal, and a trailing comment.
+        let text = "const café = \"日本語\" // \u{1f600}";
+        let response = diff("sample.js", "sample.js", &[(DiffLineType::Add, text)]);
+        let highlights = compute(&response, false);
+
+        let spans = highlights
+            .get(0, 0, Side::New, 0)
+            .expect("utf-8 line highlighted");
+
+        // Every span boundary must fall on a character boundary and the spans
+        // must tile the whole byte range with no gaps or overlaps.
+        let mut cursor = 0;
+        for span in spans {
+            assert_eq!(span.start, cursor, "gap or overlap before {span:?}");
+            assert!(
+                text.is_char_boundary(span.start),
+                "span start {span:?} is not a char boundary of {text:?}"
+            );
+            let end = span.start + span.len;
+            assert!(
+                text.is_char_boundary(end),
+                "span end {span:?} is not a char boundary of {text:?}"
+            );
+            cursor = end;
+        }
+        assert_eq!(
+            cursor,
+            text.len(),
+            "spans do not cover the full byte range of {text:?}"
+        );
+
+        // Reconstruction from byte spans must yield the exact original text.
+        assert_eq!(reconstruct(text, spans), text);
+
+        // Multibyte tokens must be covered by whole spans, not split mid-codepoint.
+        assert!(
+            span_covering(text, spans, "café").is_some(),
+            "expected a span covering café: {spans:?}"
+        );
+        assert!(
+            span_covering(text, spans, "日本語").is_some(),
+            "expected a span covering 日本語: {spans:?}"
+        );
+        assert!(
+            span_covering(text, spans, "\u{1f600}").is_some(),
+            "expected a span covering the emoji: {spans:?}"
+        );
     }
 
     #[test]
