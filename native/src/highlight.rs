@@ -3,9 +3,34 @@
 //! This mirrors `client/src/syntax.ts`: each file hunk is highlighted per side
 //! as one block so multiline comments and strings carry across rows. Old sides
 //! exclude added lines and meta rows; new sides exclude deleted lines and meta
-//! rows. Highlighting is skipped for a side when its syntax is unknown, when it
-//! has no highlightable rows, or when the block exceeds the same size limits as
-//! the client.
+//! rows.
+//!
+//! ## Grammar substitutions
+//!
+//! syntect's bundled default syntax dump predates several grammars shipped by
+//! `lowlight`, and registers some languages under file extensions rather than
+//! language names. When `find_syntax_by_extension(language)` finds no match,
+//! [`resolve_syntax`] substitutes:
+//!
+//! - TypeScript and JS module/JSX extensions (`ts`, `tsx`, `mts`, `cts`,
+//!   `jsx`, `mjs`, `cjs`) -> bundled JavaScript (`js`) grammar.
+//! - `Dockerfile` / `Containerfile` -> bundled Bash/shell grammar (`bash`,
+//!   falling back to `sh`).
+//! - `.bashrc` / `.zshrc` (`bash`) -> bundled shell (`sh`) grammar.
+//! - `Gemfile` / `Rakefile` (`ruby`) -> bundled Ruby (`rb`) grammar.
+//! - `Makefile` / `GNUmakefile` (`makefile`) -> bundled `Makefile` grammar.
+//!
+//! ## Size limits and plain-text fallback
+//!
+//! Hunk and line limits match `client/src/syntax.ts` (`MAX_HUNK_LENGTH =
+//! 32_000`, `MAX_LINE_LENGTH = 4_000`), measured in Unicode scalar values
+//! (`chars().count()`, plus 1 newline slot per line). This avoids rejecting
+//! multibyte UTF-8 text prematurely, though non-BMP characters count as 1
+//! scalar value here versus 2 UTF-16 code units in JavaScript `text.length`.
+//!
+//! Highlighting falls back cleanly to plain text (`None`) for unknown
+//! syntaxes, empty lines, meta rows, excluded opposite-side rows, oversized
+//! lines or hunks, or incomplete/non-UTF-8-boundary span coverage.
 
 use std::sync::OnceLock;
 
@@ -133,8 +158,15 @@ fn resolve_syntax<'a>(syntaxes: &'a SyntaxSet, language: &str) -> Option<&'a Syn
     syntaxes
         .find_syntax_by_extension(language)
         .or_else(|| match language {
-            "ts" | "tsx" | "mts" | "cts" => syntaxes.find_syntax_by_extension("js"),
-            "dockerfile" => syntaxes.find_syntax_by_extension("bash"),
+            "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" => {
+                syntaxes.find_syntax_by_extension("js")
+            }
+            "dockerfile" => syntaxes
+                .find_syntax_by_extension("bash")
+                .or_else(|| syntaxes.find_syntax_by_extension("sh")),
+            "bash" => syntaxes.find_syntax_by_extension("sh"),
+            "ruby" => syntaxes.find_syntax_by_extension("rb"),
+            "makefile" => syntaxes.find_syntax_by_name("Makefile"),
             _ => None,
         })
 }
@@ -174,19 +206,27 @@ fn highlight_side(
 
     let mut highlighter = HighlightLines::new(syntax, theme);
     let mut highlighted = vec![None; lines.len()];
+    let mut line_buf = String::new();
     for (row, text) in source.iter().enumerate() {
-        let with_newline = format!("{text}\n");
-        let Ok(ranges) = highlighter.highlight_line(&with_newline, syntaxes) else {
+        line_buf.clear();
+        line_buf.push_str(text);
+        line_buf.push('\n');
+        let Ok(ranges) = highlighter.highlight_line(&line_buf, syntaxes) else {
             continue;
         };
         let mut spans = Vec::new();
         let mut offset = 0;
+        let mut valid = true;
         for (style, piece) in ranges {
             if offset >= text.len() {
                 break;
             }
             let piece_end = offset + piece.len();
             let end = piece_end.min(text.len());
+            if !text.is_char_boundary(end) {
+                valid = false;
+                break;
+            }
             if end > offset {
                 spans.push(Span {
                     start: offset,
@@ -196,7 +236,7 @@ fn highlight_side(
                 offset = end;
             }
         }
-        if !spans.is_empty() {
+        if valid && !spans.is_empty() && offset == text.len() {
             highlighted[indices[row]] = Some(spans);
         }
     }
