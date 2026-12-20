@@ -1,4 +1,5 @@
 mod composer;
+mod keys;
 mod stream;
 
 use composer::Composer;
@@ -7,23 +8,24 @@ use diff_tool_native::{
     highlight::{self, Highlights},
     paint,
     rows::{self, Row},
-    selection::{Position, Selection},
+    selection::{self, Position, Selection},
     state::{self, UiState},
     wire::{
-        BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus,
-        Worktree,
+        AnchorSide, BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn,
+        TurnStatus, Worktree,
     },
 };
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, Entity, Focusable as _, InteractiveElement, IntoElement,
-    KeyBinding, ListAlignment, ListOffset, ListState, ParentElement, Render, Styled, Task, Window,
-    WindowBounds, WindowOptions, actions, div, list, prelude::*, px, size,
+    ListAlignment, ListOffset, ListState, ParentElement, Render, Styled, Task, Window,
+    WindowBounds, WindowOptions, div, list, prelude::*, px, size,
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    kbd::Kbd,
     label::Label,
 };
 use std::{
@@ -42,9 +44,7 @@ use stream::Stream;
 // Real (read-only) review
 // ---------------------------------------------------------------------------
 
-actions!(diff_view, [CopySelection]);
-
-const DIFF_CONTEXT: &str = "DiffView";
+use keys::DIFF_CONTEXT;
 
 struct Loaded {
     bootstrap: BootstrapResponse,
@@ -133,6 +133,8 @@ struct Review {
     worktree_task: Option<Task<()>>,
     diff_focus: gpui::FocusHandle,
     selection: Option<Selection>,
+    keyboard_cursor: Option<Position>,
+    pending_focus_diff: bool,
     ref_input: Entity<InputState>,
     ref_results: Vec<RefSuggestion>,
     ref_searching: bool,
@@ -319,6 +321,7 @@ impl Review {
         if bench.is_none() {
             link.focus_handle(cx).focus(window, cx);
         }
+        keys::init(cx);
         let (state_file, store, state_warning) = match state::state_path() {
             Some(path) => match state::try_load_from(&path) {
                 Ok(store) => (Some(path), store, None),
@@ -339,10 +342,6 @@ impl Review {
         let split = bench.is_none() && store.split;
         let single_file = bench.is_none() && store.single_file;
         let diff_focus = cx.focus_handle();
-        #[cfg(target_os = "macos")]
-        cx.bind_keys([KeyBinding::new("cmd-c", CopySelection, Some(DIFF_CONTEXT))]);
-        #[cfg(not(target_os = "macos"))]
-        cx.bind_keys([KeyBinding::new("ctrl-c", CopySelection, Some(DIFF_CONTEXT))]);
         Self {
             bench,
             link,
@@ -362,6 +361,8 @@ impl Review {
             worktree_task: None,
             diff_focus,
             selection: None,
+            keyboard_cursor: None,
+            pending_focus_diff: false,
             ref_input,
             ref_results: Vec::new(),
             ref_searching: false,
@@ -425,6 +426,8 @@ impl Review {
                         let files = file_map.len();
                         let reviewed = view.store.reviewed.get(&key).cloned().unwrap_or_default();
                         view.selection = None;
+                        view.keyboard_cursor = None;
+                        view.pending_focus_diff = true;
                         view.loaded = Some(Loaded {
                             bootstrap,
                             diff: Rc::new(diff),
@@ -510,6 +513,7 @@ impl Review {
     /// values captured when the switch started.
     fn apply_loaded_diff(&mut self, diff: DiffResponse, highlights: Highlights) {
         self.selection = None;
+        self.keyboard_cursor = None;
         let previous_id = self
             .loaded
             .as_ref()
@@ -910,6 +914,7 @@ impl Review {
         self.loaded = None;
         self.connection = None;
         self.selection = None;
+        self.keyboard_cursor = None;
         self.switching = false;
         self.switch_error = None;
         self.reset_worktrees();
@@ -1024,6 +1029,7 @@ impl Review {
         }
         if file_changed {
             self.selection = None;
+            self.keyboard_cursor = None;
         }
         cx.notify();
     }
@@ -1084,6 +1090,7 @@ impl Review {
         } else {
             Selection::single(position)
         };
+        self.keyboard_cursor = Some(position);
         if self.selection != Some(selection) {
             self.selection = Some(selection);
             cx.notify();
@@ -1103,8 +1110,179 @@ impl Review {
         true
     }
 
-    fn on_copy_selection(&mut self, _: &CopySelection, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_copy_selection(
+        &mut self,
+        _: &keys::CopySelection,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.copy_selection(cx);
+    }
+
+    fn on_focus_file_search(
+        &mut self,
+        _: &keys::FocusFileSearch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Loaded || self.loaded.is_none() {
+            return;
+        }
+        self.file_filter.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// Escape returns focus from the file filter, or clears the selection in
+    /// the diff view. Other controls keep their own escape behavior.
+    fn on_return_to_diff(
+        &mut self,
+        _: &keys::ReturnToDiff,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.phase != Phase::Loaded || self.loaded.is_none() {
+            return;
+        }
+        if self
+            .file_filter
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.diff_focus.focus(window, cx);
+            return;
+        }
+        if !self.diff_focus.is_focused(window) {
+            return;
+        }
+        if self.selection.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_next_file(&mut self, _: &keys::NextFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.next_file(cx);
+    }
+
+    fn on_previous_file(&mut self, _: &keys::PreviousFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.previous_file(cx);
+    }
+
+    fn on_next_hunk(&mut self, _: &keys::NextHunk, _: &mut Window, cx: &mut Context<Self>) {
+        self.next_hunk(cx);
+    }
+
+    fn on_previous_hunk(&mut self, _: &keys::PreviousHunk, _: &mut Window, cx: &mut Context<Self>) {
+        self.previous_hunk(cx);
+    }
+
+    fn on_move_selection_down(
+        &mut self,
+        _: &keys::MoveSelectionDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keyboard_step(1, false, cx);
+    }
+
+    fn on_move_selection_up(
+        &mut self,
+        _: &keys::MoveSelectionUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keyboard_step(-1, false, cx);
+    }
+
+    fn on_extend_selection_down(
+        &mut self,
+        _: &keys::ExtendSelectionDown,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keyboard_step(1, true, cx);
+    }
+
+    fn on_extend_selection_up(
+        &mut self,
+        _: &keys::ExtendSelectionUp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.keyboard_step(-1, true, cx);
+    }
+
+    /// Where a keyboard step starts: the remembered cursor, else the moving
+    /// end of a selection, else the first selectable line at the top of the
+    /// viewport for a downward step.
+    fn cursor_base(&self, diff: &DiffResponse, loaded: &Loaded, delta: isize) -> Option<Position> {
+        self.keyboard_cursor
+            .or_else(|| self.selection.as_ref().map(|selection| selection.focus()))
+            .or_else(|| {
+                if delta < 0 {
+                    return None;
+                }
+                let top = loaded.list.logical_scroll_top().item_ix;
+                loaded.rows.get(top..)?.iter().find_map(|row| match *row {
+                    Row::Line {
+                        file,
+                        hunk,
+                        left,
+                        right,
+                    } => left
+                        .or(right)
+                        .and_then(|line| selection::line_position(diff, file, hunk, line)),
+                    _ => None,
+                })
+            })
+    }
+
+    /// Move the keyboard cursor one line and extend a selection with Shift.
+    /// A plain move clears the selection; an extension stays on the anchor's
+    /// side inside its hunk, so the range always copies exact source lines.
+    fn keyboard_step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let diff = loaded.diff.clone();
+        let Some(base) = self.cursor_base(&diff, loaded, delta) else {
+            return;
+        };
+        if extend {
+            let Some(target) = selection::step_line_side(&diff, base, delta) else {
+                return;
+            };
+            let extended = self
+                .selection
+                .unwrap_or_else(|| Selection::single(base))
+                .extend(target);
+            let Some(extended) = extended else {
+                return;
+            };
+            self.selection = Some(extended);
+            self.keyboard_cursor = Some(target);
+            self.reveal_position(target, cx);
+        } else {
+            let Some(target) = selection::step_line(&diff, base, delta) else {
+                return;
+            };
+            self.selection = None;
+            self.keyboard_cursor = Some(target);
+            if self.single_file && target.file != loaded.selected_file {
+                self.goto_file(target.file, cx);
+            }
+            self.reveal_position(target, cx);
+        }
+        cx.notify();
+    }
+
+    /// Scroll the list so the cursor row is visible.
+    fn reveal_position(&mut self, position: Position, _: &mut Context<Self>) {
+        let Some(loaded) = &mut self.loaded else {
+            return;
+        };
+        if let Some(ix) = row_for_position(&loaded.rows, position) {
+            loaded.list.scroll_to_reveal_item(ix);
+        }
     }
 
     fn goto_file(&mut self, file: usize, cx: &mut Context<Self>) {
@@ -1114,6 +1292,7 @@ impl Review {
             .is_some_and(|loaded| loaded.selected_file != file && file < loaded.diff.files.len());
         if changes_file {
             self.selection = None;
+            self.keyboard_cursor = None;
         }
         let Some(loaded) = &mut self.loaded else {
             return;
@@ -1189,6 +1368,9 @@ impl Review {
         };
         if target != current {
             self.goto_file(target, cx);
+            if let Some(diff) = self.loaded.as_ref().map(|loaded| loaded.diff.clone()) {
+                self.keyboard_cursor = selection::first_line_of_file(&diff, target);
+            }
         }
     }
 
@@ -1201,7 +1383,9 @@ impl Review {
     }
 
     fn step_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let diff = self.loaded.as_ref().map(|loaded| loaded.diff.clone());
         let mut file_changed = false;
+        let mut landed_hunk = None;
         {
             let Some(loaded) = &mut self.loaded else {
                 return;
@@ -1218,6 +1402,10 @@ impl Review {
             if let Some(ix) = target {
                 let file = loaded.rows[ix].file();
                 file_changed = loaded.selected_file != file;
+                landed_hunk = loaded.rows.get(ix).and_then(|row| match *row {
+                    Row::Hunk { file, hunk } => Some((file, hunk)),
+                    _ => None,
+                });
                 loaded.selected_file = file;
                 loaded.list.scroll_to(ListOffset {
                     item_ix: ix,
@@ -1227,6 +1415,10 @@ impl Review {
         }
         if file_changed {
             self.selection = None;
+            self.keyboard_cursor = None;
+        }
+        if let (Some(diff), Some((file, hunk))) = (&diff, landed_hunk) {
+            self.keyboard_cursor = selection::first_line_of_hunk(diff, file, hunk);
         }
         if self.loaded.is_some() {
             cx.notify();
@@ -1282,7 +1474,7 @@ impl Review {
             )
     }
 
-    fn render_loaded(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_loaded(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let loaded = self.loaded.as_ref().expect("loaded phase");
         let theme = cx.theme().clone();
         let diff = loaded.diff.clone();
@@ -1436,7 +1628,19 @@ impl Review {
                 div()
                     .px_3()
                     .pb_2()
-                    .child(Input::new(&self.file_filter).aria_label("Find a file")),
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.file_filter).aria_label("Find a file")),
+                    )
+                    .children(
+                        Kbd::global_binding_for_action(&keys::FocusFileSearch, window)
+                            .map(Kbd::outline),
+                    ),
             )
             .child(rail_list);
 
@@ -1685,28 +1889,80 @@ impl Review {
                     })),
             )
             .child(
-                Button::new("prev-file")
-                    .small()
-                    .label("Prev file")
-                    .on_click(cx.listener(|this, _, _, cx| this.previous_file(cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("prev-file")
+                            .small()
+                            .label("Prev file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.previous_file(cx);
+                                this.diff_focus.focus(window, cx);
+                            })),
+                    )
+                    .children(
+                        Kbd::binding_for_action(&keys::PreviousFile, Some(DIFF_CONTEXT), window)
+                            .map(Kbd::outline),
+                    ),
             )
             .child(
-                Button::new("next-file")
-                    .small()
-                    .label("Next file")
-                    .on_click(cx.listener(|this, _, _, cx| this.next_file(cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("next-file")
+                            .small()
+                            .label("Next file")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.next_file(cx);
+                                this.diff_focus.focus(window, cx);
+                            })),
+                    )
+                    .children(
+                        Kbd::binding_for_action(&keys::NextFile, Some(DIFF_CONTEXT), window)
+                            .map(Kbd::outline),
+                    ),
             )
             .child(
-                Button::new("prev-hunk")
-                    .small()
-                    .label("Prev hunk")
-                    .on_click(cx.listener(|this, _, _, cx| this.previous_hunk(cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("prev-hunk")
+                            .small()
+                            .label("Prev hunk")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.previous_hunk(cx);
+                                this.diff_focus.focus(window, cx);
+                            })),
+                    )
+                    .children(
+                        Kbd::binding_for_action(&keys::PreviousHunk, Some(DIFF_CONTEXT), window)
+                            .map(Kbd::outline),
+                    ),
             )
             .child(
-                Button::new("next-hunk")
-                    .small()
-                    .label("Next hunk")
-                    .on_click(cx.listener(|this, _, _, cx| this.next_hunk(cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("next-hunk")
+                            .small()
+                            .label("Next hunk")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.next_hunk(cx);
+                                this.diff_focus.focus(window, cx);
+                            })),
+                    )
+                    .children(
+                        Kbd::binding_for_action(&keys::NextHunk, Some(DIFF_CONTEXT), window)
+                            .map(Kbd::outline),
+                    ),
             );
 
         let main = if diff.files.is_empty() {
@@ -1730,6 +1986,14 @@ impl Review {
                 .track_focus(&self.diff_focus)
                 .key_context(DIFF_CONTEXT)
                 .on_action(cx.listener(Self::on_copy_selection))
+                .on_action(cx.listener(Self::on_next_file))
+                .on_action(cx.listener(Self::on_previous_file))
+                .on_action(cx.listener(Self::on_next_hunk))
+                .on_action(cx.listener(Self::on_previous_hunk))
+                .on_action(cx.listener(Self::on_move_selection_down))
+                .on_action(cx.listener(Self::on_move_selection_up))
+                .on_action(cx.listener(Self::on_extend_selection_down))
+                .on_action(cx.listener(Self::on_extend_selection_up))
                 .child(
                     list(loaded.list.clone(), {
                         let main_diff = diff.clone();
@@ -1757,6 +2021,10 @@ impl Review {
             .flex_col()
             .bg(theme.background)
             .text_color(theme.foreground)
+            // Global actions that must reach the diff view from the file
+            // filter as well; the binding contexts keep text-field editing.
+            .on_action(cx.listener(Self::on_focus_file_search))
+            .on_action(cx.listener(Self::on_return_to_diff))
             .child(
                 div()
                     .flex()
@@ -1811,6 +2079,24 @@ impl Review {
     }
 }
 
+fn row_for_position(rows: &[Row], position: Position) -> Option<usize> {
+    rows.iter().position(|row| match (row, position.side) {
+        (
+            Row::Line {
+                file, hunk, left, ..
+            },
+            AnchorSide::Old,
+        ) => *file == position.file && *hunk == position.hunk && *left == Some(position.line),
+        (
+            Row::Line {
+                file, hunk, right, ..
+            },
+            AnchorSide::New,
+        ) => *file == position.file && *hunk == position.hunk && *right == Some(position.line),
+        _ => false,
+    })
+}
+
 fn filtered_file_indexes(diff: &DiffResponse, query: &str) -> Vec<usize> {
     let needle = query.to_lowercase();
     if needle.is_empty() {
@@ -1863,12 +2149,17 @@ fn timeline_fallback_message(source: DiffSource) -> Option<&'static str> {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(bench) = &self.bench {
             return bench.render(cx).into_any_element();
         }
         if self.phase == Phase::Loaded && self.loaded.is_some() {
-            self.render_loaded(cx).into_any_element()
+            // A fresh diff starts keyboard-only review without a pointer.
+            if self.pending_focus_diff {
+                self.pending_focus_diff = false;
+                self.diff_focus.focus(window, cx);
+            }
+            self.render_loaded(window, cx).into_any_element()
         } else {
             self.render_link(cx).into_any_element()
         }
@@ -4487,6 +4778,233 @@ mod tests {
         });
         cx.update(|_, cx| {
             assert_eq!(view.read(cx).selection_text().as_deref(), Some("café\t "));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn search_keystroke_focuses_filter_and_escape_returns(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-search-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        draw_window(cx);
+        // A loaded diff starts keyboard-only review with no pointer.
+        cx.update(|window, cx| assert!(view.read(cx).diff_focus.is_focused(window)));
+
+        cx.simulate_keystrokes(keys::SEARCH_KEYSTROKE);
+        cx.update(|window, cx| {
+            let filter = view.read(cx).file_filter.clone();
+            assert!(filter.read(cx).focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_keystrokes("b.");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).file_query, "b."));
+
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(view.read(cx).diff_focus.is_focused(window));
+            assert_eq!(view.read(cx).file_query, "b.");
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn keyboard_selects_lines_and_extends_same_side(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(selection_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-keys-selection-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        draw_window(cx);
+
+        // Rows: file, hunk, context, delete (old 2), delete (old 3), add,
+        // context, meta. The first down starts the cursor at the top line,
+        // the second moves onto the first delete.
+        cx.simulate_keystrokes("down");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).selection.is_none());
+            assert_eq!(
+                view.read(cx).keyboard_cursor,
+                Some(Position {
+                    file: 0,
+                    hunk: 0,
+                    line: 1,
+                    side: AnchorSide::Old,
+                })
+            );
+        });
+
+        // Shift+down selects the cursor line and the next old line.
+        cx.simulate_keystrokes("shift-down");
+        let expected = format!("café\t \n{}", selection_long_line());
+        cx.simulate_keystrokes(platform_copy_keystroke());
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        });
+
+        // Extending again skips the addition and keeps the old side.
+        cx.simulate_keystrokes("shift-down");
+        let with_end = format!("{expected}\nend");
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).selection_text().as_deref(),
+                Some(with_end.as_str())
+            );
+            let selection = view.read(cx).selection.expect("selection");
+            assert_eq!(selection.anchor().side, AnchorSide::Old);
+            assert_eq!(selection.focus().side, AnchorSide::Old);
+        });
+
+        // Shift+up shrinks the range back to the first two old lines.
+        cx.simulate_keystrokes("shift-up");
+        cx.simulate_keystrokes(platform_copy_keystroke());
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some(expected.as_str()));
+        });
+
+        // Shift+up once more collapses to the cursor line.
+        cx.simulate_keystrokes("shift-up");
+        cx.simulate_keystrokes(platform_copy_keystroke());
+        cx.update(|_, cx| {
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("café\t "));
+        });
+
+        // A plain move clears the selection but keeps the cursor going.
+        cx.simulate_keystrokes("down");
+        cx.update(|_, cx| {
+            assert!(view.read(cx).selection.is_none());
+            assert_eq!(
+                view.read(cx).keyboard_cursor,
+                Some(Position {
+                    file: 0,
+                    hunk: 0,
+                    line: 2,
+                    side: AnchorSide::Old,
+                })
+            );
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn keyboard_keys_jump_files_and_hunks(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-keys-nav-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        shrink_for_scroll(cx);
+
+        cx.simulate_keystrokes("alt-down");
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.list.logical_scroll_top().item_ix, 1);
+            assert_eq!(loaded.selected_file, 0);
+            assert_eq!(
+                view.read(cx).keyboard_cursor,
+                Some(Position {
+                    file: 0,
+                    hunk: 0,
+                    line: 0,
+                    side: AnchorSide::Old,
+                })
+            );
+        });
+
+        cx.simulate_keystrokes("shift-alt-down");
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 1);
+            assert!(view.read(cx).selection.is_none());
+            assert_eq!(
+                view.read(cx).keyboard_cursor,
+                Some(Position {
+                    file: 1,
+                    hunk: 0,
+                    line: 0,
+                    side: AnchorSide::New,
+                })
+            );
+        });
+
+        cx.simulate_keystrokes("alt-up");
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert_eq!(loaded.selected_file, 0);
+            assert_eq!(loaded.list.logical_scroll_top().item_ix, 4);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn text_field_keeps_its_editing_and_focus_keys(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(selection_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-keys-input-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        let input = cx.update(|_, cx| view.read(cx).target_input.clone());
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("keep me", window, cx);
+            });
+            input.focus_handle(cx).focus(window, cx);
+        });
+        draw_window(cx);
+
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("shift-down");
+        cx.simulate_keystrokes("alt-down");
+        cx.simulate_keystrokes("alt-up");
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert_eq!(input.read(cx).value(), "keep me");
+            assert!(input.read(cx).focus_handle(cx).is_focused(window));
+            assert!(view.read(cx).selection.is_none());
         });
         let _ = std::fs::remove_file(&state_path);
     }

@@ -64,6 +64,112 @@ impl Selection {
     }
 }
 
+/// Where a keyboard cursor rests on a source line: the new side when the
+/// line has a new number (as a click on the line does), else the old side.
+/// Metadata lines have no cursor position.
+pub fn line_position(
+    diff: &DiffResponse,
+    file: usize,
+    hunk: usize,
+    line: usize,
+) -> Option<Position> {
+    Position::for_line(diff, file, hunk, line, AnchorSide::New)
+        .or_else(|| Position::for_line(diff, file, hunk, line, AnchorSide::Old))
+}
+
+/// Move a keyboard cursor `delta` selectable lines through the reading order
+/// of the whole diff: file by file, hunk by hunk, line by line. The cursor
+/// lands on [`line_position`], so a context line is one step even though both
+/// sides can anchor it.
+pub fn step_line(diff: &DiffResponse, from: Position, delta: isize) -> Option<Position> {
+    diff.files
+        .get(from.file)?
+        .hunks
+        .get(from.hunk)?
+        .lines
+        .get(from.line)?;
+    let forward = delta > 0;
+    let mut file = from.file;
+    let mut hunk = from.hunk;
+    let mut line = from.line;
+    for _ in 0..delta.unsigned_abs() {
+        let mut next = neighbor_line(diff, file, hunk, line, forward)?;
+        while line_position(diff, next.0, next.1, next.2).is_none() {
+            next = neighbor_line(diff, next.0, next.1, next.2, forward)?;
+        }
+        (file, hunk, line) = next;
+    }
+    line_position(diff, file, hunk, line)
+}
+
+/// The line right after (or before) one line, crossing hunk and file edges.
+fn neighbor_line(
+    diff: &DiffResponse,
+    file: usize,
+    hunk: usize,
+    line: usize,
+    forward: bool,
+) -> Option<(usize, usize, usize)> {
+    if forward {
+        let lines = diff.files.get(file)?.hunks.get(hunk)?.lines.len();
+        if line + 1 < lines {
+            return Some((file, hunk, line + 1));
+        }
+        if hunk + 1 < diff.files[file].hunks.len() {
+            return Some((file, hunk + 1, 0));
+        }
+        if file + 1 < diff.files.len() {
+            return Some((file + 1, 0, 0));
+        }
+        None
+    } else {
+        if line > 0 {
+            return Some((file, hunk, line - 1));
+        }
+        if hunk > 0 {
+            let previous = diff.files[file].hunks[hunk - 1].lines.len() - 1;
+            return Some((file, hunk - 1, previous));
+        }
+        if file > 0 {
+            let hunks = diff.files[file - 1].hunks.len() - 1;
+            let previous = diff.files[file - 1].hunks[hunks].lines.len() - 1;
+            return Some((file - 1, hunks, previous));
+        }
+        None
+    }
+}
+
+/// Move toward the next line that carries `from`'s side, never leaving the
+/// hunk, so a same-side range extension keeps one valid anchor. Additions
+/// have no old side and deletions have no new side; they are skipped.
+pub fn step_line_side(diff: &DiffResponse, from: Position, delta: isize) -> Option<Position> {
+    let lines = &diff.files.get(from.file)?.hunks.get(from.hunk)?.lines;
+    let mut line = from.line as isize;
+    loop {
+        line += delta;
+        if line < 0 || line as usize >= lines.len() {
+            return None;
+        }
+        if let Some(position) =
+            Position::for_line(diff, from.file, from.hunk, line as usize, from.side)
+        {
+            return Some(position);
+        }
+    }
+}
+
+/// The first selectable line of a hunk, for keyboard hunk jumps.
+pub fn first_line_of_hunk(diff: &DiffResponse, file: usize, hunk: usize) -> Option<Position> {
+    let lines = &diff.files.get(file)?.hunks.get(hunk)?.lines;
+    (0..lines.len()).find_map(|line| line_position(diff, file, hunk, line))
+}
+
+/// The first selectable line of a file, for keyboard file jumps.
+pub fn first_line_of_file(diff: &DiffResponse, file: usize) -> Option<Position> {
+    let hunks = &diff.files.get(file)?.hunks;
+    (0..hunks.len()).find_map(|hunk| first_line_of_hunk(diff, file, hunk))
+}
+
 fn number(line: &DiffLine, side: AnchorSide) -> Option<u32> {
     match (side, line.kind) {
         (_, DiffLineType::Meta)
@@ -228,6 +334,64 @@ mod tests {
         assert_eq!(Position::for_line(&diff, 0, 0, 3, New), Some(pos(3, New)));
         assert!(Position::for_line(&diff, 0, 0, 5, Old).is_none());
         assert!(Position::for_line(&diff, 1, 0, 0, Old).is_none());
+    }
+
+    #[test]
+    fn keyboard_cursor_walks_lines_once_and_lands_on_a_clickable_side() {
+        let diff = fixture();
+        // Line order: context (5/8), delete (6), meta (skipped), add (9),
+        // context (7/10). The cursor rests on the new side when it exists.
+        assert_eq!(
+            step_line(&diff, pos(0, Old), 1),
+            Some(pos(1, Old)),
+            "a context line is one step"
+        );
+        assert_eq!(step_line(&diff, pos(1, Old), 1), Some(pos(3, New)));
+        assert_eq!(step_line(&diff, pos(3, New), 1), Some(pos(4, New)));
+        assert_eq!(
+            step_line(&diff, pos(4, New), 1),
+            None,
+            "no line after the last"
+        );
+        assert_eq!(
+            step_line(&diff, pos(0, New), -1),
+            None,
+            "no line before the first"
+        );
+        assert_eq!(step_line(&diff, pos(3, New), -1), Some(pos(1, Old)));
+        assert_eq!(step_line(&diff, pos(4, New), -2), Some(pos(1, Old)));
+    }
+
+    #[test]
+    fn extension_walk_stays_in_the_hunk_and_on_one_side() {
+        let diff = fixture();
+        assert_eq!(step_line_side(&diff, pos(0, Old), 1), Some(pos(1, Old)));
+        assert_eq!(
+            step_line_side(&diff, pos(1, Old), 1),
+            Some(pos(4, Old)),
+            "skips the addition that has no old side"
+        );
+        assert_eq!(
+            step_line_side(&diff, pos(0, New), 1),
+            Some(pos(3, New)),
+            "skips the deletion that has no new side"
+        );
+        assert_eq!(step_line_side(&diff, pos(3, New), 1), Some(pos(4, New)));
+        assert_eq!(step_line_side(&diff, pos(4, New), -1), Some(pos(3, New)));
+        // Old lines 6 and 7 stay contiguous through the meta and added lines,
+        // so the extension is valid.
+        assert_eq!(step_line_side(&diff, pos(4, Old), -1), Some(pos(1, Old)));
+    }
+
+    #[test]
+    fn first_lines_skip_metadata_for_hunk_and_file_jumps() {
+        let mut diff = fixture();
+        assert_eq!(first_line_of_hunk(&diff, 0, 0), Some(pos(0, New)));
+        assert_eq!(first_line_of_file(&diff, 0), Some(pos(0, New)));
+        assert_eq!(first_line_of_file(&diff, 1), None);
+        // A hunk that opens on meta lines still finds its first line.
+        diff.files[0].hunks[0].lines[0].kind = DiffLineType::Meta;
+        assert_eq!(first_line_of_hunk(&diff, 0, 0), Some(pos(1, Old)));
     }
 
     #[test]
