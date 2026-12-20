@@ -79,19 +79,38 @@ impl Connection {
             return Err("Review link must point to the service root".to_string());
         }
 
+        // Pin name-based loopback hosts to resolved loopback addresses so a
+        // resolver answer cannot redirect credentials to another local process.
+        let pinned = match url.host() {
+            Some(Host::Domain(domain)) => {
+                let domain = domain.to_string();
+                let port = url.port().unwrap_or(80);
+                use std::net::ToSocketAddrs;
+                let addrs: Vec<std::net::SocketAddr> = (domain.as_str(), port)
+                    .to_socket_addrs()
+                    .map_err(|_| "Review link host could not be resolved".to_string())?
+                    .collect();
+                if addrs.is_empty() || !addrs.iter().all(|a| a.ip().is_loopback()) {
+                    return Err("Review link must point to a loopback address".to_string());
+                }
+                Some((domain, addrs))
+            }
+            _ => None,
+        };
+
         let mut token_raw = None;
         let mut session = None;
         let mut turn_id = None;
         let mut worktree = None;
         let mut source_raw = None;
         let mut base = None;
-        let mut target = None;
+        let target: Option<String> = None; // URL target is ignored, like the browser.
         let mut seen = HashSet::new();
         for (key, value) in url.query_pairs() {
             let key_name = key.as_ref();
             let known = matches!(
                 key_name,
-                "token" | "session" | "turnId" | "worktree" | "source" | "base" | "target"
+                "token" | "session" | "turnId" | "worktree" | "source" | "base"
             );
             if !known {
                 continue;
@@ -108,7 +127,6 @@ impl Connection {
                 "worktree" => worktree = value,
                 "source" => source_raw = value,
                 "base" => base = value,
-                "target" => target = value,
                 _ => {}
             }
         }
@@ -157,7 +175,11 @@ impl Connection {
         origin.set_fragment(None);
         origin.set_path("/");
 
-        let client = Client::builder()
+        let mut client_builder = Client::builder();
+        if let Some((domain, addrs)) = &pinned {
+            client_builder = client_builder.resolve_to_addrs(domain, addrs);
+        }
+        let client = client_builder
             .redirect(Policy::none())
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
@@ -260,6 +282,22 @@ impl Connection {
         if let Some(host) = self.origin.host_str() {
             text = text.replace(host, "[redacted]");
         }
+        // Drop any URL entirely: encoded secrets can hide inside one.
+        let mut cleaned = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(start) = ["http://", "https://"]
+            .iter()
+            .filter_map(|p| rest.find(p))
+            .min()
+        {
+            cleaned.push_str(&rest[..start]);
+            rest = &rest[start..];
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+            cleaned.push_str("[url]");
+            rest = &rest[end..];
+        }
+        cleaned.push_str(rest);
+        let text = cleaned;
         text.chars().take(200).collect()
     }
 
@@ -536,7 +574,7 @@ mod tests {
             json_response(200, &diff(DiffSource::Worktree)),
         ]);
         let link = format!(
-            "{}?token=super-secret-token&source=worktree&worktree=%2Ftmp%2Fwork%20tree&base=main&target=feature%2Fx",
+            "{}?token=super-secret-token&source=worktree&worktree=%2Ftmp%2Fwork%20tree&base=main&target=ignored",
             server.url
         );
         let connection = Connection::parse(&link).expect("valid link");
@@ -554,7 +592,7 @@ mod tests {
         assert!(!requests[0].target.contains("super-secret-token"));
         assert_eq!(
             requests[1].target,
-            "/api/diff?source=worktree&worktree=%2Ftmp%2Fwork+tree&target=feature%2Fx&base=main"
+            "/api/diff?source=worktree&worktree=%2Ftmp%2Fwork+tree&base=main"
         );
         assert_eq!(
             requests[1].header("x-diff-tool-token"),
