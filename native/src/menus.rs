@@ -1,5 +1,36 @@
 use super::*;
+use gpui::AnimationExt as _;
 use gpui_kit::component::{Theme, ThemeMode};
+
+thread_local! {
+    // Last pressed action and its press count. The UI is single-threaded.
+    static PRESS: std::cell::RefCell<(String, u64)> = const { std::cell::RefCell::new((String::new(), 0)) };
+}
+
+/// Record a press on `id` so `pulse` plays a short feedback animation.
+pub(super) fn mark_press(id: &str) {
+    PRESS.with(|press| {
+        let mut press = press.borrow_mut();
+        press.0 = id.to_owned();
+        press.1 += 1;
+    });
+}
+
+/// Wrap `el` in a 240 ms dip-and-recover animation right after `mark_press(id)`.
+pub(super) fn pulse(id: &str, el: impl IntoElement + 'static) -> gpui::AnyElement {
+    let (key, seq) = PRESS.with(|press| press.borrow().clone());
+    if seq == 0 || key != id {
+        return el.into_any_element();
+    }
+    div()
+        .child(el)
+        .with_animation(
+            gpui::SharedString::from(format!("press-{id}-{seq}")),
+            gpui::Animation::new(std::time::Duration::from_millis(240)),
+            |this, t| this.opacity(0.45 + 0.55 * t),
+        )
+        .into_any_element()
+}
 
 pub(super) fn set_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
@@ -17,6 +48,37 @@ pub(super) fn set_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
             colors.input = colors.border;
         });
     }
+}
+
+pub(super) fn glyph(path: &'static str) -> gpui::Svg {
+    gpui::svg().path(path).size(px(15.)).flex_none()
+}
+
+pub(super) fn toolbar_button(
+    id: &'static str,
+    icon: &'static str,
+    label: &str,
+    cx: &App,
+) -> Button {
+    Button::new(id)
+        .ghost()
+        .small()
+        .h(px(28.))
+        .accessibility_label(label.to_owned())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_sm()
+                .child(glyph(icon).text_color(cx.theme().muted_foreground))
+                .child(label.to_owned())
+                .child(
+                    glyph("icons/chevron-down.svg")
+                        .size(px(12.))
+                        .text_color(cx.theme().muted_foreground),
+                ),
+        )
 }
 
 pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
@@ -49,8 +111,10 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
             );
         }
         let entity = entity.clone();
-        content = content.child(choice(id.into(), label.into(), active).on_click(
-            move |_, window, cx| {
+        content = content.child(pulse(
+            id,
+            choice(id.into(), label.into(), active).on_click(move |_, window, cx| {
+                mark_press(id);
                 entity.update(cx, |view, cx| {
                     match id {
                         "view-unified" | "view-split" if !active => view.toggle_layout(cx),
@@ -77,7 +141,7 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                     }
                     cx.notify();
                 })
-            },
+            }),
         ));
     }
     content.into_any_element()
@@ -159,18 +223,22 @@ pub(super) fn sessions(
     for (ix, (target, label, detail)) in destinations.into_iter().enumerate() {
         let active = review.selected_session == target;
         let entity = entity.clone();
-        content = content.child(
-            choice(format!("recipient-{ix}"), label.clone(), active)
+        let press_id = format!("recipient-{ix}");
+        let press_for_click = press_id.clone();
+        content = content.child(pulse(
+            &press_id,
+            choice(press_id.clone(), label.clone(), active)
                 .tooltip(format!("{label} · {detail}"))
                 .disabled(review.switching)
                 .on_click(move |_, _, cx| {
+                    mark_press(&press_for_click);
                     if !active {
                         entity.update(cx, |view, cx| {
                             view.select_session(target.clone(), cx.theme().mode.is_dark(), cx)
                         });
                     }
                 }),
-        );
+        ));
     }
     if !review.on_linked_worktree(loaded) {
         let mut turns = div()
@@ -189,10 +257,14 @@ pub(super) fn sessions(
             if !captured {
                 label.push_str(" (capturing)");
             }
-            turns = turns.child(
-                choice(format!("turn-{id}"), label, false)
+            let press_id = format!("turn-{id}");
+            let press_for_click = press_id.clone();
+            turns = turns.child(pulse(
+                &press_id,
+                choice(press_id.clone(), label, false)
                     .disabled(!captured || review.switching)
                     .on_click(move |_, _, cx| {
+                        mark_press(&press_for_click);
                         entity.update(cx, |view, cx| {
                             view.switch_to(
                                 DiffSource::Turn,
@@ -204,7 +276,7 @@ pub(super) fn sessions(
                             )
                         })
                     }),
-            );
+            ));
         }
         if !ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
             turns = turns.child(div().text_color(cx.theme().muted_foreground).child(message));
@@ -212,6 +284,22 @@ pub(super) fn sessions(
         content = content.child(turns);
     }
     Some(content.into_any_element())
+}
+
+fn ref_detail(item: &RefSuggestion) -> (&'static str, &str) {
+    let detail = item.detail.as_deref().unwrap_or_default();
+    match item.kind {
+        RefKind::Branch => {
+            let (kind, subject) = detail.split_once(" · ").unwrap_or((detail, ""));
+            match kind {
+                "Local branch" => ("Local", subject),
+                "Remote branch" => ("Remote", subject),
+                _ => ("Branch", detail),
+            }
+        }
+        RefKind::Tag => ("Tag", if detail == "Tag" { "" } else { detail }),
+        RefKind::Commit => ("Commit", detail),
+    }
 }
 
 pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
@@ -258,15 +346,14 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
         }
         .read(cx)
         .value();
-        let select = |id: String, label: String, value: String, detail: String| {
+        let select = |press_id: String, value: String| {
             let entity = entity.clone();
-            choice(id, label, current.as_ref() == value)
-                .tooltip(detail)
-                .on_click(move |_, window, cx| {
-                    entity.update(cx, |view, cx| {
-                        view.set_comparison_ref(role, value.clone(), window, cx)
-                    });
-                })
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                mark_press(&press_id);
+                entity.update(cx, |view, cx| {
+                    view.set_comparison_ref(role, value.clone(), window, cx)
+                });
+            }
         };
         let field = if role == CompareRole::Target {
             "target"
@@ -278,11 +365,15 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
                 .into_iter()
                 .enumerate()
             {
-                content = content.child(select(
-                    format!("compare-{field}-choice-{ix}"),
-                    preset.display_label(),
-                    preset.value,
-                    preset.detail,
+                let press_id = format!("compare-{field}-choice-{ix}");
+                content = content.child(pulse(
+                    &press_id,
+                    choice(
+                        press_id.clone(),
+                        preset.display_label(),
+                        current.as_ref() == preset.value,
+                    )
+                    .on_click(select(press_id.clone(), preset.value)),
                 ));
             }
         }
@@ -294,24 +385,63 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
                 cx,
             ));
         }
+        let mut results = div()
+            .id("ref-list")
+            .max_h(px(184.))
+            .overflow_y_scroll()
+            .mt_1();
         for (ix, item) in review.ref_results.iter().enumerate() {
-            let kind = match item.kind {
-                RefKind::Branch => "Branch",
-                RefKind::Tag => "Tag",
-                RefKind::Commit => "Commit",
-            };
-            content = content.child(select(
-                format!("ref-chip-{ix}"),
-                format!("{kind}   {}", item.name),
-                item.name.clone(),
-                format!(
-                    "{}  {}",
-                    item.name,
-                    item.detail.as_deref().unwrap_or_default()
-                ),
+            let (kind, subject) = ref_detail(item);
+            let selected = current.as_ref() == item.name;
+            let theme = cx.theme();
+            let press_id = format!("ref-chip-{ix}");
+            results = results.child(pulse(
+                &press_id,
+                div()
+                    .id(("ref-chip", ix))
+                    .debug_selector(move || format!("ref-chip-{ix}"))
+                    .w_full()
+                    .min_w_0()
+                    .px_2()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .rounded_md()
+                    .when(selected, |row| row.bg(theme.accent))
+                    .hover(|s| s.bg(theme.accent))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(kind),
+                            ),
+                    )
+                    .when(!subject.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .mt_0p5()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(subject.to_owned()),
+                        )
+                    })
+                    .on_click(select(press_id.clone(), item.name.clone())),
             ));
         }
-        return content.into_any_element();
+        return content.child(results).into_any_element();
     }
     let toggle = entity.clone();
     content = content.child(
@@ -453,7 +583,8 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
             &review.base_input,
             "choose-base",
         ))
-        .child(
+        .child(crate::menus::pulse(
+            "apply-comparison",
             Button::new("apply-comparison")
                 .debug_selector(|| "apply-comparison".into())
                 .primary()
@@ -461,12 +592,13 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
                 .label("Apply comparison")
                 .disabled(review.switching)
                 .on_click(move |_, window, cx| {
+                    mark_press("apply-comparison");
                     apply.update(cx, |view, cx| {
                         view.compare_open = false;
                         view.apply_comparison(source, window, cx);
                         cx.notify();
                     })
                 }),
-        )
+        ))
         .into_any_element()
 }

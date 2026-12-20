@@ -420,7 +420,7 @@ impl Review {
                         != Some(this.ref_input.read(cx).value().trim()) =>
                 {
                     this.reset_refs();
-                    if !this.ref_input.read(cx).value().is_empty() {
+                    if this.picking_ref.is_some() {
                         let generation = this.ref_generation;
                         this.ref_task = Some(cx.spawn_in(window, async move |this, cx| {
                             cx.background_executor()
@@ -3419,14 +3419,23 @@ impl Review {
             .connection
             .as_ref()
             .and_then(Connection::selected_worktree);
-        let repo_label = match worktree.and_then(|path| {
+        let linked = worktree.and_then(|path| {
             self.worktrees
                 .as_ref()?
                 .iter()
                 .find(|entry| entry.path == path)
-        }) {
-            Some(entry) => format!("{} / {} · {}", repo.name, entry.name, entry.branch),
-            None => format!("{} · {}", repo.name, repo.branch),
+        });
+        let branch = linked.map_or(repo.branch.as_str(), |entry| entry.branch.as_str());
+        let context = match linked {
+            Some(entry) if entry.name != branch && entry.name != repo.name => {
+                format!("{} / {branch}", entry.name)
+            }
+            _ => branch.to_owned(),
+        };
+        let accent = if theme.mode.is_dark() {
+            gpui::rgb(0x86d5cb)
+        } else {
+            gpui::rgb(0x167971)
         };
         let session_label = self
             .connection
@@ -3445,10 +3454,10 @@ impl Review {
                         name
                     }
                 }
-                SelectedSession::Manual => "Copy prompt manually".to_string(),
-                SelectedSession::Unselected => "Select agent session".to_string(),
+                SelectedSession::Manual => "Clipboard".to_string(),
+                SelectedSession::Unselected => "Recipient".to_string(),
             })
-            .unwrap_or_else(|| "Select agent session".to_string());
+            .unwrap_or_else(|| "Recipient".to_string());
         let comparison_label = if diff.label.is_empty() {
             format!("{} vs {}", diff.target, diff.base)
         } else {
@@ -3461,18 +3470,16 @@ impl Review {
                 text
             }
         };
-        let comparison_detail = comparison_label.clone();
-        let comparison_label = limit_label(comparison_label, if compact { 18 } else { 32 });
-        let session_label = limit_label(session_label, if compact { 14 } else { 24 });
+        let comparison_label = limit_label(comparison_label, if compact { 16 } else { 28 });
+        let session_label = limit_label(session_label, if compact { 10 } else { 18 });
         let view_label = if split { "Split" } else { "Unified" };
         let entity_for_content = entity.clone();
         let entity_for_compare_open = entity.clone();
         let compare_popover = Popover::new("compare-picker")
             .open(self.compare_open)
             .trigger(
-                Button::new("compare")
-                    .tooltip(comparison_detail)
-                    .label(format!("{comparison_label} \u{25be}"))
+                menus::toolbar_button("compare", "icons/git-compare.svg", &comparison_label, cx)
+                    .bg(theme.muted.opacity(0.65))
                     .debug_selector(|| "compare-picker".into()),
             )
             .on_open_change(move |open, _, cx| {
@@ -3490,18 +3497,34 @@ impl Review {
         let entity_for_view = entity.clone();
         let view_popover = Popover::new("view-picker")
             .trigger(
-                Button::new("view")
-                    .label(format!("{view_label} \u{25be}"))
-                    .debug_selector(|| "view-picker".into()),
+                menus::toolbar_button(
+                    "view",
+                    if split {
+                        "icons/columns-2.svg"
+                    } else {
+                        "icons/rows-2.svg"
+                    },
+                    view_label,
+                    cx,
+                )
+                .debug_selector(|| "view-picker".into()),
             )
             .content(move |_, _, cx| view_content(&entity_for_view, cx));
         let entity_for_session = entity.clone();
         let session_popover = self.connection.is_some().then(|| {
             Popover::new("session-picker")
                 .trigger(
-                    Button::new("session")
-                        .label(format!("{session_label} \u{25be}"))
-                        .debug_selector(|| "session-picker".into()),
+                    menus::toolbar_button(
+                        "session",
+                        if self.selected_session == SelectedSession::Manual {
+                            "icons/clipboard.svg"
+                        } else {
+                            "icons/send.svg"
+                        },
+                        &session_label,
+                        cx,
+                    )
+                    .debug_selector(|| "session-picker".into()),
                 )
                 .content(move |_, _, cx| {
                     let review = entity_for_session.read(cx);
@@ -3569,7 +3592,31 @@ impl Review {
                     .text_color(theme.muted_foreground)
                     .child(mode_label),
             )
-            .child(
+            .when(!compact && summary.files > 0, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .mr_3()
+                        .text_xs()
+                        .font_family(theme.mono_font_family.clone())
+                        .child(
+                            div()
+                                .text_color(theme.success)
+                                .child(format!("+{}", summary.additions)),
+                        )
+                        .child(
+                            div()
+                                .text_color(theme.danger)
+                                .child(format!("−{}", summary.deletions)),
+                        ),
+                )
+            })
+            .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+            .child(crate::menus::pulse(
+                "batch",
                 Button::new("batch")
                     .small()
                     .label(format!("Batch ({drafts})"))
@@ -3580,18 +3627,23 @@ impl Review {
                             || self.switching,
                     )
                     .debug_selector(|| "batch".into())
-                    .on_click(cx.listener(|view, _, _, cx| view.open_delivery(cx))),
-            )
-            .child(
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        crate::menus::mark_press("batch");
+                        view.open_delivery(cx)
+                    })),
+            ))
+            .child(crate::menus::pulse(
+                "copy-selection",
                 Button::new("copy-selection")
                     .small()
                     .label(if compact { "Copy" } else { "Copy selection" })
                     .disabled(!copy_enabled)
                     .debug_selector(|| "copy-selection".into())
                     .on_click(cx.listener(|this, _, _, cx| {
+                        crate::menus::mark_press("copy-selection");
                         this.copy_selection(cx);
                     })),
-            )
+            ))
             .child(
                 div()
                     .flex()
@@ -4044,16 +4096,13 @@ impl Review {
                 .into_any_element()
         };
 
-        // One 40 px toolbar: repo and worktree on the left, then the
-        // comparison, view and session pickers, then the summary. Narrow
-        // windows truncate the repo label first and collapse the rail before
-        // any control clips.
+        // Keep the repository visible when a generated worktree name is long.
         let toolbar = div()
             .flex_none()
             .h(px(40.))
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .px_3()
             .border_b_1()
             .border_color(theme.border)
@@ -4061,25 +4110,43 @@ impl Review {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .mr_2()
                     .text_sm()
-                    .child(repo_label),
+                    .child(
+                        menus::glyph("icons/folder-git.svg")
+                            .size(px(17.))
+                            .text_color(accent),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(if compact { 110. } else { 210. }))
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(repo.name.clone()),
+                    )
+                    .when(!compact && !context.is_empty(), |left| {
+                        left.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .ml_1()
+                                .text_color(theme.muted_foreground)
+                                .child(menus::glyph("icons/git-branch.svg").size(px(13.)))
+                                .child(div().flex_1().min_w_0().truncate().child(context)),
+                        )
+                    }),
             )
             .child(compare_popover)
+            .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
             .child(view_popover)
-            .children(session_popover)
-            .when(!compact, |bar| {
-                bar.child(
-                    div()
-                        .flex_none()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "+{} −{} · {} files",
-                            summary.additions, summary.deletions, summary.files
-                        )),
-                )
-            });
+            .children(session_popover);
 
         div()
             .size_full()
@@ -4780,7 +4847,7 @@ fn main() -> std::io::Result<()> {
         None => Vec::new(),
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             cx.on_window_closed(|cx, _| {
@@ -5387,17 +5454,46 @@ mod tests {
         cx.update(|_, cx| assert_eq!(view.read(cx).phase, Phase::Loaded));
 
         let ref_input = cx.update(|_, cx| view.read(cx).ref_input.clone());
-        cx.update(|window, cx| {
-            ref_input.update(cx, |state, cx| state.set_value("feat", window, cx));
-            view.update(cx, |view, cx| view.search_refs(window, cx));
-        });
+        draw_window(cx);
+        click_selector(cx, "compare-picker", Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        click_selector(cx, "compare-Branch", Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        click_selector(cx, "choose-target", Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.simulate_input("feat");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(ref_input.read(cx).value(), "feat"));
+        cx.executor().advance_clock(Duration::from_millis(200));
         cx.run_until_parked();
         cx.update(|_, cx| {
             let view = view.read(cx);
+            assert_eq!(view.ref_query.as_deref(), Some("feat"));
             assert_eq!(view.ref_results.len(), 1);
             assert_eq!(view.ref_results[0].name, "feature/x");
             assert_eq!(view.ref_results[0].kind, RefKind::Branch);
             assert!(!view.ref_searching);
+        });
+        cx.simulate_keystrokes("backspace backspace backspace backspace");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(ref_input.read(cx).value(), ""));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.ref_query.as_deref(), Some(""));
+            assert_eq!(view.ref_results.len(), 1);
+            assert!(!view.ref_searching);
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.compare_open = false;
+                view.picking_ref = None;
+                cx.notify();
+            });
         });
 
         cx.update(|window, cx| {

@@ -228,13 +228,17 @@ impl Tray {
                         })),
                 );
             if direct {
-                actions = actions.child(
+                actions = actions.child(crate::menus::pulse(
+                    "delivery-send",
                     Button::new("delivery-send")
                         .debug_selector(|| "delivery-send".into())
                         .primary()
                         .label(format!("Send ({})", self.ids.len()))
-                        .on_click(cx.listener(|view, _, _, cx| view.request_delivery(true, cx))),
-                );
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            crate::menus::mark_press("delivery-send");
+                            view.request_delivery(true, cx)
+                        })),
+                ));
                 "Delivery preview"
             } else {
                 "Copy to your agent"
@@ -282,14 +286,18 @@ impl Tray {
                         ))),
                 );
             }
-            actions = actions.child(
+            actions = actions.child(crate::menus::pulse(
+                "delivery-preview",
                 Button::new("delivery-preview")
                     .debug_selector(|| "delivery-preview".into())
                     .primary()
                     .label(format!("Preview ({})", self.ids.len()))
                     .disabled(self.busy || self.ids.is_empty())
-                    .on_click(cx.listener(|view, _, _, cx| view.request_delivery(false, cx))),
-            );
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        crate::menus::mark_press("delivery-preview");
+                        view.request_delivery(false, cx)
+                    })),
+            ));
             "Batch"
         };
         div()
