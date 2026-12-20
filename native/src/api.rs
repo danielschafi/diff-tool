@@ -224,6 +224,16 @@ impl Connection {
         self.worktree.as_deref()
     }
 
+    /// The session pinned in the review link, if any.
+    pub fn pinned_session(&self) -> Option<&str> {
+        self.session.as_deref()
+    }
+
+    /// The base ref requested in the review link, if any.
+    pub fn requested_base(&self) -> Option<&str> {
+        self.base.as_deref()
+    }
+
     /// A copy of this connection pointed at another review worktree.
     ///
     /// Mirrors the browser's worktree switch: authentication (token and Pi

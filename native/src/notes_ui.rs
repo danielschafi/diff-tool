@@ -57,6 +57,37 @@ pub fn format_anchor_label(anchor: &Anchor) -> String {
 pub struct NoteLayout {
     pub by_row: HashMap<usize, Vec<usize>>,
     pub detached: Vec<usize>,
+    pub sides: HashMap<usize, AnchorSide>,
+    pub relocated_hints: HashMap<usize, String>,
+}
+
+fn relocated_hint_for(
+    anchor: &Anchor,
+    marker: &crate::review::markers::Marker,
+    files: &[DiffFile],
+) -> Option<String> {
+    let (saved_start, saved_end) = match marker.side {
+        AnchorSide::Old => (anchor.old_line, anchor.end_old_line.or(anchor.old_line)),
+        AnchorSide::New => (anchor.new_line, anchor.end_new_line.or(anchor.new_line)),
+    };
+    let lines = &files.get(marker.file)?.hunks.get(marker.hunk)?.lines;
+    let line_num = |row_ix: usize| -> Option<u32> {
+        let line = lines.get(row_ix)?;
+        match marker.side {
+            AnchorSide::Old => line.old_line,
+            AnchorSide::New => line.new_line,
+        }
+    };
+    let resolved_start = line_num(marker.start_row);
+    let resolved_end = line_num(marker.end_row);
+    if resolved_start == saved_start && resolved_end == saved_end {
+        return None;
+    }
+    match (saved_start, saved_end) {
+        (Some(s), Some(e)) if e != s => Some(format!("Moved from lines {s}–{e}")),
+        (Some(s), _) => Some(format!("Moved from line {s}")),
+        _ => None,
+    }
 }
 
 /// Resolve each note's marker against the diff files and map it to its rendered
@@ -85,6 +116,10 @@ pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayo
             _ => false,
         }) {
             layout.by_row.entry(row_ix).or_default().push(note_ix);
+            layout.sides.insert(note_ix, marker.side);
+            if let Some(hint) = relocated_hint_for(&note.anchor, &marker, files) {
+                layout.relocated_hints.insert(note_ix, hint);
+            }
         }
     }
     layout
@@ -97,17 +132,18 @@ pub fn mode_badge_label(mode: NoteMode) -> &'static str {
     }
 }
 
+fn has_agent_response(note: &Note) -> bool {
+    note.answer.is_some() || note.reply.is_some()
+}
+
 pub fn status_badge_label(note: &Note) -> &'static str {
+    if note.status == NoteStatus::Answered || has_agent_response(note) {
+        return "Answered";
+    }
     match note.status {
         NoteStatus::Draft => "Draft",
         NoteStatus::Queued => "Queued",
-        NoteStatus::Sent => {
-            if note.answer.is_some() {
-                "Answered"
-            } else {
-                "Sent"
-            }
-        }
+        NoteStatus::Sent => "Sent",
         NoteStatus::Answered => "Answered",
         NoteStatus::Error => "Error",
     }
@@ -155,6 +191,7 @@ pub fn note_target_diff_label(
 pub struct NoteCardProps<'a> {
     pub note: &'a Note,
     pub target_label: Option<String>,
+    pub relocated_hint: Option<String>,
     pub busy: bool,
     pub show_anchor_snippet: bool,
     pub on_edit: Option<NoteCallback>,
@@ -179,12 +216,17 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
             .child(mode_badge_label(note.mode)),
     };
     let status_label = status_badge_label(note);
-    let status_tag = match note.status {
-        NoteStatus::Draft => Tag::secondary().small().child(status_label),
-        NoteStatus::Queued => Tag::warning().small().child(status_label),
-        NoteStatus::Sent if note.answer.is_none() => Tag::info().small().child(status_label),
-        NoteStatus::Sent | NoteStatus::Answered => Tag::success().small().child(status_label),
-        NoteStatus::Error => Tag::danger().small().child(status_label),
+    let answered = note.status == NoteStatus::Answered || has_agent_response(note);
+    let status_tag = if answered {
+        Tag::success().small().child(status_label)
+    } else {
+        match note.status {
+            NoteStatus::Draft => Tag::secondary().small().child(status_label),
+            NoteStatus::Queued => Tag::warning().small().child(status_label),
+            NoteStatus::Sent => Tag::info().small().child(status_label),
+            NoteStatus::Answered => Tag::success().small().child(status_label),
+            NoteStatus::Error => Tag::danger().small().child(status_label),
+        }
     };
 
     let mut header = h_flex()
@@ -196,6 +238,7 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         .gap_2()
         .child(
             h_flex()
+                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .child(mode_tag)
@@ -204,7 +247,15 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                     props
                         .target_label
                         .map(|label| Tag::secondary().outline().small().child(label)),
-                ),
+                )
+                .children(props.relocated_hint.map(|hint| {
+                    let note_id = note.id.clone();
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .debug_selector(move || format!("note-relocated-{note_id}"))
+                        .child(hint)
+                })),
         );
 
     if is_draft {
@@ -299,12 +350,17 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
 
     card = card.child(div().w_full().min_w_0().text_sm().child(note.body.clone()));
 
-    if let Some(reply) = note.answer.as_deref().or(note.reply.as_deref()) {
+    let agent_reply = match note.mode {
+        NoteMode::Ask => note.answer.as_deref().or(note.reply.as_deref()),
+        NoteMode::Change => note.reply.as_deref().or(note.answer.as_deref()),
+    };
+    if let Some(reply) = agent_reply {
         let reply_label = if note.mode == NoteMode::Ask {
             "Agent answer"
         } else {
             "Agent reply"
         };
+        let note_id = note.id.clone();
         card = card.child(
             v_flex()
                 .w_full()
@@ -313,6 +369,7 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                 .pt_2()
                 .border_t_1()
                 .border_color(theme.border)
+                .debug_selector(move || format!("note-reply-{note_id}"))
                 .child(
                     div()
                         .text_xs()
@@ -506,6 +563,48 @@ mod tests {
         // Row 0 = File, 1 = Hunk, 2 = line 0, 3 = line 1, 4 = line 2 (end_row=2).
         assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
         assert_eq!(layout.detached, vec![1]);
+        assert_eq!(layout.sides.get(&0), Some(&AnchorSide::New));
+        assert!(layout.relocated_hints.is_empty());
+    }
+
+    #[test]
+    fn relocated_hints_and_answered_badges_work_for_both_modes() {
+        let diff = sample_diff();
+        let unified = rows::index(&diff, false);
+        let split = rows::index(&diff, true);
+        let relocated = Note {
+            id: "n-reloc".into(),
+            review_id: "diff-1".into(),
+            mode: NoteMode::Change,
+            body: "Still relevant".into(),
+            anchor: Anchor {
+                path: "src/a.ts".into(),
+                old_line: None,
+                new_line: Some(10),
+                end_old_line: None,
+                end_new_line: Some(11),
+                side: Some(AnchorSide::New),
+                revision: Some("rev-0".into()),
+                original_text: Some("b\nc".into()),
+                extra: Default::default(),
+            },
+            session_id: None,
+            status: NoteStatus::Sent,
+            answer: None,
+            reply: Some("Updated b and c.".into()),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        assert_eq!(status_badge_label(&relocated), "Answered");
+
+        for row_list in [&unified, &split] {
+            let layout = place_notes(std::slice::from_ref(&relocated), &diff.files, row_list);
+            assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
+            assert_eq!(
+                layout.relocated_hints.get(&0).map(String::as_str),
+                Some("Moved from lines 10–11")
+            );
+        }
     }
 
     #[test]

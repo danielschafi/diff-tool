@@ -160,3 +160,125 @@ fn capture_baseline() {
 
     let _ = std::fs::remove_file(&state_path);
 }
+
+#[test]
+#[ignore = "renders Stage C Metal screenshots; run explicitly with DIFF_TOOL_SCREENSHOT_DIR"]
+fn capture_stage_c() {
+    let out_dir = screenshot_dir();
+    std::fs::create_dir_all(&out_dir).expect("create screenshot dir");
+
+    let state_dir =
+        std::env::temp_dir().join(format!("diff-tool-stage-c-state-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state_dir);
+    std::fs::create_dir_all(&state_dir).expect("create stage-c state dir");
+    // SAFETY: single-threaded test invocation with --ignored.
+    unsafe {
+        std::env::set_var("DIFF_TOOL_NATIVE_STATE_DIR", &state_dir);
+    }
+
+    let url = tests::stage_c_service();
+    let mut cx = make_headless_cx();
+    let mut review_entity = None;
+    let window = cx
+        .open_window(size(px(1360.), px(980.)), |window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            review_entity = Some(review.clone());
+            cx.new(|cx| Root::new(review, window, cx))
+        })
+        .expect("open headless window");
+    let any_window: AnyWindowHandle = window.into();
+    let review = review_entity.expect("review entity");
+
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.link.update(cx, |input, cx| {
+                input.set_value(url.clone(), window, cx);
+            });
+            view.connect(window, cx);
+        });
+    })
+    .expect("connect review");
+
+    cx.allow_parking();
+    for _ in 0..80 {
+        cx.run_until_parked();
+        let ready = cx.update(|cx| {
+            let r = review.read(cx);
+            r.phase == Phase::Loaded && r.notes_task.is_none() && r.layout_task.is_none()
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.forbid_parking();
+    assert!(
+        cx.update(|cx| {
+            let r = review.read(cx);
+            r.phase == Phase::Loaded && !r.split && !r.notes.is_empty()
+        }),
+        "review did not load diff and notes in Unified view"
+    );
+
+    // 1) Stage C inline composer open on a selected multi-line range in Unified view.
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            let start = Position {
+                file: 1,
+                hunk: 0,
+                line: 1,
+                side: AnchorSide::New,
+            };
+            let end = Position {
+                file: 1,
+                hunk: 0,
+                line: 2,
+                side: AnchorSide::New,
+            };
+            view.select_at(start, false, cx);
+            view.on_comment_click(end, true, window, cx);
+            if let Some(session) = &view.composer {
+                session.entity.update(cx, |composer, cx| {
+                    composer.set_text(
+                        "Extract backoff cap into PollCadence::new and validate zero intervals.",
+                        window,
+                        cx,
+                    );
+                });
+            }
+        });
+    })
+    .expect("open stage c composer");
+    capture_window(&mut cx, any_window, &out_dir, "stage-c-composer.png");
+
+    // 2) Saved draft card + answered question card ("Agent answer", relocated) + earlier code card.
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.confirm_discard_composer(window, cx);
+        });
+    })
+    .expect("close composer");
+    capture_window(&mut cx, any_window, &out_dir, "stage-c-drafts-answers.png");
+
+    // 3) Split view with note cards aligned in their side columns.
+    cx.update_window(any_window, |_, _, cx| {
+        review.update(cx, |view, cx| view.toggle_layout(cx));
+    })
+    .expect("toggle split view");
+    cx.allow_parking();
+    for _ in 0..80 {
+        cx.run_until_parked();
+        let ready = cx.update(|cx| {
+            let r = review.read(cx);
+            r.split && r.layout_task.is_none() && r.loaded.as_ref().is_some_and(|l| l.rows_split)
+        });
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.forbid_parking();
+    capture_window(&mut cx, any_window, &out_dir, "stage-c-split.png");
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
