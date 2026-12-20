@@ -70,6 +70,8 @@ struct HunkHighlights {
 #[derive(Debug, Default)]
 pub struct Highlights {
     files: Vec<Vec<HunkHighlights>>,
+    pub dark: bool,
+    pub longest_line: usize,
 }
 
 impl Highlights {
@@ -131,7 +133,20 @@ pub fn compute(diff: &DiffResponse, dark: bool) -> Highlights {
             .collect();
         files.push(hunks);
     }
-    Highlights { files }
+    // Measure off the UI thread, once per diff rather than on each scroll.
+    let longest_line = diff
+        .files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .flat_map(|h| &h.lines)
+        .map(|line| line.text.chars().count())
+        .max()
+        .unwrap_or_default();
+    Highlights {
+        files,
+        dark,
+        longest_line,
+    }
 }
 
 fn language_for_path(path: &str) -> String {

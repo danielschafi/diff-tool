@@ -26,6 +26,7 @@ pub type CommentHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
 pub struct RowView<'a> {
     pub split: bool,
     pub row_ix: usize,
+    pub scroll_x: f32,
     pub highlights: Option<&'a Highlights>,
     pub selection: Option<&'a Selection>,
     pub select: Option<&'a SelectHandler>,
@@ -273,30 +274,29 @@ fn action_slot(
     .into_any_element()
 }
 
-/// Horizontal room the code pane needs so the longest line never wraps or
-/// clips: gutters, action slot, sign column, padding and a generous monospace
-/// advance per character. Capped so one enormous line cannot stretch the layout
-/// without bound; anything beyond the cap keeps the per-row horizontal scroll.
-pub fn code_pane_min_width(diff: &DiffResponse, split: bool) -> f32 {
-    const MAX_PANE_WIDTH: f32 = 8000.;
-    let longest = diff
-        .files
-        .iter()
-        .flat_map(|file| file.hunks.iter())
-        .flat_map(|hunk| hunk.lines.iter())
-        .map(|line| line.text.chars().count())
-        .max()
-        .unwrap_or(0) as f32;
-    let char_width = FONT_SIZE * 0.62;
-    // Row padding plus the gaps between gutter, action slot, sign and code.
-    let chrome = GUTTER_WIDTH * 2. + ACTION_WIDTH + SIGN_WIDTH + 40.;
-    let split_chrome = GUTTER_WIDTH + ACTION_WIDTH + SIGN_WIDTH + 40.;
-    let width = if split {
-        (split_chrome + longest * char_width) * 2.
+/// Scroll only code, never the gutters, headers or split divider.
+pub fn max_scroll_x(longest: usize, split: bool, width: f32) -> f32 {
+    let (pane, gutters) = if split {
+        (width / 2., GUTTER_WIDTH)
     } else {
-        chrome + longest * char_width
+        (width, 2. * GUTTER_WIDTH)
     };
-    width.min(MAX_PANE_WIDTH)
+    let available = pane - gutters - ACTION_WIDTH - SIGN_WIDTH - 40.;
+    (longest as f32 * FONT_SIZE * 0.62 - available).max(0.)
+}
+
+fn code_cell(text: String, spans: Option<&[Span]>, scroll_x: f32, cx: &App) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .text_color(cx.theme().foreground)
+        .child(
+            div()
+                .ml(px(-scroll_x))
+                .whitespace_nowrap()
+                .child(code_text(text, spans)),
+        )
 }
 
 fn line_number(line: &DiffLine, old_side: bool) -> Option<u32> {
@@ -373,10 +373,6 @@ fn unified_line_row(
     let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
     let sign = sign.text_color(marker_color);
     el = el.child(sign.child(marker.to_string()));
-    // The pane grows to the longest line (see `code_pane_min_width`), so
-    // code scrolls with the pane and never wraps. Cells still clip their
-    // overflow so one over-long line cannot push into the next row.
-    let code = div().flex_1().min_w_0().truncate();
     let text = line.map(|line| line.text.clone()).unwrap_or_default();
     let spans = view.highlights.and_then(|h| {
         let (side, index) = match line.map(|line| line.kind) {
@@ -386,9 +382,7 @@ fn unified_line_row(
         };
         index.and_then(|i| h.get(file, hunk, side, i))
     });
-    let code = code
-        .text_color(theme.foreground)
-        .child(code_text(text, spans));
+    let code = code_cell(text, spans, view.scroll_x, cx);
     el = wire_select(el, position, view.select, selector);
     el.child(code).into_any_element()
 }
@@ -437,6 +431,7 @@ fn split_line_row(
             old_side: true,
             divider: true,
             spans: left_spans,
+            scroll_x: view.scroll_x,
             selected: old_selected,
             position: old_position,
             select: view.select,
@@ -451,6 +446,7 @@ fn split_line_row(
             old_side: false,
             divider: false,
             spans: right_spans,
+            scroll_x: view.scroll_x,
             selected: new_selected,
             position: new_position,
             select: view.select,
@@ -466,6 +462,7 @@ struct SplitCell<'a> {
     line: Option<&'a DiffLine>,
     old_side: bool,
     divider: bool,
+    scroll_x: f32,
     spans: Option<&'a [Span]>,
     selected: bool,
     position: Option<Position>,
@@ -480,6 +477,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         line,
         old_side,
         divider,
+        scroll_x,
         spans,
         selected,
         position,
@@ -508,12 +506,11 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     if let Some(line) = line {
         let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
         let sign = sign.text_color(marker_color);
-        let code = div().flex_1().min_w_0().truncate();
-        let code = code.text_color(theme.foreground);
+        let code = code_cell(line.text.clone(), spans, scroll_x, cx);
         el = el.child(gutter(number, cx));
         el = el.child(action_slot(position, comment, add_selector, cx));
         el = el.child(sign.child(marker.to_string()));
-        el = el.child(code.child(code_text(line.text.clone(), spans)));
+        el = el.child(code);
     }
     wire_select(el, position, select, selector).into_any_element()
 }
@@ -648,6 +645,7 @@ mod tests {
         let view = RowView {
             split: false,
             row_ix: 0,
+            scroll_x: 0.,
             highlights: None,
             selection: Some(&deleted),
             select: None,
