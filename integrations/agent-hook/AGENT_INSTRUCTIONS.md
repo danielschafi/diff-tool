@@ -4,6 +4,8 @@ Use these instructions in a coding agent's project skill or hook configuration w
 
 This checkout exposes the hook as `node /path/to/diff-tool/bin/diff-tool.ts` on Node 24. Replace `/path/to/diff-tool` with its installed location.
 
+If your client supports MCP (Codex, Antigravity, and others), prefer the MCP server: run `diff-tool mcp`, or `diff-tool setup <client>` to register it. `diff-tool setup codex` runs `codex mcp add`; `diff-tool setup antigravity` writes the Antigravity MCP config. The MCP server exposes the same operations as the tools `diff_tool_start`, `diff_tool_ready`, `diff_tool_answer`, `diff_tool_reply` and `diff_tool_open`, and it finds or starts the review server for you. This document covers the shell commands.
+
 ## Before changing code
 
 Run:
