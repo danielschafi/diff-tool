@@ -71,6 +71,7 @@ impl Composer {
         };
         let mode = if *ix == 0 { Mode::Change } else { Mode::Ask };
         self.set_mode(mode, window, cx);
+        self.text.focus_handle(cx).focus(window, cx);
     }
 
     // Reclaim Shift+Tab from multiline outdent while our textarea is focused.
@@ -190,5 +191,16 @@ mod tests {
                 assert!(tree.contains(expected.aria_label()));
             });
         }
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            composer.update(cx, |state, cx| state.on_mode_click(&[1], window, cx));
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_input("!");
+        cx.update(|_, cx| {
+            let state = composer.read(cx);
+            assert_eq!(state.mode, Mode::Ask);
+            assert!(state.text.read(cx).value().contains('!'));
+        });
     }
 }

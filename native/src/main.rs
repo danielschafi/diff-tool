@@ -105,8 +105,15 @@ impl Probe {
         }
         self.last = now;
         if self.started.elapsed().as_secs() >= 30 {
-            self.samples.sort_by(f64::total_cmp);
             let n = self.samples.len();
+            if self.inactive > 0 || n <= 480 {
+                eprintln!(
+                    "Invalid benchmark: {n} callbacks, {} inactive. Keep the window in front for the full run.",
+                    self.inactive
+                );
+                std::process::exit(2);
+            }
+            self.samples.sort_by(f64::total_cmp);
             println!(
                 "{n} frame callbacks: p95 {:.2} ms, max {:.2} ms",
                 self.samples[(n * 95).div_ceil(100) - 1],
@@ -117,9 +124,6 @@ impl Probe {
                 self.inactive,
                 window.refresh_interval(cx)
             );
-            if n <= 480 {
-                eprintln!("Incomplete run: too few frames to exercise both layout and answers");
-            }
             cx.quit();
             return;
         }
