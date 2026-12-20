@@ -21,8 +21,7 @@ const piSecret = 'a1'.repeat(32);
 const piBrowser = createHash('sha256').update(piSecret).digest('hex');
 const longQuery = 'x'.repeat(121);
 
-async function createContractFixture() {
-  const parent = await mkdtemp(join(tmpdir(), 'diff-tool-contract-'));
+async function createContractFixture(parent) {
   const dir = join(parent, 'contract-repo');
   await mkdir(join(dir, 'src'), { recursive: true });
   const env = fixtureEnv();
@@ -43,7 +42,7 @@ async function createContractFixture() {
     '}',
     '',
   ].join('\n'));
-  return { parent, repo: await realpath(dir) };
+  return realpath(dir);
 }
 
 async function startContractServer(repo) {
@@ -71,8 +70,10 @@ async function startContractServer(repo) {
       child.off('message', onMessage);
       child.off('error', onError);
       child.off('exit', onExit);
-      if (error) reject(error);
-      else resolve(value);
+      if (error) {
+        child.kill();
+        reject(error);
+      } else resolve(value);
     };
     const onMessage = value => finish(null, value);
     const onError = error => finish(error);
@@ -148,7 +149,7 @@ function readPath(value, path) {
 async function sendRequest(baseUrl, request) {
   const headers = Object.fromEntries(Object.entries(request.headers || {})
     .map(([key, value]) => [key, String(value)]));
-  const init = { method: request.method, headers };
+  const init = { method: request.method, headers, redirect: 'error', signal: AbortSignal.timeout(30_000) };
   if (request.body !== undefined) init.body = JSON.stringify(request.body);
   const response = await fetch(baseUrl + request.path, init);
   const text = await response.text();
@@ -168,15 +169,16 @@ for (const file of contractFiles) {
     assert.equal(typeof contract.name, 'string');
     assert.ok(Array.isArray(contract.steps) && contract.steps.length > 0, `${file} has steps`);
 
-    const fixture = await createContractFixture();
+    const parent = await mkdtemp(join(tmpdir(), 'diff-tool-contract-'));
     let server;
     t.after(async () => {
       await stopContractServer(server);
-      await rm(fixture.parent, { recursive: true, force: true, maxRetries: 10 });
+      await rm(parent, { recursive: true, force: true, maxRetries: 10 });
     });
-    server = await startContractServer(fixture.repo);
+    const repo = await createContractFixture(parent);
+    server = await startContractServer(repo);
     const vars = {
-      REPO: fixture.repo,
+      REPO: repo,
       TOKEN: token,
       PI_SESSION: piSession,
       OTHER_PI_SESSION: otherPiSession,
