@@ -1,14 +1,14 @@
 # Rust / GPUI handoff
 
-**Resume on [PR #2](https://github.com/danielschafi/diff-tool/pull/2), branch `gpui/a1-browser-baseline`.** Last verified code: `922ff7c`. Do not start over on `main`. The [plan on PR #1](https://github.com/danielschafi/diff-tool/blob/docs/rust-gpui-port/RUST_GPUI_PORT.md) is on a separate branch, `docs/rust-gpui-port`.
+**Resume on [PR #2](https://github.com/danielschafi/diff-tool/pull/2), branch `gpui/a1-browser-baseline`.** Last verified code: `0a702fd`. Do not start over on `main`. The [plan on PR #1](https://github.com/danielschafi/diff-tool/blob/docs/rust-gpui-port/RUST_GPUI_PORT.md) is on a separate branch, `docs/rust-gpui-port`. The transport worktree and `gpui/transport` commit `4de3617` are already integrated; do not cherry-pick them again.
 
-The owner wants one implementation PR, periodic commits and pushes, and low-cost workers and reviewers. Use GLM-5.3 Flash or DeepSeek V4.1 Flash. Keep macOS and Windows equal priorities. The owner paused work for subscription limits, not a technical blocker.
+The owner wants one implementation PR, periodic commits and pushes, and low-cost workers and reviewers. Use GLM-5.3 Flash or DeepSeek V4.1 Flash. Keep macOS and Windows equal priorities.
 
 ## Local setup on the original Mac
 
 ```sh
 cd ~/projects/diff-tool-gpui-a1
-source ../.diff-tool-rust/setup.sh
+source ../.diff-tool-rust/setup.sh   # local Cargo/rustup/target; outside Git
 git status -sb
 gh pr checks 2
 npm ci && npm run build
@@ -17,25 +17,27 @@ cd native
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-cargo run --release --locked
+cargo run --release --locked        # opens link-entry window
+cargo run --release --locked -- --benchmark <large-fixture-path>
 ```
 
-The setup script sets local Cargo, rustup and target paths. It is outside Git. On another machine use [native setup](../../native/README.md). The pinned Rust version is 1.100.1. The Mac build uses runtime Metal shaders with Command Line Tools. Full Xcode was not required.
+Pinned Rust 1.100.1, GPUI 0.3.0, GPUI Kit 1.0.0. The Mac build uses runtime Metal shaders with Command Line Tools. On another machine use [native setup](../../native/README.md).
 
-## What works
+## What works (verified)
 
-- A1: [UX sketches](review-flow.md), [browser evidence](baseline.md), deterministic fixtures and a repeatable draft-reload check. Both CI platforms passed browser smoke tests.
-- A2: `scripts/gpui/contract.test.mjs` replays seven scenarios against a disposable Node service. `native/src/wire.rs` decodes checked-in examples. An earlier Windows path mismatch was fixed.
-- A3–A5: the release binary opens a **synthetic prototype**. `stream.rs` virtualizes 100,000 additions. `composer.rs` tests local input only. No real review link, draft persistence or agent delivery is wired into the window. The browser remains the product.
-- `native/src/rows.rs` indexes real wire hunks for both layouts. It is tested but not yet connected to the window. Do not cherry-pick `gpui/rows` again.
-- Local verification: 12 Rust tests, rustfmt, strict Clippy and release build passed. The Node suite passed 39 tests with canonical `TMPDIR`. Three existing Git tests also fail on `main` with macOS’s symlinked temp path.
+- **A1:** UX sketches, browser evidence, deterministic fixtures, draft-reload smoke on macOS + Windows CI.
+- **A2:** wire contracts replayed against disposable Node service (`scripts/gpui/contract.test.mjs`); typed Rust decoders in `native/src/wire.rs` (8 tests).
+- **Transport (B1–B2):** `native/src/api.rs` — strict loopback `Connection::parse`, pinned `localhost` resolution (all addresses must be loopback), no redirects/proxies, token + Pi review headers, secret/host/URL redaction in errors, 32 MiB body cap, Pi/turn fail-closed selection mirroring the browser. URL `target` is ignored for browser parity. Independent cheap-model security review done; its 3 findings are fixed. 20 lib tests pass.
+- **Real read-only window (B3–B4):** default launch shows a masked link field. Enter or “Open review” loads bootstrap + diff on a background thread (generation-guarded), then renders a file rail (click jumps the diff) and a virtualized diff via `native/src/paint.rs` + `native/src/rows.rs`, unified or split with scroll anchor preserved across layout switches. GPUI tests drive the full path: bad link → error phase; fake local service → Loaded → toggle split. The release binary was launched on a real display and stayed alive with no log output. `--benchmark <path>` still runs the synthetic 100k-line scrolling probe.
+- **Total:** 24 Rust tests, strict Clippy, rustfmt, release build all pass. Node suite: 39 tests pass with canonical `TMPDIR` (3 pre-existing Git tests fail on `main` with the symlinked macOS temp dir).
 
-## Next actions
+## Not done / next actions
 
-1. Check the latest Actions run on PR #2. Native Windows builds were still pending at handoff. Do not infer a Windows pass from a Mac build.
-2. Inspect `git status` and `git log -1` in `../diff-tool-gpui-transport`. The worker received a stop request. Its work is local, unverified and **not in PR #2**. Preserve any uncommitted files.
-3. For B1–B2, look for `native/src/api.rs` on `gpui/transport`. Intended API: `Connection::parse(&str)` and `load()` returning bootstrap and diff. Add `pub mod api;` in `native/src/lib.rs`. Add `url = "2.5"` and `reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json"] }` under dependencies. Regenerate the lockfile with `cargo test`. Check loopback-only transport, no redirects or proxies, wrong Pi session denial, token redaction and stale reads. Run blocking I/O and indexing off the UI thread. Get independent security review before enabling it.
-4. For B3–B4, create `native/src/paint.rs`. The paint worker stopped before writing code. Intended API: `row(&DiffResponse, Row, bool, &gpui::App) -> gpui::AnyElement`. Keep the synthetic probe separate from real review content. Use a protected paste field, not URL arguments. Test the real client against a disposable service before claiming parity.
-5. Finish the stage A checks before promoting a real review window. Verify VoiceOver and Narrator, foreground scroll timing at 60 Hz, and launch on a second machine. The [prototype notes](../../native/README.md) record timing limitations. Later stages C–E have not started.
+1. **Check PR #2 CI.** Baseline jobs pass quickly; native macOS/Windows jobs take minutes (cold Cargo cache) and were still running at last check. Do not infer a Windows pass from macOS.
+2. **B5–B9:** reviewed-file marks persisted per range, continuous/file navigation modes, ref/branch/commit picker (`/api/refs` — wire types exist, no client call yet), turn timeline UI, syntax highlighting (browser has `client/src/syntax.ts`; native paints plain text today). Keep drafts/sends (stage C) out until read-only parity is solid.
+3. **Stage A gates still open:** VoiceOver + Narrator manual checks, foreground 60 Hz scroll timing on both platforms, launch on a second machine per OS. Timing limits are recorded in [native README](../../native/README.md).
+4. **Stage C–E not started.** The composer in the window is still the benchmark-mode local-only widget; real drafts, delivery, Pi/Herdr send and the Rust service remain future stages per the plan.
 
-Keep the user’s original checkout and local changes intact. An npm formatting-only stash named `npm autoformat package.json only` came from A1. It is not needed to build or resume.
+Real-window screenshots were not captured: driving the app needs macOS Accessibility/Screen Recording approval, which was not granted in the agent session.
+
+Keep the user’s original checkout (`~/projects/diff-tool`, branch `main`) and its local changes intact. The `npm autoformat package.json only` stash is disposable A1 debris; it is not needed to build or resume.
