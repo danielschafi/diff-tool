@@ -213,9 +213,10 @@ struct Review {
     connection: Option<Connection>,
     split: bool,
     single_file: bool,
-    /// User's rail preference. Laptops collapse it automatically; see
-    /// `rail_expanded` in `render_loaded`.
-    rail_collapsed: bool,
+    rail_collapsed: Option<bool>,
+    resizing_rail: bool,
+    scroll_x: f32,
+    recolor_task: Option<Task<()>>,
     generation: u64,
     load_task: Option<Task<()>>,
     layout_generation: u64,
@@ -224,6 +225,7 @@ struct Review {
     switch_error: Option<String>,
     worktrees: Option<Vec<Worktree>>,
     worktrees_loading: bool,
+    show_worktrees: bool,
     worktree_error: Option<String>,
     worktree_generation: u64,
     worktree_task: Option<Task<()>>,
@@ -413,6 +415,19 @@ impl Review {
                         != Some(this.ref_input.read(cx).value().trim()) =>
                 {
                     this.reset_refs();
+                    if !this.ref_input.read(cx).value().is_empty() {
+                        let generation = this.ref_generation;
+                        this.ref_task = Some(cx.spawn_in(window, async move |this, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(150))
+                                .await;
+                            let _ = this.update_in(cx, |view, window, cx| {
+                                if view.ref_generation == generation {
+                                    view.search_refs(window, cx);
+                                }
+                            });
+                        }));
+                    }
                     cx.notify();
                 }
                 _ => {}
@@ -458,6 +473,12 @@ impl Review {
         let split = bench.is_none() && store.split;
         let single_file = bench.is_none() && store.single_file;
         let diff_focus = cx.focus_handle();
+        gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+        cx.observe_window_appearance(window, |_, window, cx| {
+            gpui_kit::component::Theme::sync_system_appearance(Some(window), cx);
+            cx.notify();
+        })
+        .detach();
         let last_dark = is_dark(window.appearance());
         let poll_clock_offset = Rc::new(Cell::new(Duration::ZERO));
         let clock_offset = Rc::clone(&poll_clock_offset);
@@ -478,7 +499,10 @@ impl Review {
             connection: None,
             split,
             single_file,
-            rail_collapsed: false,
+            rail_collapsed: None,
+            resizing_rail: false,
+            scroll_x: 0.,
+            recolor_task: None,
             generation: 0,
             load_task: None,
             layout_generation: 0,
@@ -487,6 +511,7 @@ impl Review {
             switch_error: None,
             worktrees: None,
             worktrees_loading: false,
+            show_worktrees: false,
             worktree_error: None,
             worktree_generation: 0,
             worktree_task: None,
@@ -1192,6 +1217,27 @@ impl Review {
         self.switch_to(source, target, base, None, dark, cx);
     }
 
+    /// Apply one quick choice from the comparison picker, updating the field
+    /// it represents before running the same compare handler as the form.
+    fn apply_comparison_choice(
+        &mut self,
+        source: DiffSource,
+        role: CompareRole,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match role {
+            CompareRole::Target => self
+                .target_input
+                .update(cx, |state, cx| state.set_value(value, window, cx)),
+            CompareRole::Base => self
+                .base_input
+                .update(cx, |state, cx| state.set_value(value, window, cx)),
+        }
+        self.apply_comparison(source, window, cx);
+    }
+
     fn input_value(&self, input: &Entity<InputState>, cx: &Context<Self>) -> Option<String> {
         let value = input.read(cx).value().trim().to_string();
         (!value.is_empty()).then_some(value)
@@ -1304,16 +1350,26 @@ impl Review {
         cx.notify();
     }
 
-    /// The user's rail choice, plus the automatic laptop collapse. The rail
-    /// gives way before any toolbar control is clipped, so this always wins
-    /// over the preference on a narrow window.
     fn rail_collapsed(&self, window: &Window) -> bool {
-        self.rail_collapsed || window.viewport_size().width < px(960.)
+        self.rail_collapsed
+            .unwrap_or(window.viewport_size().width < px(900.))
     }
 
-    fn toggle_rail(&mut self, cx: &mut Context<Self>) {
-        self.rail_collapsed = !self.rail_collapsed;
+    fn fit_rail(width: f32, viewport: f32) -> f32 {
+        width.clamp(218., (viewport * 0.42).clamp(218., 620.))
+    }
+
+    fn toggle_rail(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.rail_collapsed = Some(!self.rail_collapsed(window));
         cx.notify();
+    }
+
+    fn finish_rail_resize(&mut self, cx: &mut Context<Self>) {
+        if self.resizing_rail {
+            self.resizing_rail = false;
+            self.save_store(cx);
+            cx.notify();
+        }
     }
 
     fn schedule_rows_index(&mut self, scroll: ScrollAfterIndex, cx: &mut Context<Self>) {
@@ -1398,6 +1454,7 @@ impl Review {
         };
         let scroll = loaded.capture_scroll_anchor();
         self.split = !self.split;
+        self.scroll_x = 0.;
         if loaded.selected_file >= loaded.diff.files.len() {
             loaded.selected_file = 0;
         }
@@ -1542,6 +1599,10 @@ impl Review {
         if self.phase != Phase::Loaded || self.loaded.is_none() {
             return;
         }
+        if self.rail_collapsed(window) {
+            self.rail_collapsed = Some(false);
+            cx.notify();
+        }
         self.file_filter.read(cx).focus_handle(cx).focus(window, cx);
     }
 
@@ -1676,6 +1737,7 @@ impl Review {
         self.notes.clear();
         self.notes_error = None;
         self.delivery = None;
+        self.scroll_x = 0.;
         self.notes_notice = None;
         self.note_action_busy = None;
         self.composer = None;
@@ -3011,6 +3073,7 @@ impl Review {
             .as_ref()
             .is_some_and(|loaded| loaded.selected_file != file && file < loaded.diff.files.len());
         if changes_file {
+            self.scroll_x = 0.;
             self.selection = None;
             self.keyboard_cursor = None;
         }
@@ -3192,6 +3255,14 @@ impl Review {
         let loaded = self.loaded.as_ref().expect("loaded phase");
         let theme = cx.theme().clone();
         let diff = loaded.diff.clone();
+        let viewport = f32::from(window.viewport_size().width);
+        let compact = viewport < 860.;
+        let collapsed = self.rail_collapsed(window);
+        let rail_width = if collapsed {
+            36.
+        } else {
+            Self::fit_rail(f32::from(self.store.rail_width.unwrap_or(286)), viewport)
+        };
         let indexed = loaded.rows.clone();
         let file_map = loaded.file_map.clone();
         let split = self.split;
@@ -3283,13 +3354,31 @@ impl Review {
                             let toggle_target = rail_entity.clone();
                             let is_reviewed = reviewed_set.contains(&file.id);
                             let file_id = file.id.clone();
+                            let (directory, name) = path.rsplit_once('/').unwrap_or(("", path));
+                            let status_color = match letter {
+                                "A" => rail_theme.success,
+                                "D" => rail_theme.danger,
+                                _ => rail_theme.muted_foreground,
+                            };
                             let item = div()
                                 .id(("file", file_ix))
+                                .debug_selector(move || format!("rail-file-{file_ix}"))
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .border_l_2()
+                                .border_color(if file_ix == selected_file {
+                                    rail_theme.primary
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(rail_theme.muted))
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .px_3()
-                                .h(px(30.))
+                                .px_2()
+                                .h(px(46.))
+                                .text_sm()
                                 .cursor_pointer()
                                 .on_click(move |_, window, cx| {
                                     target.update(cx, |view, cx| {
@@ -3297,13 +3386,49 @@ impl Review {
                                         let _ = window;
                                     });
                                 })
-                                .child(div().w(px(14.)).text_center().child(letter))
-                                .child(div().flex_1().min_w_0().truncate().child(path.to_string()))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(14.))
+                                        .text_xs()
+                                        .text_center()
+                                        .text_color(status_color)
+                                        .child(letter),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .when(is_reviewed, |s| {
+                                                    s.text_color(rail_theme.muted_foreground)
+                                                })
+                                                .child(name.to_owned()),
+                                        )
+                                        .when(!directory.is_empty(), |s| {
+                                            s.child(
+                                                div()
+                                                    .w_full()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(rail_theme.muted_foreground)
+                                                    .child(directory.to_owned()),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     Button::new(format!("rev-{file_ix}"))
                                         .small()
                                         .flex_none()
                                         .min_w(px(64.))
+                                        .ghost()
+                                        .debug_selector(move || format!("review-count-{file_ix}"))
                                         .label(if is_reviewed {
                                             "✓".to_string()
                                         } else {
@@ -3316,21 +3441,20 @@ impl Review {
                                         }),
                                 );
                             if file_ix == selected_file {
-                                item.bg(rail_theme.muted).into_any_element()
+                                item.bg(rail_theme.primary.opacity(0.10)).into_any_element()
                             } else {
                                 item.into_any_element()
                             }
                         }
                     })
+                    .w_full()
+                    .min_w_0()
                     .flex_1()
                     .min_h_0(),
                 )
                 .into_any_element()
         };
-        // Collapsible file rail: 224 px expanded, a 36 px strip collapsed.
-        // The strip keeps the count and the way back; filters live here only
-        // when the list is visible.
-        let rail = if self.rail_collapsed(window) {
+        let rail = if collapsed {
             div()
                 .w(px(36.))
                 .flex_none()
@@ -3346,7 +3470,7 @@ impl Review {
                         .small()
                         .label("»")
                         .debug_selector(|| "rail-expand".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_rail(window, cx))),
                 )
                 .child(
                     div()
@@ -3356,7 +3480,9 @@ impl Review {
                 )
         } else {
             div()
-                .w(px(224.))
+                .w(px(rail_width))
+                .bg(theme.muted.opacity(0.23))
+                .overflow_hidden()
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -3385,7 +3511,9 @@ impl Review {
                                 .small()
                                 .label("«")
                                 .debug_selector(|| "rail-collapse".into())
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.toggle_rail(window, cx)),
+                                ),
                         ),
                 )
                 .child(
@@ -3451,14 +3579,38 @@ impl Review {
         } else {
             diff.label.clone()
         };
+        let limit_label = |text: String, limit: usize| {
+            if text.chars().count() > limit {
+                format!("{}…", text.chars().take(limit - 1).collect::<String>())
+            } else {
+                text
+            }
+        };
+        let comparison_label = limit_label(comparison_label, if compact { 18 } else { 32 });
+        let session_label = limit_label(session_label, if compact { 14 } else { 24 });
         let view_label = if split { "Split" } else { "Unified" };
         let entity_for_content = entity.clone();
+        let entity_for_compare_open = entity.clone();
         let compare_popover = Popover::new("compare-picker")
             .trigger(
                 Button::new("compare")
                     .label(format!("{comparison_label} \u{25be}"))
                     .debug_selector(|| "compare-picker".into()),
             )
+            .on_open_change(move |open, window, cx| {
+                if !*open {
+                    return;
+                }
+                entity_for_compare_open.update(cx, |this, cx| {
+                    this.show_worktrees = false;
+                    if this.ref_results.is_empty() && !this.ref_searching {
+                        this.search_refs(window, cx);
+                    }
+                    if !this.worktrees_loading {
+                        this.load_worktrees(cx);
+                    }
+                });
+            })
             .content(move |_, _, cx| compare_content(&entity_for_content, cx));
         let entity_for_view = entity.clone();
         let view_popover = Popover::new("view-picker")
@@ -3558,7 +3710,7 @@ impl Review {
             .child(
                 Button::new("copy-selection")
                     .small()
-                    .label("Copy selection")
+                    .label(if compact { "Copy" } else { "Copy selection" })
                     .disabled(!copy_enabled)
                     .debug_selector(|| "copy-selection".into())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -3581,6 +3733,7 @@ impl Review {
                     )
                     .children(
                         Kbd::binding_for_action(&keys::PreviousFile, Some(DIFF_CONTEXT), window)
+                            .filter(|_| !compact)
                             .map(Kbd::outline),
                     ),
             )
@@ -3600,6 +3753,7 @@ impl Review {
                     )
                     .children(
                         Kbd::binding_for_action(&keys::NextFile, Some(DIFF_CONTEXT), window)
+                            .filter(|_| !compact)
                             .map(Kbd::outline),
                     ),
             )
@@ -3619,6 +3773,7 @@ impl Review {
                     )
                     .children(
                         Kbd::binding_for_action(&keys::PreviousHunk, Some(DIFF_CONTEXT), window)
+                            .filter(|_| !compact)
                             .map(Kbd::outline),
                     ),
             )
@@ -3638,6 +3793,7 @@ impl Review {
                     )
                     .children(
                         Kbd::binding_for_action(&keys::NextHunk, Some(DIFF_CONTEXT), window)
+                            .filter(|_| !compact)
                             .map(Kbd::outline),
                     ),
             );
@@ -3776,11 +3932,12 @@ impl Review {
             }
             empty.into_any_element()
         } else {
-            // Long lines scroll inside the code pane instead of wrapping:
-            // rows keep their height and the gutters stay put. The pane width
-            // grows to the longest line, capped so one huge line cannot
-            // stretch the layout without bound.
-            let min_width = px(paint::code_pane_min_width(&diff, rows_split));
+            let max_x = paint::max_scroll_x(
+                loaded.highlights.longest_line,
+                rows_split,
+                viewport - rail_width - 5.,
+            );
+            let scroll_x = self.scroll_x.min(max_x);
             div()
                 .id("code-pane")
                 .flex()
@@ -3789,7 +3946,15 @@ impl Review {
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .overflow_x_scroll()
+                .on_scroll(cx.listener(move |view, event: &gpui::ScrollEvent, _, cx| {
+                    let delta = event.delta.pixel_delta(px(21.));
+                    let dx = f32::from(delta.x);
+                    let dy = f32::from(delta.y);
+                    if dx.abs() > 2. * dy.abs() && dx.abs() >= 1. {
+                        view.scroll_x = (view.scroll_x.min(max_x) - dx).clamp(0., max_x);
+                        cx.notify();
+                    }
+                }))
                 .debug_selector(|| "code-pane".into())
                 .track_focus(&self.diff_focus)
                 .key_context(DIFF_CONTEXT)
@@ -3811,7 +3976,7 @@ impl Review {
                 .child(
                     div()
                         .w_full()
-                        .min_w(min_width)
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .flex_1()
@@ -3864,6 +4029,7 @@ impl Review {
                                     };
                                     let view = paint::RowView {
                                         split: rows_split,
+                                        scroll_x,
                                         row_ix: ix,
                                         highlights: Some(highlights.as_ref()),
                                         selection: selection.as_ref(),
@@ -4026,16 +4192,18 @@ impl Review {
             .child(compare_popover)
             .child(view_popover)
             .children(session_popover)
-            .child(
-                div()
-                    .flex_none()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!(
-                        "+{} −{} · {} files",
-                        summary.additions, summary.deletions, summary.files
-                    )),
-            );
+            .when(!compact, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "+{} −{} · {} files",
+                            summary.additions, summary.deletions, summary.files
+                        )),
+                )
+            });
 
         div()
             .size_full()
@@ -4068,31 +4236,225 @@ impl Review {
                 }
                 strip
             }))
-            .child(div().flex().flex_1().min_h_0().child(rail).child(main))
+            .when(self.resizing_rail, |root| {
+                root.cursor(gpui::CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(
+                        cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
+                            if !event.dragging() {
+                                view.finish_rail_resize(cx);
+                                return;
+                            }
+                            view.store.rail_width = Some(Self::fit_rail(
+                                event.position.x.into(),
+                                window.viewport_size().width.into(),
+                            ) as u16);
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|view, _, _, cx| view.finish_rail_resize(cx)),
+                    )
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(|view, _, _, cx| view.finish_rail_resize(cx)),
+                    )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(rail)
+                    .when(!collapsed, |body| {
+                        body.child(
+                            div()
+                                .id("rail-divider")
+                                .debug_selector(|| "rail-divider".into())
+                                .w(px(5.))
+                                .flex_none()
+                                .h_full()
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                .hover(|s| s.bg(theme.primary.opacity(0.5)))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.resizing_rail = true;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(main),
+            )
             .child(nav_bar)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompareRole {
+    Target,
+    Base,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CompareChoice {
+    value: String,
+    label: &'static str,
+    detail: String,
+    kind: &'static str,
+}
+
+impl CompareChoice {
+    fn new(
+        value: impl Into<String>,
+        label: &'static str,
+        detail: impl Into<String>,
+        kind: &'static str,
+    ) -> Self {
+        Self {
+            value: value.into(),
+            label,
+            detail: detail.into(),
+            kind,
+        }
+    }
+
+    fn display_label(&self) -> String {
+        format!("{} · {}", self.label, self.detail)
+    }
+}
+
+/// Quick comparison choices, matching the main client's `presets` helper.
+///
+/// An empty value means the server's default (HEAD, the commit's parent, or
+/// the automatic merge base). Explicit choices such as HEAD and HEAD~1 stay
+/// available, and main/master branches surface when the search results find
+/// one.
+fn comparison_presets(
+    source: DiffSource,
+    role: CompareRole,
+    refs: &[RefSuggestion],
+) -> Vec<CompareChoice> {
+    let default = match (role, source) {
+        (CompareRole::Target, DiffSource::Commit) => {
+            CompareChoice::new("", "Latest commit", "HEAD", "Preset")
+        }
+        (CompareRole::Target, _) => CompareChoice::new("", "Current branch", "HEAD", "Preset"),
+        (CompareRole::Base, DiffSource::Worktree) => {
+            CompareChoice::new("", "Latest commit", "HEAD", "Preset")
+        }
+        (CompareRole::Base, DiffSource::Commit) => CompareChoice::new(
+            "",
+            "Parent commit",
+            "Parent of the selected commit",
+            "Preset",
+        ),
+        (CompareRole::Base, _) => CompareChoice::new(
+            "",
+            "Automatic merge base",
+            "Upstream or main branch",
+            "Preset",
+        ),
+    };
+    let mut choices = vec![default];
+    if role == CompareRole::Base && source != DiffSource::Worktree {
+        choices.push(CompareChoice::new(
+            "HEAD",
+            "Latest commit",
+            "HEAD",
+            "Preset",
+        ));
+    }
+    if refs
+        .iter()
+        .filter(|suggestion| suggestion.kind == RefKind::Commit)
+        .count()
+        > 1
+    {
+        choices.push(CompareChoice::new(
+            "HEAD~1",
+            "Previous commit",
+            "HEAD~1",
+            "Preset",
+        ));
+    }
+    if let Some(main) = refs.iter().find(|suggestion| {
+        suggestion.kind == RefKind::Branch
+            && matches!(
+                suggestion.name.as_str(),
+                "main" | "master" | "origin/main" | "origin/master"
+            )
+    }) {
+        choices.push(CompareChoice::new(
+            main.name.clone(),
+            "Main branch",
+            main.name.clone(),
+            "Preset",
+        ));
+    }
+    choices
+}
+
 /// The Compare popover: ref search, commit and branch targets, the optional
-/// base ref, and worktree switching. Driven through the owning entity because
-/// it renders under the popover's own state.
+/// base ref, quick defaults, and worktree switching. Driven through the
+/// owning entity because it renders under the popover's own state.
 fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
     let review = entity.read(cx);
     let Some(loaded) = review.loaded.as_ref() else {
         return div().into_any_element();
     };
     let theme = cx.theme().clone();
-    let mut content = div().flex().flex_col().gap_2().min_w(px(320.));
+    let mut content = div()
+        .id("comparison-picker-content")
+        .debug_selector(|| "comparison-picker-content".into())
+        .w(px(400.))
+        .max_h(px(330.))
+        .overflow_y_scroll()
+        .overflow_x_hidden();
+
+    let toggle = entity.clone();
+    content = content.child(
+        div()
+            .mb_2()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(if review.show_worktrees {
+                "Worktrees"
+            } else {
+                "Compare"
+            })
+            .child(
+                Button::new("switch-picker")
+                    .small()
+                    .debug_selector(|| "switch-picker".into())
+                    .label(if review.show_worktrees {
+                        "← Compare"
+                    } else {
+                        "Switch worktree…"
+                    })
+                    .on_click(move |_, _, cx| {
+                        toggle.update(cx, |review, cx| {
+                            review.show_worktrees = !review.show_worktrees;
+                            cx.notify();
+                        })
+                    }),
+            ),
+    );
+    if review.show_worktrees {
+        return worktree_choices(entity, loaded, content, cx);
+    }
     content = content.child(
         div()
             .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                div()
-                    .w(px(240.))
-                    .child(Input::new(&review.ref_input).aria_label("Search branches and commits")),
-            )
+            .flex_col()
+            .mb_2()
+            .gap_1()
+            .min_w_0()
+            .child(Input::new(&review.ref_input).aria_label("Search branches and commits"))
             .children(
                 [
                     review.switching.then_some("Loading…"),
@@ -4108,8 +4470,19 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                 }),
             ),
     );
+
     if !review.ref_results.is_empty() {
-        let mut chips = div().flex().flex_wrap().gap_1();
+        let mut results = div()
+            .id("comparison-ref-results")
+            .debug_selector(|| "comparison-ref-results".into())
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .w_full()
+            .min_w_0()
+            .max_h(px(98.))
+            .mb_2()
+            .overflow_y_scroll();
         for (ix, suggestion) in review.ref_results.iter().enumerate() {
             let suggestion = suggestion.clone();
             let kind = match suggestion.kind {
@@ -4117,13 +4490,23 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                 RefKind::Tag => "tag",
                 RefKind::Commit => "commit",
             };
-            chips = chips.child(
-                Button::new(format!("ref-chip-{ix}"))
+            let detail = suggestion.detail.clone().unwrap_or_default();
+            let selector = format!("ref-chip-{ix}");
+            results = results.child(
+                Button::new(selector.clone())
+                    .debug_selector(move || selector.clone())
                     .label(format!("{} · {kind}", suggestion.name))
+                    .tooltip(detail)
+                    .ghost()
+                    .compact()
+                    .w_full()
+                    .justify_start()
                     .disabled(review.switching)
                     .on_click({
                         let entity = entity.clone();
+                        let suggestion = suggestion.clone();
                         move |_, window, cx| {
+                            let suggestion = suggestion.clone();
                             entity.update(cx, |this, cx| {
                                 this.ref_results.clear();
                                 let source = if suggestion.kind == RefKind::Commit {
@@ -4145,29 +4528,64 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                     }),
             );
         }
-        content = content.child(chips);
+        content = content.child(results);
     }
+
     content = content.child(
         div()
             .flex()
-            .flex_wrap()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Target"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&review.target_input).aria_label("Target ref")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(58.))
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child("Base"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&review.base_input).aria_label("Optional base ref")),
+                    ),
+            ),
+    );
+
+    content = content.child(
+        div()
+            .flex()
             .items_center()
             .gap_1()
             .child(
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child("Compare:"),
-            )
-            .child(
-                div()
-                    .w(px(180.))
-                    .child(Input::new(&review.target_input).aria_label("Target ref")),
-            )
-            .child(
-                div()
-                    .w(px(180.))
-                    .child(Input::new(&review.base_input).aria_label("Optional base ref")),
+                    .child("Source:"),
             )
             .child(
                 Button::new("src-worktree")
@@ -4212,6 +4630,80 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                     }),
             ),
     );
+
+    // Quick choices follow the active source, like the browser's RefPicker.
+    // Turn content has no comparison form, so it shows the worktree defaults
+    // that are useful when switching into a comparison.
+    let preset_source = match loaded.diff.source {
+        DiffSource::Commit => DiffSource::Commit,
+        DiffSource::Branch => DiffSource::Branch,
+        _ => DiffSource::Worktree,
+    };
+    let target_presets = if preset_source == DiffSource::Worktree {
+        Vec::new()
+    } else {
+        comparison_presets(preset_source, CompareRole::Target, &review.ref_results)
+    };
+    let base_presets = comparison_presets(preset_source, CompareRole::Base, &review.ref_results);
+    for (role, label, presets) in [
+        (CompareRole::Target, "Target", target_presets),
+        (CompareRole::Base, "Base", base_presets),
+    ] {
+        if presets.is_empty() {
+            continue;
+        }
+        let mut choices = div()
+            .mt_1()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(label),
+            );
+        for (ix, choice) in presets.into_iter().enumerate() {
+            let selector = format!("compare-{}-choice-{ix}", label.to_lowercase());
+            let entity = entity.clone();
+            choices = choices.child(
+                Button::new(selector.clone())
+                    .debug_selector(move || selector.clone())
+                    .tooltip(choice.display_label())
+                    .label(if choice.value.is_empty() {
+                        choice.label.to_string()
+                    } else {
+                        choice.value.clone()
+                    })
+                    .small()
+                    .disabled(review.switching)
+                    .on_click(move |_, window, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.apply_comparison_choice(
+                                preset_source,
+                                role,
+                                choice.value.clone(),
+                                window,
+                                cx,
+                            );
+                        })
+                    }),
+            );
+        }
+        content = content.child(choices);
+    }
+    content.into_any_element()
+}
+
+fn worktree_choices(
+    entity: &Entity<Review>,
+    loaded: &Loaded,
+    mut content: gpui::Stateful<gpui::Div>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let review = entity.read(cx);
+    let theme = cx.theme();
     match &review.worktrees {
         Some(worktrees) if worktrees.is_empty() => {
             content = content.child(
@@ -4244,6 +4736,7 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                     original_base
                 },
                 original_active,
+                original_path.to_string(),
             )];
             for entry in worktrees.iter().filter(|entry| entry.path != original_path) {
                 let active = selected == Some(entry.path.as_str());
@@ -4256,22 +4749,34 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                         base
                     },
                     active,
+                    entry.path.clone(),
                 ));
             }
-            let mut row = div().flex().flex_wrap().items_center().gap_1();
-            row = row.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Worktrees:"),
-            );
-            for (ix, (path, label, active)) in entries.into_iter().enumerate() {
-                row = row.child(
-                    Button::new(format!("worktree-{ix}"))
+            let mut list = div()
+                .id("comparison-worktrees")
+                .debug_selector(|| "comparison-worktrees".into())
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .w_full()
+                .min_w_0();
+            for (ix, (path, label, active, tooltip)) in entries.into_iter().enumerate() {
+                let selector = format!("worktree-{ix}");
+                list = list.child(
+                    Button::new(selector.clone())
+                        .debug_selector(move || selector.clone())
                         .label(label)
+                        .tooltip(tooltip)
+                        .ghost()
+                        .compact()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .justify_start()
                         .disabled(review.switching || active)
                         .on_click({
                             let entity = entity.clone();
+                            let path = path.clone();
                             move |_, window, cx| {
                                 entity.update(cx, |this, cx| {
                                     this.reset_comparison(window, cx);
@@ -4285,7 +4790,7 @@ fn compare_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                         }),
                 );
             }
-            content = content.child(row);
+            content = content.child(list);
         }
         None => {
             content = content.child(
@@ -4406,6 +4911,29 @@ fn view_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                             }
                         }),
                 ),
+        )
+        .child(
+            Button::new("theme-toggle")
+                .debug_selector(|| "theme-toggle".into())
+                .small()
+                .label(if theme.mode.is_dark() {
+                    "Light mode"
+                } else {
+                    "Dark mode"
+                })
+                .on_click({
+                    let entity = entity.clone();
+                    move |_, window, cx| {
+                        use gpui_kit::component::{Theme, ThemeMode};
+                        let mode = if cx.theme().mode.is_dark() {
+                            ThemeMode::Light
+                        } else {
+                            ThemeMode::Dark
+                        };
+                        Theme::change(mode, Some(window), cx);
+                        entity.update(cx, |_, cx| cx.notify());
+                    }
+                }),
         )
         .child(
             Button::new("disconnect")
@@ -4607,7 +5135,31 @@ fn timeline_fallback_message(source: DiffSource) -> Option<&'static str> {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.last_dark = is_dark(window.appearance());
+        let dark = cx.theme().mode.is_dark();
+        self.last_dark = dark;
+        if let Some(loaded) = &self.loaded
+            && loaded.highlights.dark != dark
+            && self.recolor_task.is_none()
+        {
+            let diff = Arc::clone(&loaded.diff);
+            self.recolor_task = Some(cx.spawn(async move |this, cx| {
+                let source = Arc::clone(&diff);
+                let colors = cx
+                    .background_executor()
+                    .spawn(async move { highlight::compute(&source, dark) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.recolor_task = None;
+                    if let Some(loaded) = &mut view.loaded
+                        && Arc::ptr_eq(&diff, &loaded.diff)
+                        && cx.theme().mode.is_dark() == dark
+                    {
+                        loaded.highlights = Rc::new(colors);
+                    }
+                    cx.notify();
+                });
+            }));
+        }
         if let Some(bench) = &self.bench {
             return bench.render(cx).into_any_element();
         }
@@ -4803,7 +5355,7 @@ fn main() -> std::io::Result<()> {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1100.), px(720.)), cx);
+            let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
             let mut options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(640.), px(440.))),
@@ -5252,6 +5804,91 @@ mod tests {
             assert!(view.split);
             assert_eq!(view.loaded.as_ref().unwrap().rows.len(), 3); // paired delete+add
         });
+    }
+
+    #[gpui::test]
+    fn resizing_and_scrolling_keep_split_gutters_in_place(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        let path =
+            std::env::temp_dir().join(format!("diff-tool-resize-{}.json", std::process::id()));
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        connect_review_with(cx, view.clone(), &fake_service(), &path);
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let mut diff = (*review.loaded.as_ref().unwrap().diff).clone();
+                diff.files[0].new_path =
+                    "deeply/nested/directory/with/a-very-long-name-for-the-file.ts".into();
+                diff.files[0].hunks[0].lines[1].text = "long line ".repeat(80);
+                let colors = highlight::compute(&diff, review.last_dark);
+                review.apply_loaded_diff(diff, colors, cx);
+                review.toggle_layout(cx);
+            })
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        let divider = cx.debug_bounds("rail-divider").unwrap().center();
+        let end = gpui::point(px(350.), divider.y);
+        let left = gpui::MouseButton::Left;
+        cx.simulate_mouse_down(divider, left, Default::default());
+        draw_window(cx);
+        cx.simulate_mouse_move(end, left, Default::default());
+        cx.simulate_mouse_up(end, left, Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        assert_eq!(cx.update(|_, cx| view.read(cx).store.rail_width), Some(350));
+        let count = cx.debug_bounds("review-count-0").unwrap();
+        assert!(count.right() <= px(350.), "{count:?}");
+        let pane = cx.debug_bounds("code-pane").unwrap();
+        let right = cx.debug_bounds("diff-row-2-new").unwrap();
+        assert!(
+            (right.left() - pane.center().x).abs() < px(2.),
+            "{right:?} {pane:?}"
+        );
+        let wheel = |cx: &mut gpui::VisualTestContext, x, y| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: right.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(x), px(y))),
+                ..Default::default()
+            });
+            draw_window(cx);
+            cx.update(|_, cx| view.read(cx).scroll_x)
+        };
+        assert_eq!(wheel(cx, -4., -32.), 0.);
+        assert_eq!(wheel(cx, -52., 0.), 52.);
+        assert_eq!(
+            cx.debug_bounds("diff-row-2-new").unwrap().left(),
+            right.left()
+        );
+        cx.simulate_resize(size(px(640.), px(440.)));
+        draw_window(cx);
+        for selector in [
+            "rail-expand",
+            "compare-picker",
+            "view-picker",
+            "session-picker",
+            "batch",
+            "copy-selection",
+        ] {
+            let bounds = cx.debug_bounds(selector).unwrap();
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= px(640.),
+                "{selector}: {bounds:?}"
+            );
+        }
+        click_selector(cx, "rail-expand", Default::default());
+        draw_window(cx);
+        assert!(cx.debug_bounds("rail-divider").is_some());
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        draw_window(cx);
+        assert_eq!(cx.debug_bounds("rail-divider").unwrap().left(), px(350.));
+        let _ = std::fs::remove_file(path);
     }
 
     #[gpui::test]
@@ -5952,6 +6589,142 @@ mod tests {
         });
     }
 
+    #[test]
+    fn comparison_presets_match_client_quick_choices() {
+        let refs = vec![
+            RefSuggestion {
+                name: "feature/x".into(),
+                kind: RefKind::Branch,
+                detail: Some("Local branch".into()),
+            },
+            RefSuggestion {
+                name: "abc1234".into(),
+                kind: RefKind::Commit,
+                detail: Some("Fix parser".into()),
+            },
+            RefSuggestion {
+                name: "def5678".into(),
+                kind: RefKind::Commit,
+                detail: Some("Initial commit".into()),
+            },
+            RefSuggestion {
+                name: "origin/main".into(),
+                kind: RefKind::Branch,
+                detail: Some("Remote branch".into()),
+            },
+        ];
+        let labels = |source, role, refs: &[RefSuggestion]| {
+            comparison_presets(source, role, refs)
+                .into_iter()
+                .map(|choice| (choice.value, choice.label, choice.detail))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            labels(DiffSource::Commit, CompareRole::Target, &refs),
+            vec![
+                ("".into(), "Latest commit", "HEAD".into()),
+                ("HEAD~1".into(), "Previous commit", "HEAD~1".into()),
+                ("origin/main".into(), "Main branch", "origin/main".into()),
+            ]
+        );
+        assert_eq!(
+            labels(DiffSource::Branch, CompareRole::Target, &refs),
+            vec![
+                ("".into(), "Current branch", "HEAD".into()),
+                ("HEAD~1".into(), "Previous commit", "HEAD~1".into()),
+                ("origin/main".into(), "Main branch", "origin/main".into()),
+            ]
+        );
+        assert_eq!(
+            labels(DiffSource::Worktree, CompareRole::Base, &refs),
+            vec![
+                ("".into(), "Latest commit", "HEAD".into()),
+                ("HEAD~1".into(), "Previous commit", "HEAD~1".into()),
+                ("origin/main".into(), "Main branch", "origin/main".into()),
+            ]
+        );
+        assert_eq!(
+            labels(DiffSource::Commit, CompareRole::Base, &refs),
+            vec![
+                (
+                    "".into(),
+                    "Parent commit",
+                    "Parent of the selected commit".into()
+                ),
+                ("HEAD".into(), "Latest commit", "HEAD".into()),
+                ("HEAD~1".into(), "Previous commit", "HEAD~1".into()),
+                ("origin/main".into(), "Main branch", "origin/main".into()),
+            ]
+        );
+        assert_eq!(
+            labels(DiffSource::Branch, CompareRole::Base, &refs),
+            vec![
+                (
+                    "".into(),
+                    "Automatic merge base",
+                    "Upstream or main branch".into()
+                ),
+                ("HEAD".into(), "Latest commit", "HEAD".into()),
+                ("HEAD~1".into(), "Previous commit", "HEAD~1".into()),
+                ("origin/main".into(), "Main branch", "origin/main".into()),
+            ]
+        );
+        // A single commit result keeps only the default and main-branch presets.
+        assert_eq!(
+            labels(DiffSource::Commit, CompareRole::Base, &refs[..2]),
+            vec![
+                (
+                    "".into(),
+                    "Parent commit",
+                    "Parent of the selected commit".into()
+                ),
+                ("HEAD".into(), "Latest commit", "HEAD".into()),
+            ]
+        );
+    }
+
+    #[gpui::test]
+    fn picker_uses_visible_defaults_and_recolors_code(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = comparison_service(Default::default());
+        let path = std::env::temp_dir().join(format!("diff-picker-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        cx.simulate_resize(size(px(640.), px(440.)));
+        connect_review_with(cx, view.clone(), &url, &path);
+        let dark = cx.update(|_, cx| cx.theme().mode.is_dark());
+        click_selector(cx, "view-picker", Default::default());
+        click_selector(cx, "theme-toggle", Default::default());
+        draw_window(cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_ne!(cx.theme().mode.is_dark(), dark);
+            assert_eq!(
+                view.read(cx).loaded.as_ref().unwrap().highlights.dark,
+                !dark
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        set_compare_inputs(cx, view.clone(), "", "main");
+        click_selector(cx, "compare-picker", Default::default());
+        cx.run_until_parked();
+        draw_window(cx);
+        let bounds = cx.debug_bounds("comparison-picker-content").unwrap();
+        assert!(
+            bounds.right() <= px(640.) && bounds.bottom() <= px(440.),
+            "{bounds:?}"
+        );
+        click_selector(cx, "compare-base-choice-0", Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).base_input.read(cx).value().is_empty()));
+        let _ = std::fs::remove_file(path);
+    }
+
     #[gpui::test]
     fn comparison_query_encoding_and_optional_base(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -6458,8 +7231,9 @@ mod tests {
             assert!(!view.on_linked_worktree(loaded));
         });
 
-        cx.update(|_, cx| view.update(cx, |view, cx| view.load_worktrees(cx)));
+        click_selector(cx, "compare-picker", Default::default());
         cx.run_until_parked();
+        click_selector(cx, "switch-picker", Default::default());
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);
             let view = view.read(cx);
@@ -6468,12 +7242,7 @@ mod tests {
             assert_eq!(view.worktrees.as_ref().unwrap().len(), 2);
         });
 
-        cx.update(|window, cx| {
-            let dark = is_dark(window.appearance());
-            view.update(cx, |view, cx| {
-                view.switch_worktree(Some("/tmp/linked".into()), dark, cx);
-            });
-        });
+        click_selector(cx, "worktree-1", Default::default());
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.draw(cx).clear(cx);

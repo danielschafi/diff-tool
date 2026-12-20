@@ -17,6 +17,9 @@ pub struct UiState {
     /// `false` scrolls continuously through every file; `true` shows one file.
     #[serde(default)]
     pub single_file: bool,
+    /// Preferred file rail width before fitting it to the current window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rail_width: Option<u16>,
 }
 
 /// Directory holding `state.json`: env override, then the platform data dir.
@@ -129,6 +132,7 @@ mod tests {
         let mut state = UiState {
             split: true,
             single_file: true,
+            rail_width: Some(312),
             ..Default::default()
         };
         state
@@ -138,6 +142,7 @@ mod tests {
         let loaded = load_from(&path);
         assert!(loaded.split);
         assert!(loaded.single_file);
+        assert_eq!(loaded.rail_width, Some(312));
         assert_eq!(
             loaded.reviewed["diff1"],
             vec!["f1".to_string(), "f2".to_string()]
