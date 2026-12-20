@@ -41,9 +41,6 @@ export async function runningServer({ repo, state }: Worktree) {
 }
 
 function start(repo: string): Promise<number> {
-  if (!existsSync(join(process.env.DIFF_TOOL_CLIENT_DIST || join(root, 'client/dist'), 'index.html'))) {
-    throw new Error(`Build Diff Tool first: run npm run build in ${root}`);
-  }
   return new Promise((resolvePort, reject) => {
     const compiled = existsSync(join(root, 'server/index.js'));
     const child = fork(join(root, compiled ? 'server/index.js' : 'server/index.ts'), [], {
@@ -70,6 +67,32 @@ function start(repo: string): Promise<number> {
   });
 }
 
+const NATIVE_UNAVAILABLE_MESSAGE = 'Native app unavailable. Run "npm run build" or set DIFF_TOOL_NATIVE_BIN.\n';
+
+export function resolveNativeBin(): string | null {
+  const exe = process.platform === 'win32' ? 'diff-tool-native.exe' : 'diff-tool-native';
+  const configured = process.env.DIFF_TOOL_NATIVE_BIN;
+  if (configured !== undefined && configured !== '') {
+    return isAbsolute(configured) && existsSync(configured) ? configured : null;
+  }
+  const candidates = [
+    ...(process.platform === 'darwin'
+      ? [
+          join(root, 'native', 'Diff Tool.app', 'Contents', 'MacOS', exe),
+          join(root, 'dist', 'native', 'Diff Tool.app', 'Contents', 'MacOS', exe),
+        ]
+      : []),
+    join(root, 'native', exe),
+    join(root, 'dist', 'native', exe),
+    join(root, 'native', 'target', 'release', exe),
+    join(root, '..', 'native', 'target', 'release', exe),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 export function openBrowser(url: URL) {
   if (process.env.DIFF_TOOL_NO_OPEN === '1') return;
   if (process.platform === 'linux' && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY || existsSync(join(process.env.HOME || '/', '.local/share/diff-tool/review.sock')))) {
@@ -77,38 +100,21 @@ export function openBrowser(url: URL) {
     return;
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP browser URL');
-  const native = process.env.DIFF_TOOL_NATIVE_BIN;
-  if (native && url.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
-    const fallback = () => {
-      if (url.hash || url.searchParams.has('token') || url.username || url.password) {
-        console.error('Native app unavailable. Unset DIFF_TOOL_NATIVE_BIN and reopen the review in your browser.');
-      } else openSystemBrowser(url);
-    };
-    if (!isAbsolute(native) || !existsSync(native)) return fallback();
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DIFF_TOOL_/i.test(key)));
-    const app = spawn(native, ['--review-stdin'], { env, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
-    app.once('error', fallback);
-    app.stdin.on('error', () => { /* The app may close before reading. */ });
-    app.stdin.end(url.href);
-    app.unref();
+  if (url.protocol !== 'http:' || !['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname)) {
+    process.stderr.write(NATIVE_UNAVAILABLE_MESSAGE);
     return;
   }
-  openSystemBrowser(url);
-}
-
-function openSystemBrowser(url: URL) {
-  let command: string;
-  const args = [url.href];
-  if (process.platform === 'win32') {
-    command = 'rundll32.exe';
-    args.unshift('url.dll,FileProtocolHandler');
-  } else if (process.platform === 'darwin') command = 'open';
-  else if (process.env.WSL_DISTRO_NAME) command = 'wslview';
-  else if (process.env.DISPLAY || process.env.WAYLAND_DISPLAY) command = 'xdg-open';
-  else return;
-  const child = spawn(command, args, { detached: true, stdio: 'ignore' });
-  child.on('error', () => { /* The printed URL remains usable. */ });
-  child.unref();
+  const native = resolveNativeBin();
+  if (!native) {
+    process.stderr.write(NATIVE_UNAVAILABLE_MESSAGE);
+    return;
+  }
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DIFF_TOOL_/i.test(key)));
+  const app = spawn(native, ['--review-stdin'], { env, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+  app.once('error', () => { process.stderr.write(NATIVE_UNAVAILABLE_MESSAGE); });
+  app.stdin.on('error', () => { /* The app may close before reading. */ });
+  app.stdin.end(url.href);
+  app.unref();
 }
 
 export async function launch(tree: Worktree): Promise<string> {

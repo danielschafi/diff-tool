@@ -89,12 +89,10 @@ test('MCP server captures a turn end to end and maps failures to tool results', 
     for (const pid of pids) process.kill(pid);
     await rm(temp, { recursive: true, force: true, maxRetries: 10 });
   });
-  await writeFile(join(temp, 'index.html'), 'review');
-
   const repo = await makeRepo(temp, 'repo');
   const env = {
     ...process.env, DIFF_TOOL_NO_OPEN: '1', DIFF_TOOL_URL: '', DIFF_TOOL_BROWSER_URL: '',
-    DIFF_TOOL_HC_COMMAND: 'diff-tool-test-no-hc', HC_TERMINAL_ID: 'mcp7', DIFF_TOOL_CLIENT_DIST: temp,
+    DIFF_TOOL_HC_COMMAND: 'diff-tool-test-no-hc', HC_TERMINAL_ID: 'mcp7',
   };
   const mcp = new McpClient(spawn(process.execPath, [cli, 'mcp'], { cwd: repo, env }));
   clients.push(mcp);

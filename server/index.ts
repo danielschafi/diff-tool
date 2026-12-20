@@ -1,7 +1,5 @@
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
-import fastifyStatic from '@fastify/static';
-import { existsSync, realpathSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { feedbackPayload, previewDelivery, StalePreviewError, type DeliveryExpectations } from './delivery.js';
 import { findRepo, getDiff, listRefSuggestions, listWorktrees, reviewTree, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
@@ -60,7 +58,7 @@ function parseExpectations(
   };
 }
 
-export async function createApp(repo: string, store: Store, options: { serveStatic?: boolean } = {}) {
+export async function createApp(repo: string, store: Store) {
 const app = Fastify({ logger: process.env.DIFF_TOOL_LOG === '1', bodyLimit: 2 * 1024 * 1024 });
 
 app.addHook('onRequest', async (request, reply) => {
@@ -275,17 +273,6 @@ app.post('/api/replies', async (request, reply) => {
   return { note: store.updateNote(noteId, { reply: text.trim(), status: 'answered' }) };
 });
 
-if (options.serveStatic !== false) {
-  const appRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-  const builtClient = process.env.DIFF_TOOL_CLIENT_DIST || join(appRoot, 'client', 'dist');
-  if (existsSync(builtClient)) {
-    await app.register(fastifyStatic, { root: builtClient, prefix: '/' });
-    app.setNotFoundHandler((request, reply) => {
-      if (request.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found' });
-      return reply.sendFile('index.html');
-    });
-  }
-}
 return app;
 }
 

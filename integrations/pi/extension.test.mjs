@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,11 +12,8 @@ import { connectPi } from '../../bin/pi-bridge.ts';
 test('Pi opens the latest task, delivers only authorized sends and accepts inline replies', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'diff-tool-pi-'));
   const cwd = join(dir, 'repo');
-  const client = join(dir, 'ui');
-  await mkdir(client);
-  await writeFile(join(client, 'index.html'), 'review');
   execFileSync('git', ['init', '-q', cwd]);
-  Object.assign(process.env, { DIFF_TOOL_CLIENT_DIST: client, DIFF_TOOL_URL: '', DIFF_TOOL_TOKEN: '',
+  Object.assign(process.env, { DIFF_TOOL_URL: '', DIFF_TOOL_TOKEN: '',
     DIFF_TOOL_BROWSER_URL: '', DIFF_TOOL_NO_OPEN: '1', DIFF_TOOL_HC_COMMAND: 'no-hc-in-test' });
   const hooks = {}, messages = [], notifications = [];
   let command, tool, pid, busy = true;

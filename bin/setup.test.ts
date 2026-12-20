@@ -69,6 +69,9 @@ test('setup antigravity merges the server into mcp_config.json', async t => {
     'diff_tool_answer', 'diff_tool_open', 'diff_tool_ready', 'diff_tool_reply', 'diff_tool_start',
   ]);
   assert.ok(Object.values(entry.tools ?? {}).every(tool => tool.eager === true));
+  const skill = await readFile(join(temp, '.gemini', 'config', 'skills', 'diff-tool', 'SKILL.md'), 'utf8');
+  assert.match(skill, /name: diff-tool/);
+  assert.match(skill, /diff_tool_open/);
 });
 
 test('setup antigravity leaves an unparseable config untouched', async t => {

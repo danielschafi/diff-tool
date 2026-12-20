@@ -285,7 +285,7 @@ test('cancelling a queued send while retry lists terminals prevents delivery', a
 test('cancelling a queued Herdr send through the API restores the draft and prevents sending', async () => {
   const store = await freshStore({ terminals: [terminal('t1', 'busy')] });
   const { createApp } = await import('./index.js');
-  const app = await createApp(repo, store, { serveStatic: false });
+  const app = await createApp(repo, store);
   try {
     const note = createNote(store, 't1');
     await deliverNotes([note], store, repo);

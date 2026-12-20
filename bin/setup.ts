@@ -7,6 +7,15 @@ type Json = Record<string, unknown>;
 type Out = (text: string) => void;
 
 const antigravityConfig = join('.gemini', 'config', 'mcp_config.json');
+const antigravitySkill = join('.gemini', 'config', 'skills', 'diff-tool', 'SKILL.md');
+const antigravitySkillContent = `---
+name: diff-tool
+description: Open a Diff Tool review for the current Git worktree.
+---
+
+Call the \`diff_tool_open\` MCP tool immediately.
+Pass any user argument as \`mode\` (\`all\`, \`branch\`, \`last\`, or a Git ref).
+`;
 
 function antigravityEntry(script: string): Json {
   return {
@@ -104,15 +113,19 @@ async function setupAntigravity(script: string, out: Out): Promise<void> {
   servers['diff-tool'] = antigravityEntry(script);
   mkdirSync(dirname(file), { recursive: true });
   writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  const skillFile = join(homedir(), antigravitySkill);
+  mkdirSync(dirname(skillFile), { recursive: true });
+  writeFileSync(skillFile, antigravitySkillContent, { mode: 0o644 });
   out(`Configured Diff Tool for Google Antigravity.
 
 Config: ${file}${replaced ? ' (replaced the existing diff-tool entry)' : ''}
+Skill: ${skillFile}
 Server: node ${JSON.stringify(script)} mcp
 
 Next:
 1. Restart Antigravity, or run /mcp in the Antigravity CLI to reconnect.
-2. Work in a Git repository workspace and ask for a change. The agent captures the turn and posts the review link when the work is ready.
-3. Review in the browser, copy the feedback into the chat. The agent answers each item by ID.`);
+2. Work in a Git repository workspace and run /diff-tool (or ask for a change). The agent opens the native desktop app.
+3. Review in the native app, copy the feedback into the chat. The agent answers each item by ID.`);
 }
 
 /** Configure one coding agent, or print the overview. */

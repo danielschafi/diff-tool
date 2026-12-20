@@ -27,25 +27,43 @@ export async function findRepo(cwd: string): Promise<string> {
   return git(cwd, ['rev-parse', '--show-toplevel']);
 }
 
+async function canonical(path: string): Promise<string> {
+  return resolve(await realpath(path).catch(() => path));
+}
+
 async function registeredTrees(repo: string) {
-  const raw = await git(repo, ['worktree', 'list', '--porcelain', '-z']);
-  return raw.split('\0\0').flatMap(record => {
+  const [raw, repoReal] = await Promise.all([
+    git(repo, ['worktree', 'list', '--porcelain', '-z']),
+    canonical(repo),
+  ]);
+  const records = raw.split('\0\0').flatMap(record => {
     const [first, ...fields] = record.split('\0');
     if (!first.startsWith('worktree ') || fields.some(f => f === 'bare' || f.startsWith('prunable'))) return [];
     const path = first.slice(9);
     const branch = fields.find(f => f.startsWith('branch '))?.slice(7).replace(/^refs\/heads\//, '');
     const head = fields.find(f => f.startsWith('HEAD '))?.slice(5, 13);
-    return [{ path, branch: branch || `Detached ${head}`, name: basename(path), current: resolve(path) === resolve(repo) }];
+    return [{ path, branch: branch || `Detached ${head}`, name: basename(path) }];
   });
+  return Promise.all(records.map(async entry => ({
+    ...entry,
+    current: (await canonical(entry.path)) === repoReal,
+  })));
 }
 
 export async function reviewTree(repo: string, path?: string) {
-  if (!path || path === repo) return repo;
-  const entry = (await registeredTrees(repo)).find(tree => tree.path === path);
+  if (!path) return repo;
+  const [repoReal, targetReal] = await Promise.all([canonical(repo), canonical(path)]);
+  if (targetReal === repoReal) return repo;
+  const trees = await registeredTrees(repo);
+  const matching = await Promise.all(trees.map(async tree => ({
+    tree,
+    matches: tree.path === path || (await canonical(tree.path)) === targetReal,
+  })));
+  const entry = matching.find(item => item.matches)?.tree;
   if (!entry) throw new Error('Worktree is no longer registered. Choose another worktree.');
   const common = ['rev-parse', '--path-format=absolute', '--git-common-dir'];
   const [home, target, top] = await Promise.all([git(repo, common), git(path, common), findRepo(path)]);
-  if (home !== target || resolve(top) !== resolve(path)) throw new Error('Worktree does not belong to this repository');
+  if (home !== target || (await canonical(top)) !== targetReal) throw new Error('Worktree does not belong to this repository');
   return path;
 }
 
@@ -319,7 +337,12 @@ async function reviewFiles(repo: string, base: string, target: string, live: boo
     try {
       // Git otherwise discovers the superproject from an uninitialized module.
       const dir = join(repo, path);
-      if (resolve(await realpath(dir)) !== resolve(await realpath(repo), path) || resolve(await findRepo(dir)) !== resolve(dir)) continue;
+      const [dirReal, repoReal, topReal] = await Promise.all([
+        realpath(dir),
+        realpath(repo),
+        findRepo(dir).then(canonical),
+      ]);
+      if (resolve(dirReal) !== resolve(repoReal, path) || topReal !== resolve(dirReal)) continue;
       const childBase = from ?? await emptyTree(dir);
       const childLive = live && !!to;
       const childTarget = childLive ? await snapshotWorktree(dir) : to ?? await emptyTree(dir);

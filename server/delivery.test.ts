@@ -47,7 +47,7 @@ async function startServerHarness(t: test.TestContext, options: { token?: string
 
   const store = await openStore(sharedRepo);
   store.db.exec('DELETE FROM dispatches; DELETE FROM notes;');
-  const app = await createApp(sharedRepo, store, { serveStatic: false });
+  const app = await createApp(sharedRepo, store);
 
   t.after(async () => {
     process.env.DIFF_TOOL_TOKEN = previousToken ?? '';

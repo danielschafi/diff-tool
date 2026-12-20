@@ -48,8 +48,8 @@ jobs:
       - name: release build
         run: cargo build --release --locked
 
-  baseline:
-    name: baseline ${{ matrix.os }}
+  server-tests:
+    name: server tests ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -62,24 +62,6 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: npm run build
+      - run: npm run build:server
       - name: Unit tests
-        run: node --test scripts/gpui/*.test.mjs
-      - name: Baseline (small 1, runner-installed Chrome, headless)
-        id: measure
-        shell: bash
-        run: |
-          set -o pipefail
-          npm run baseline -- small 1 | tee baseline.log
-          sed -n 's/^Artifacts: /dir=/p' baseline.log >> "$GITHUB_OUTPUT"
-        env:
-          BASELINE_BROWSER: >-
-            ${{ matrix.os == 'macos-latest' &&
-            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ||
-            'C:\Program Files\Google\Chrome\Application\chrome.exe' }}
-      - name: Upload baseline artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: baseline-${{ matrix.os }}
-          path: ${{ steps.measure.outputs.dir }}
-          if-no-files-found: error
+        run: npm test

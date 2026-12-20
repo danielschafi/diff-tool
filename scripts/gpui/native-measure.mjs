@@ -5,7 +5,6 @@ import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createFixture, fixtureEnv } from './fixture.mjs';
-import { measure } from './measure.mjs';
 
 export const PROTOCOL_SCHEMA = 'diff-tool.gpui.measurement.v1';
 export const REAL_APP_MODE = 'real_review';
@@ -614,7 +613,6 @@ export async function runNativeMeasurement({
   nativeBin,
   size = 'small',
   runs = size === 'small' ? 20 : 1,
-  browserBin,
   expectedRefreshHz = DEFAULT_REFRESH_HZ,
   refreshToleranceHz = DEFAULT_REFRESH_TOLERANCE_HZ,
   minLaunches = runs,
@@ -632,24 +630,11 @@ export async function runNativeMeasurement({
   await access(nativeBin);
   const entry = new URL('../../dist/server/index.js', import.meta.url);
   await access(entry);
-  if (browserBin) {
-    await access(browserBin);
-    await access(new URL('../../dist/client/dist/index.html', import.meta.url));
-  }
 
   const outputDir = await mkdtemp(join(tmpdir(), `diff-tool-native-measure-${size}-`));
   const repo = await createFixture(size);
   const secretToken = randomBytes(24).toString('hex');
   try {
-    // Run the optional browser baseline against an isolated tokenless server
-    // so measure.mjs (which expects a bare loopback URL and writes a draft)
-    // cannot contaminate the authenticated native run or share its token.
-    const browserMetrics = browserBin
-      ? await withServer({ entry, repo }, port =>
-          measure({ url: `http://127.0.0.1:${port}`, executablePath: browserBin, outputDir, runs }),
-        )
-      : null;
-
     const { redactedUrl, nativeMetrics } = await withServer({ entry, repo, token: secretToken }, async port => {
       const privateUrl = `http://127.0.0.1:${port}/?token=${secretToken}`;
       const tracePath = join(outputDir, 'trace.ndjson');
@@ -685,7 +670,7 @@ export async function runNativeMeasurement({
       node: process.version,
       git: execFileSync('git', ['--version'], { encoding: 'utf8' }).trim(),
       native: nativeMetrics,
-      browser: browserMetrics,
+      browser: null,
     };
     const serialized = JSON.stringify(report, null, 2) + '\n';
     if (serialized.includes(secretToken)) {
@@ -708,7 +693,6 @@ function parseCliArgs(argv) {
     };
     if (arg === '--trace') options.tracePath = next();
     else if (arg === '--native-bin') options.nativeBin = next();
-    else if (arg === '--browser-bin') options.browserBin = next();
     else if (arg === '--size') options.size = next();
     else if (arg === '--runs') options.runs = Number(next());
     else if (arg === '--expected-hz') options.expectedRefreshHz = Number(next());
@@ -736,7 +720,7 @@ if (process.argv[1] && resolve(process.argv[1]) === import.meta.filename) {
       console.log(JSON.stringify(report, null, 2));
     } else {
       throw new Error(
-        'Usage: node scripts/gpui/native-measure.mjs --trace <path> [limits] | --native-bin <path> --size small|large --runs <n> [--browser-bin <path>]',
+        'Usage: node scripts/gpui/native-measure.mjs --trace <path> [limits] | --native-bin <path> --size small|large --runs <n>',
       );
     }
   } catch (error) {

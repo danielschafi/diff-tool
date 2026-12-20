@@ -42,8 +42,7 @@ test('launcher isolates worktrees, reuses concurrent launches and routes agent h
     await rm(temp, { recursive: true, force: true, maxRetries: 10 });
   });
   const env = { ...process.env, DIFF_TOOL_NO_OPEN: '1', DIFF_TOOL_URL: '', DIFF_TOOL_BROWSER_URL: '',
-    DIFF_TOOL_HC_COMMAND: 'diff-tool-test-no-hc', HC_TERMINAL_ID: 't7', DIFF_TOOL_CLIENT_DIST: temp };
-  await writeFile(join(temp, 'index.html'), 'review');
+    DIFF_TOOL_HC_COMMAND: 'diff-tool-test-no-hc', HC_TERMINAL_ID: 't7' };
   const hook = async (cwd: string, ...args: string[]) =>
     (await run(process.execPath, [cli, ...args], { cwd, env })).stdout.trim();
   const open = async (cwd: string, ...args: string[]) => {
@@ -65,7 +64,7 @@ test('launcher isolates worktrees, reuses concurrent launches and routes agent h
   assert.equal(a.searchParams.get('session'), 't7');
   assert.equal(a.searchParams.get('source'), 'worktree');
   assert.equal(b.searchParams.get('source'), 'branch');
-  assert.equal(await (await fetch(a)).text(), 'review');
+  assert.equal(((await (await fetch(new URL('/api/health', a))).json()) as { ok: boolean }).ok, true);
   const nested = join(repo, 'nested');
   await mkdir(nested);
   const id = await hook(nested, 'turn', 'start');
