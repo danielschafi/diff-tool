@@ -64,7 +64,9 @@ Small samples in launch order, in milliseconds:
 
 [First review](first-review.png) · [Draft after reload](draft-after-reload.png)
 
-These are browser observations, not GPUI results. Windows measurements and runs on the planned 16 GiB reference hardware remain open.
+These are browser observations, not GPUI results. Runs on the planned 16 GiB reference hardware remain open.
+
+[CI smoke checks](https://github.com/danielschafi/diff-tool/actions/runs/50614044102) also restored the same draft on Windows and macOS. Each runner launched Chrome 159 once. The Windows VM took 9,155 ms and the macOS VM took 2,995 ms. These single samples on different hosts are not performance comparisons.
 
 ## Compare runs
 
