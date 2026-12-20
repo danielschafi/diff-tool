@@ -3,7 +3,7 @@ mod stream;
 
 use composer::Composer;
 use diff_tool_native::{
-    api::Connection,
+    api::{Connection, SelectedSession},
     highlight::{self, Highlights},
     paint,
     rows::{self, Row},
@@ -86,6 +86,7 @@ struct Review {
     ref_error: Option<String>,
     file_filter: Entity<InputState>,
     file_query: String,
+    selected_session: SelectedSession,
     store: UiState,
     state_file: Option<std::path::PathBuf>,
     state_warning: Option<&'static str>,
@@ -186,6 +187,7 @@ impl Review {
             ref_error: None,
             file_filter,
             file_query: String::new(),
+            selected_session: SelectedSession::Unselected,
             store,
             state_file,
             state_warning,
@@ -220,6 +222,7 @@ impl Review {
                 }
                 match result {
                     Ok((stored, bootstrap, diff, highlights)) => {
+                        view.selected_session = stored.default_session(&bootstrap);
                         view.connection = Some(stored);
                         let selected_file = 0;
                         let indexed = rows::index_view(
@@ -452,6 +455,174 @@ impl Review {
         }));
     }
 
+    fn select_session(&mut self, session: SelectedSession, dark: bool, cx: &mut Context<Self>) {
+        if self.switching || self.selected_session == session {
+            return;
+        }
+        self.selected_session = session;
+        let on_turn = self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.diff.source == DiffSource::Turn);
+        let next_turn = if on_turn {
+            let connection = self.connection.as_ref();
+            let loaded = self.loaded.as_ref();
+            match (connection, loaded) {
+                (Some(connection), Some(loaded)) => connection
+                    .timeline(&loaded.bootstrap, self.selected_session.scope())
+                    .first()
+                    .map(|turn| turn.id.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if on_turn {
+            match next_turn {
+                Some(turn_id) => {
+                    self.switch_to(DiffSource::Turn, None, None, Some(turn_id), dark, cx);
+                }
+                None => {
+                    self.switch_to(DiffSource::Worktree, None, None, None, dark, cx);
+                }
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn timeline_turns<'a>(&self, loaded: &'a Loaded) -> Vec<&'a Turn> {
+        let Some(connection) = self.connection.as_ref() else {
+            return Vec::new();
+        };
+        connection.session_timeline(&loaded.bootstrap, self.selected_session.scope())
+    }
+
+    fn render_timeline(&self, loaded: &Loaded, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.on_linked_worktree(loaded) {
+            return None;
+        }
+        let connection = self.connection.as_ref()?;
+        let theme = cx.theme().clone();
+        let bootstrap = &loaded.bootstrap;
+        let sessions = connection.sessions(bootstrap);
+        let timeline = self.timeline_turns(loaded);
+
+        let mut session_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Sessions:"),
+        );
+        if sessions.len() > 1 {
+            let choice = SelectedSession::Unselected;
+            let active = self.selected_session == choice;
+            session_row = session_row.child(
+                Button::new("session-none")
+                    .label(if active {
+                        "Select session · Active"
+                    } else {
+                        "Select session"
+                    })
+                    .disabled(self.switching || active)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let dark = is_dark(window.appearance());
+                        this.select_session(SelectedSession::Unselected, dark, cx);
+                    })),
+            );
+        }
+        for (ix, session) in sessions.iter().enumerate() {
+            let choice = SelectedSession::Session(session.id.clone());
+            let active = self.selected_session == choice;
+            let label = session.name.clone().unwrap_or_else(|| session.id.clone());
+            let label = if active {
+                format!("{label} · Active")
+            } else {
+                label
+            };
+            session_row = session_row.child(
+                Button::new(format!("session-{ix}"))
+                    .label(label)
+                    .disabled(self.switching || active)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let dark = is_dark(window.appearance());
+                        this.select_session(choice.clone(), dark, cx);
+                    })),
+            );
+        }
+        let local_choice = SelectedSession::Manual;
+        let local_active = self.selected_session == local_choice;
+        session_row = session_row.child(
+            Button::new("session-local")
+                .label(if local_active {
+                    "Local captures · Active"
+                } else {
+                    "Local captures"
+                })
+                .disabled(self.switching || local_active)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let dark = is_dark(window.appearance());
+                    this.select_session(SelectedSession::Manual, dark, cx);
+                })),
+        );
+
+        let mut timeline_row = div().flex().flex_wrap().items_center().gap_1().child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Turns:"),
+        );
+        let mut has_ready = false;
+        for turn in &timeline {
+            let label = timeline_turn_label(turn);
+            if turn.status == TurnStatus::Ready {
+                has_ready = true;
+                let turn_id = turn.id.clone();
+                timeline_row = timeline_row.child(
+                    Button::new(format!("turn-{turn_id}"))
+                        .label(label)
+                        .disabled(self.switching)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let dark = is_dark(window.appearance());
+                            this.switch_to(
+                                DiffSource::Turn,
+                                None,
+                                None,
+                                Some(turn_id.clone()),
+                                dark,
+                                cx,
+                            );
+                        })),
+                );
+            } else {
+                timeline_row = timeline_row.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("{label} (capturing)")),
+                );
+            }
+        }
+        if !has_ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
+            timeline_row = timeline_row.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(message),
+            );
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(session_row)
+                .child(timeline_row)
+                .into_any_element(),
+        )
+    }
+
     fn on_linked_worktree(&self, loaded: &Loaded) -> bool {
         self.connection
             .as_ref()
@@ -531,6 +702,7 @@ impl Review {
         self.switch_error = None;
         self.reset_worktrees();
         self.reset_refs();
+        self.selected_session = SelectedSession::Unselected;
         self.file_query.clear();
         self.file_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1090,44 +1262,8 @@ impl Review {
                 source_bar = source_bar.child(row);
             }
         }
-        if !self.on_linked_worktree(loaded) && !loaded.bootstrap.turns.is_empty() {
-            let mut row = div().flex().flex_wrap().items_center().gap_1();
-            row = row.child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Turns:"),
-            );
-            for turn in &loaded.bootstrap.turns {
-                let label = turn_label(turn);
-                if turn.status == TurnStatus::Ready {
-                    let turn_id = turn.id.clone();
-                    row = row.child(
-                        Button::new(format!("turn-{turn_id}"))
-                            .label(label)
-                            .disabled(self.switching)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let dark = is_dark(window.appearance());
-                                this.switch_to(
-                                    DiffSource::Turn,
-                                    None,
-                                    None,
-                                    Some(turn_id.clone()),
-                                    dark,
-                                    cx,
-                                );
-                            })),
-                    );
-                } else {
-                    row = row.child(
-                        div()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(format!("{label} (capturing)")),
-                    );
-                }
-            }
-            source_bar = source_bar.child(row);
+        if let Some(timeline) = self.render_timeline(loaded, cx) {
+            source_bar = source_bar.child(timeline);
         }
         if let Some(warning) = self.state_warning {
             source_bar = source_bar.child(div().text_sm().text_color(theme.danger).child(warning));
@@ -1309,6 +1445,22 @@ fn turn_label(turn: &Turn) -> String {
         started[5..16].replace('T', " ")
     } else {
         started.clone()
+    }
+}
+
+fn timeline_turn_label(turn: &Turn) -> String {
+    let mut label = turn_label(turn);
+    if turn.session_id == "local" {
+        label.push_str(" · Local capture");
+    }
+    label
+}
+
+fn timeline_fallback_message(source: DiffSource) -> Option<&'static str> {
+    match source {
+        DiffSource::Worktree => Some("No captured turn for this session. Showing the worktree."),
+        DiffSource::Turn => None,
+        _ => Some("No captured turn for this session."),
     }
 }
 
@@ -2286,6 +2438,235 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{port}/")
+    }
+
+    fn session_service() -> String {
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let other_pi = "pi:ffffffffffffffffffffffffffffffff";
+        let herdr = "herdr:abcdef0123456789abcdef0123456789";
+        let bootstrap = format!(
+            r#"{{"repo":{{"name":"repo","path":"/tmp/repo","branch":"main","head":null}},"turns":[{{"id":"pi-capturing","sessionId":"{pi}","status":"capturing","startedAt":"2025-01-01T09:00:00.000Z","readyAt":null,"beforeTree":"b","afterTree":null,"label":null}},{{"id":"pi-ready","sessionId":"{pi}","status":"ready","startedAt":"2025-01-01T09:30:00.000Z","readyAt":"2025-01-01T09:31:00.000Z","beforeTree":"b","afterTree":"a","label":"Pi fix"}},{{"id":"other-pi-ready","sessionId":"{other_pi}","status":"ready","startedAt":"2025-01-01T09:20:00.000Z","readyAt":"2025-01-01T09:21:00.000Z","beforeTree":"b","afterTree":"a","label":"Other Pi"}},{{"id":"herdr-ready","sessionId":"{herdr}","status":"ready","startedAt":"2025-01-01T09:10:00.000Z","readyAt":"2025-01-01T09:11:00.000Z","beforeTree":"b","afterTree":"a","label":"Herdr change"}},{{"id":"local-capturing","sessionId":"local","status":"capturing","startedAt":"2025-01-01T08:40:00.000Z","readyAt":null,"beforeTree":"b","afterTree":null,"label":null}},{{"id":"local-ready","sessionId":"local","status":"ready","startedAt":"2025-01-01T08:50:00.000Z","readyAt":"2025-01-01T08:51:00.000Z","beforeTree":"b","afterTree":"a","label":null}}],"sessions":[{{"id":"{pi}","name":"Pi · 01234567","status":"connected","cwd":"/tmp/repo"}},{{"id":"{other_pi}","name":"Pi · ffffffff","status":"connected","cwd":"/tmp/repo"}},{{"id":"{herdr}","name":"Herdr agent","status":"idle","cwd":"/tmp/repo"}}],"herdrAvailable":true}}"#
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..80 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                let body = if request.contains("/api/worktrees") {
+                    worktree_list_body()
+                } else if request.contains("/api/bootstrap") {
+                    bootstrap.clone()
+                } else if request.contains("/api/refs") {
+                    r#"{"refs":[]}"#.to_string()
+                } else if request.contains("/api/diff") {
+                    if request.contains("source=turn") {
+                        let turn_id = request
+                            .split("turnId=")
+                            .nth(1)
+                            .and_then(|rest| rest.split(['&', ' ']).next())
+                            .unwrap_or("none");
+                        worktree_diff(&format!("turn-{turn_id}"), "turn")
+                    } else if request.contains("worktree=") {
+                        worktree_diff("d-linked", "worktree")
+                    } else {
+                        worktree_diff("d1", "worktree")
+                    }
+                } else {
+                    r#"{"refs":[]}"#.to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[gpui::test]
+    fn session_timeline_scopes_sessions_and_resets_on_disconnect(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let herdr = "herdr:abcdef0123456789abcdef0123456789";
+        let url = session_service();
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-session-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            // Unpinned: only the permitted non-Pi session is exposed, so it is
+            // the single-session default.
+            assert_eq!(
+                view.selected_session,
+                SelectedSession::Session(herdr.to_string())
+            );
+            let loaded = view.loaded.as_ref().unwrap();
+            let connection = view.connection.as_ref().unwrap();
+            let permitted: Vec<_> = connection
+                .sessions(&loaded.bootstrap)
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect();
+            assert_eq!(permitted, vec![herdr]);
+            let timeline = view.timeline_turns(loaded);
+            let ids: Vec<_> = timeline.iter().map(|turn| turn.id.as_str()).collect();
+            assert_eq!(ids, vec!["herdr-ready", "local-capturing", "local-ready"]);
+            assert!(timeline.iter().any(|turn| {
+                turn.id == "local-capturing" && turn.status == TurnStatus::Capturing
+            }));
+            let ready: Vec<_> = connection
+                .timeline(&loaded.bootstrap, view.selected_session.scope())
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect();
+            assert_eq!(ready, vec!["herdr-ready", "local-ready"]);
+        });
+
+        // Pinned Pi link: its Pi session plus permitted non-Pi sessions are
+        // exposed; the other, inaccessible Pi session stays hidden.
+        cx.update(|window, cx| view.update(cx, |view, cx| view.disconnect(window, cx)));
+        let pinned_url = format!("{url}?session={pi}#review=abcdef0123456789&source=worktree");
+        connect_review_with(cx, view.clone(), &pinned_url, &state_path);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert_eq!(
+                view.selected_session,
+                SelectedSession::Session(pi.to_string())
+            );
+            let loaded = view.loaded.as_ref().unwrap();
+            let connection = view.connection.as_ref().unwrap();
+            let permitted: Vec<_> = connection
+                .sessions(&loaded.bootstrap)
+                .iter()
+                .map(|session| session.id.as_str())
+                .collect();
+            assert_eq!(permitted, vec![pi, herdr]);
+            let timeline = view.timeline_turns(loaded);
+            let ids: Vec<_> = timeline.iter().map(|turn| turn.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["pi-capturing", "pi-ready", "local-capturing", "local-ready"]
+            );
+            assert!(!ids.contains(&"other-pi-ready"));
+        });
+
+        // Selecting a turn then a different session moves to that session's
+        // first ready turn (or would fall back to the worktree if none exist).
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_to(
+                    DiffSource::Turn,
+                    None,
+                    None,
+                    Some("pi-ready".into()),
+                    dark,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).loaded.as_ref().unwrap().diff.id,
+                "turn-pi-ready"
+            );
+        });
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.select_session(SelectedSession::Manual, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert_eq!(view.selected_session, SelectedSession::Manual);
+            assert_eq!(view.loaded.as_ref().unwrap().diff.id, "turn-local-ready");
+        });
+
+        // Linked worktrees expose no turns at all.
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_worktree(Some("/tmp/linked".into()), dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert!(view.on_linked_worktree(loaded));
+            assert!(view.timeline_turns(loaded).is_empty());
+            let connection = view.connection.as_ref().unwrap();
+            assert!(
+                connection
+                    .session_timeline(&loaded.bootstrap, view.selected_session.scope())
+                    .is_empty()
+            );
+            assert_eq!(view.selected_session, SelectedSession::Manual);
+        });
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.disconnect(window, cx)));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert_eq!(view.phase, Phase::Link);
+            assert_eq!(view.selected_session, SelectedSession::Unselected);
+            assert!(view.loaded.is_none());
+            assert!(view.connection.is_none());
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[test]
+    fn timeline_labels_local_captures_and_fallbacks_by_source() {
+        let mut local = Turn {
+            id: "local-1".into(),
+            session_id: "local".into(),
+            status: TurnStatus::Ready,
+            started_at: "2025-01-01T10:00:00.000Z".into(),
+            ready_at: None,
+            before_tree: "b".into(),
+            after_tree: Some("a".into()),
+            label: Some("Fix parser".into()),
+        };
+        assert_eq!(timeline_turn_label(&local), "Fix parser · Local capture");
+        local.session_id = "herdr:1".into();
+        assert_eq!(timeline_turn_label(&local), "Fix parser");
+        assert_eq!(
+            timeline_fallback_message(DiffSource::Worktree),
+            Some("No captured turn for this session. Showing the worktree.")
+        );
+        assert_eq!(
+            timeline_fallback_message(DiffSource::Commit),
+            Some("No captured turn for this session.")
+        );
+        assert_eq!(
+            timeline_fallback_message(DiffSource::Branch),
+            Some("No captured turn for this session.")
+        );
+        assert_eq!(timeline_fallback_message(DiffSource::Turn), None);
     }
 
     #[gpui::test]
