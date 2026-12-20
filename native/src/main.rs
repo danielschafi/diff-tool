@@ -8,7 +8,10 @@ use diff_tool_native::{
     paint,
     rows::{self, Row},
     state::{self, UiState},
-    wire::{BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus},
+    wire::{
+        BootstrapResponse, DiffResponse, DiffSource, RefKind, RefSuggestion, Turn, TurnStatus,
+        Worktree,
+    },
 };
 
 use gpui::{
@@ -69,6 +72,11 @@ struct Review {
     load_task: Option<Task<()>>,
     switching: bool,
     switch_error: Option<String>,
+    worktrees: Option<Vec<Worktree>>,
+    worktrees_loading: bool,
+    worktree_error: Option<String>,
+    worktree_generation: u64,
+    worktree_task: Option<Task<()>>,
     ref_input: Entity<InputState>,
     ref_results: Vec<RefSuggestion>,
     ref_searching: bool,
@@ -164,6 +172,11 @@ impl Review {
             load_task: None,
             switching: false,
             switch_error: None,
+            worktrees: None,
+            worktrees_loading: false,
+            worktree_error: None,
+            worktree_generation: 0,
+            worktree_task: None,
             ref_input,
             ref_results: Vec::new(),
             ref_searching: false,
@@ -186,6 +199,7 @@ impl Review {
         let text = self.link.read(cx).value().trim().to_string();
         self.generation += 1;
         let generation = self.generation;
+        self.reset_worktrees();
         self.phase = Phase::Loading;
         let dark = is_dark(window.appearance());
         cx.notify();
@@ -325,6 +339,126 @@ impl Review {
         }));
     }
 
+    fn reset_worktrees(&mut self) {
+        self.worktree_generation += 1;
+        self.worktree_task = None;
+        self.worktrees = None;
+        self.worktrees_loading = false;
+        self.worktree_error = None;
+    }
+
+    fn load_worktrees(&mut self, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        if self.worktrees_loading {
+            return;
+        }
+        self.worktree_generation += 1;
+        let generation = self.worktree_generation;
+        self.worktrees_loading = true;
+        self.worktree_error = None;
+        cx.notify();
+        self.worktree_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.worktrees() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.worktree_generation != generation {
+                    return;
+                }
+                view.worktrees_loading = false;
+                match result {
+                    Ok(found) => {
+                        view.worktrees = Some(found.worktrees);
+                        view.worktree_error = None;
+                    }
+                    Err(message) => view.worktree_error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn switch_worktree(&mut self, worktree: Option<String>, dark: bool, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        if self.switching {
+            return;
+        }
+        self.generation += 1;
+        let generation = self.generation;
+        self.switching = true;
+        self.switch_error = None;
+        cx.notify();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let candidate = connection.with_worktree(worktree.as_deref());
+            let loader = candidate.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff = loader.load_diff(DiffSource::Worktree, None, None, None)?;
+                    let highlights = highlight::compute(&diff, dark);
+                    Ok::<_, String>((diff, highlights))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                view.switching = false;
+                match result {
+                    Ok((diff, highlights)) => {
+                        let previous_id = view
+                            .loaded
+                            .as_ref()
+                            .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
+                            .map(|file| file.id.clone());
+                        let selected_file = previous_id
+                            .and_then(|id| diff.files.iter().position(|file| file.id == id))
+                            .unwrap_or(0);
+                        let indexed = rows::index_view(
+                            &diff,
+                            view.split,
+                            view.single_file.then_some(selected_file),
+                        );
+                        let count = indexed.len();
+                        let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
+                        let files = file_map.len();
+                        let reviewed = view
+                            .store
+                            .reviewed
+                            .get(&diff.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(loaded) = &mut view.loaded {
+                            loaded.reviewed = reviewed;
+                            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
+                            loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
+                            loaded.file_map = file_map;
+                            loaded.selected_file = selected_file;
+                            loaded.rows = Rc::new(indexed);
+                            loaded.diff = Rc::new(diff);
+                            loaded.highlights = Rc::new(highlights);
+                        }
+                        view.connection = Some(candidate);
+                    }
+                    Err(message) => view.switch_error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn on_linked_worktree(&self, loaded: &Loaded) -> bool {
+        self.connection
+            .as_ref()
+            .and_then(|connection| connection.selected_worktree())
+            .is_some_and(|worktree| worktree != loaded.bootstrap.repo.path)
+    }
+
     fn refresh_file_filter(&mut self, cx: &mut Context<Self>) {
         let query = self.file_filter.read(cx).value().to_string();
         self.set_file_query(query, cx);
@@ -395,6 +529,7 @@ impl Review {
         self.connection = None;
         self.switching = false;
         self.switch_error = None;
+        self.reset_worktrees();
         self.reset_refs();
         self.file_query.clear();
         self.file_filter
@@ -827,6 +962,16 @@ impl Review {
                                 this.switch_to(DiffSource::Worktree, None, None, None, dark, cx);
                             })),
                     )
+                    .child(
+                        Button::new("worktrees")
+                            .label(if self.worktrees_loading {
+                                "Loading worktrees…"
+                            } else {
+                                "Worktrees"
+                            })
+                            .disabled(self.worktrees_loading || self.switching)
+                            .on_click(cx.listener(|this, _, _, cx| this.load_worktrees(cx))),
+                    )
                     .child(div().w(px(260.)).child(
                         Input::new(&self.ref_input).aria_label("Search branches and commits"),
                     ))
@@ -879,7 +1024,73 @@ impl Review {
             }
             source_bar = source_bar.child(chips);
         }
-        if !loaded.bootstrap.turns.is_empty() {
+        if let Some(worktrees) = &self.worktrees {
+            if worktrees.is_empty() {
+                source_bar = source_bar.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("No worktrees found"),
+                );
+            } else {
+                let selected = self
+                    .connection
+                    .as_ref()
+                    .and_then(|connection| connection.selected_worktree());
+                let original_path = loaded.bootstrap.repo.path.as_str();
+                let original_entry = worktrees.iter().find(|entry| entry.path == original_path);
+                let original_name = original_entry
+                    .map(|entry| entry.name.clone())
+                    .unwrap_or_else(|| loaded.bootstrap.repo.name.clone());
+                let original_branch = original_entry
+                    .map(|entry| entry.branch.clone())
+                    .unwrap_or_else(|| loaded.bootstrap.repo.branch.clone());
+                let original_active = selected.is_none() || selected == Some(original_path);
+                let original_base = format!("Original · {original_name} ({original_branch})");
+                let mut entries = vec![(
+                    None,
+                    if original_active {
+                        format!("{original_base} · Active")
+                    } else {
+                        original_base
+                    },
+                    original_active,
+                )];
+                for entry in worktrees.iter().filter(|entry| entry.path != original_path) {
+                    let active = selected == Some(entry.path.as_str());
+                    let base = format!("{} ({})", entry.name, entry.branch);
+                    entries.push((
+                        Some(entry.path.clone()),
+                        if active {
+                            format!("{base} · Active")
+                        } else {
+                            base
+                        },
+                        active,
+                    ));
+                }
+                let mut row = div().flex().flex_wrap().items_center().gap_1();
+                row = row.child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Worktrees:"),
+                );
+                for (ix, (path, label, active)) in entries.into_iter().enumerate() {
+                    row = row.child(
+                        Button::new(format!("worktree-{ix}"))
+                            .label(label)
+                            .disabled(self.switching || active)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let dark = is_dark(window.appearance());
+                                this.switch_worktree(path.clone(), dark, cx);
+                            })),
+                    );
+                }
+                source_bar = source_bar.child(row);
+            }
+        }
+        if !self.on_linked_worktree(loaded) && !loaded.bootstrap.turns.is_empty() {
             let mut row = div().flex().flex_wrap().items_center().gap_1();
             row = row.child(
                 div()
@@ -921,7 +1132,10 @@ impl Review {
         if let Some(warning) = self.state_warning {
             source_bar = source_bar.child(div().text_sm().text_color(theme.danger).child(warning));
         }
-        for message in [&self.switch_error, &self.ref_error].into_iter().flatten() {
+        for message in [&self.switch_error, &self.ref_error, &self.worktree_error]
+            .into_iter()
+            .flatten()
+        {
             source_bar = source_bar.child(
                 div()
                     .text_sm()
@@ -1982,6 +2196,271 @@ mod tests {
             let expected = rows::index_view(&loaded.diff, true, None);
             assert_eq!(loaded.rows.len(), expected.len());
             assert_eq!(loaded.rows.len(), 9);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    fn worktree_list_body() -> String {
+        r#"{"worktrees":[{"path":"/tmp/repo","name":"repo","branch":"main","current":true,"changes":1},{"path":"/tmp/linked","name":"linked","branch":"agent/task","current":false,"changes":null}]}"#.to_string()
+    }
+
+    fn worktree_diff(id: &str, source: &str) -> String {
+        format!(
+            r#"{{"id":"{id}","revision":"r1","source":"{source}","label":"{id}","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}}]}}],"summary":{{"files":1,"additions":1,"deletions":1}}}}"#
+        )
+    }
+
+    fn worktree_service(
+        worktrees_body: String,
+        worktrees_status: u16,
+        fail_linked_diff: bool,
+    ) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0u8; 8192];
+                let read = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..read]);
+                if request.contains("/api/worktrees") {
+                    let reason = if worktrees_status == 200 {
+                        "OK"
+                    } else {
+                        "Error"
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {worktrees_status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        worktrees_body.len(),
+                        worktrees_body
+                    );
+                    continue;
+                }
+                if request.contains("/api/bootstrap") {
+                    let body = r#"{"repo":{"name":"repo","path":"/tmp/repo","branch":"main","head":null},"turns":[{"id":"turn-1","sessionId":"local","status":"ready","startedAt":"2025-01-01T10:00:00.000Z","readyAt":"2025-01-01T10:01:00.000Z","beforeTree":"b","afterTree":"a","label":"Fix parser"}],"sessions":[],"herdrAvailable":false}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    continue;
+                }
+                if request.contains("/api/diff") {
+                    let linked = request.contains("worktree=");
+                    if linked && fail_linked_diff {
+                        let body = r#"{"error":"linked diff failed"}"#;
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    } else {
+                        let body = if request.contains("source=turn") {
+                            worktree_diff("d-turn", "turn")
+                        } else if linked {
+                            worktree_diff("d-linked", "worktree")
+                        } else {
+                            worktree_diff("d1", "worktree")
+                        };
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                    }
+                    continue;
+                }
+                let body = r#"{"refs":[]}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[gpui::test]
+    fn worktree_selection_switches_linked_and_original(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = worktree_service(worktree_list_body(), 200, false);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-worktree-switch-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(view.worktrees.is_none());
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.id, "d-turn");
+            assert_eq!(loaded.diff.source, DiffSource::Turn);
+            assert_eq!(view.connection.as_ref().unwrap().selected_worktree(), None);
+            assert!(!view.on_linked_worktree(loaded));
+        });
+
+        cx.update(|_, cx| view.update(cx, |view, cx| view.load_worktrees(cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.worktrees_loading);
+            assert!(view.worktree_error.is_none());
+            assert_eq!(view.worktrees.as_ref().unwrap().len(), 2);
+        });
+
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_worktree(Some("/tmp/linked".into()), dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            assert!(view.switch_error.is_none());
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.id, "d-linked");
+            assert_eq!(loaded.diff.source, DiffSource::Worktree);
+            assert_eq!(loaded.bootstrap.repo.path, "/tmp/repo");
+            assert_eq!(loaded.bootstrap.turns.len(), 1);
+            assert_eq!(
+                view.connection.as_ref().unwrap().selected_worktree(),
+                Some("/tmp/linked")
+            );
+            assert!(view.on_linked_worktree(loaded));
+        });
+
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_worktree(None, dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.id, "d1");
+            assert_eq!(view.connection.as_ref().unwrap().selected_worktree(), None);
+            assert!(!view.on_linked_worktree(loaded));
+        });
+        if let Ok(saved) = std::fs::read_to_string(&state_path) {
+            assert!(!saved.contains("/tmp/linked"));
+            assert!(!saved.contains("/tmp/repo"));
+        }
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn failed_worktree_switch_preserves_connection_and_diff(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = worktree_service(worktree_list_body(), 200, true);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-worktree-failure-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.switch_worktree(Some("/tmp/linked".into()), dark, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.switching);
+            assert!(
+                view.switch_error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("linked diff failed")),
+                "error: {:?}",
+                view.switch_error
+            );
+            let loaded = view.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.id, "d-turn");
+            assert_eq!(loaded.diff.source, DiffSource::Turn);
+            assert_eq!(loaded.rows.len(), 4);
+            assert_eq!(loaded.selected_file, 0);
+            assert_eq!(view.connection.as_ref().unwrap().selected_worktree(), None);
+            assert!(!view.on_linked_worktree(loaded));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn worktree_list_error_and_empty_states_are_reported(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-worktree-list-test-{}.json",
+            std::process::id()
+        ));
+        let error_url = worktree_service(
+            r#"{"error":"worktrees unavailable"}"#.to_string(),
+            500,
+            false,
+        );
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &error_url, &state_path);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.load_worktrees(cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.worktrees_loading);
+            assert!(view.worktrees.is_none());
+            assert_eq!(
+                view.worktree_error.as_deref(),
+                Some("worktrees unavailable")
+            );
+        });
+
+        cx.update(|window, cx| view.update(cx, |view, cx| view.disconnect(window, cx)));
+        let empty_url = worktree_service(r#"{"worktrees":[]}"#.to_string(), 200, false);
+        connect_review_with(cx, view.clone(), &empty_url, &state_path);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.load_worktrees(cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let view = view.read(cx);
+            assert!(!view.worktrees_loading);
+            assert!(view.worktree_error.is_none());
+            assert!(view.worktrees.as_ref().unwrap().is_empty());
         });
         let _ = std::fs::remove_file(&state_path);
     }
