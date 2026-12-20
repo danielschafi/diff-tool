@@ -4,7 +4,9 @@
 //! private memory, and performs only `GET /api/bootstrap` and `GET /api/diff`.
 //! Redirects and system proxies are disabled and response bodies are bounded.
 
-use crate::wire::{BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, Turn, TurnStatus};
+use crate::wire::{
+    BootstrapResponse, DiffResponse, DiffSource, ErrorResponse, RefsResponse, Turn, TurnStatus,
+};
 use reqwest::blocking::{Client, Response};
 use reqwest::header::HeaderValue;
 use reqwest::redirect::Policy;
@@ -20,6 +22,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// An immutable, parsed review link. Secrets never appear in `Debug` output
 /// because `Connection` deliberately does not implement `Debug`.
+#[derive(Clone)]
 pub struct Connection {
     origin: Url,
     client: Client,
@@ -209,11 +212,49 @@ impl Connection {
     pub fn load(&self) -> Result<(BootstrapResponse, DiffResponse), String> {
         let bootstrap: BootstrapResponse = decode(&self.get("/api/bootstrap", None)?)?;
         let selection = self.select(&bootstrap)?;
+        let diff = self.load_diff(
+            selection.source,
+            selection.target.as_deref(),
+            selection.base.as_deref(),
+            selection.turn_id.as_deref(),
+        )?;
+        Ok((bootstrap, diff))
+    }
+
+    /// Search branches, tags and recent commits for the comparison picker.
+    pub fn refs(&self, query: &str) -> Result<RefsResponse, String> {
+        let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+        if !query.is_empty() {
+            serializer.append_pair("q", query);
+        }
+        decode(&self.get("/api/refs", Some(serializer.finish()))?)
+    }
+
+    /// Load one explicitly chosen comparison (picker or turn timeline).
+    /// The link's worktree selection is retained; the returned source must
+    /// match the request.
+    pub fn load_diff(
+        &self,
+        source: DiffSource,
+        target: Option<&str>,
+        base: Option<&str>,
+        turn_id: Option<&str>,
+    ) -> Result<DiffResponse, String> {
+        if source == DiffSource::Turn && turn_id.is_none() {
+            return Err("Choose a turn to view".to_string());
+        }
+        let selection = Selection {
+            source,
+            turn_id: turn_id.map(str::to_string),
+            worktree: self.worktree.clone(),
+            target: target.map(str::to_string),
+            base: base.map(str::to_string),
+        };
         let diff: DiffResponse = decode(&self.get("/api/diff", Some(selection.query()))?)?;
-        if diff.source != selection.source {
+        if diff.source != source {
             return Err("Review service returned an unexpected comparison".to_string());
         }
-        Ok((bootstrap, diff))
+        Ok(diff)
     }
 
     fn get(&self, path: &str, query: Option<String>) -> Result<Vec<u8>, String> {
@@ -732,6 +773,35 @@ mod tests {
         let error = connection.load().expect_err("oversized response rejected");
         assert!(error.contains("too large"));
         assert_eq!(server.finish().len(), 1);
+    }
+
+    #[test]
+    fn loads_refs_and_parametrized_diffs() {
+        use crate::wire::{RefKind, RefSuggestion};
+        let refs = serde_json::to_string(&RefsResponse {
+            refs: vec![RefSuggestion {
+                name: "feature/x".to_string(),
+                kind: RefKind::Branch,
+                detail: Some("local branch".to_string()),
+            }],
+        })
+        .unwrap();
+        let server = FakeServer::start(vec![
+            json_response(200, &refs),
+            json_response(200, &diff(DiffSource::Commit)),
+        ]);
+        let connection = Connection::parse(&format!("{}?source=worktree", server.url)).unwrap();
+        let found = connection.refs("feat").expect("refs load");
+        assert_eq!(found.refs.len(), 1);
+        assert_eq!(found.refs[0].name, "feature/x");
+        assert_eq!(found.refs[0].kind, RefKind::Branch);
+        let loaded = connection
+            .load_diff(DiffSource::Commit, Some("abc1234"), None, None)
+            .expect("commit diff loads");
+        assert_eq!(loaded.source, DiffSource::Commit);
+        let requests = server.finish();
+        assert_eq!(requests[0].target, "/api/refs?q=feat");
+        assert_eq!(requests[1].target, "/api/diff?source=commit&target=abc1234");
     }
 
     #[test]
