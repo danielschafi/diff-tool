@@ -178,7 +178,8 @@ for (const file of contractFiles) {
     const repo = await createContractFixture(parent);
     server = await startContractServer(repo);
     const vars = {
-      REPO: repo,
+      // Git reports the worktree with forward slashes even on Windows.
+      REPO: process.platform === 'win32' ? repo.replaceAll('\\', '/') : repo,
       TOKEN: token,
       PI_SESSION: piSession,
       OTHER_PI_SESSION: otherPiSession,
