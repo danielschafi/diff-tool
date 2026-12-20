@@ -106,7 +106,20 @@ async function piCapture(origin, digit, before, after) {
   return { session, review, id };
 }
 
+async function buildNativeReplay() {
+  const { stdout } = await exec('cargo', [
+    'test', '--locked', '--test', 'range_parity', '--no-run', '--message-format=json',
+  ], { cwd: join(project, 'native'), timeout: 600_000, maxBuffer: 32 * 1024 * 1024 });
+  const binaries = stdout.trim().split('\n').map(line => JSON.parse(line)).filter(message =>
+    message.reason === 'compiler-artifact' && message.target.name === 'range_parity' &&
+    message.target.kind.includes('test') && message.executable);
+  assert.equal(binaries.length, 1, 'Cargo must report one range replay executable');
+  return binaries[0].executable;
+}
+
 test('Node range and turn selection on Git worktrees and fake sessions', async t => {
+  // Compile before starting the service so a cold build cannot expire fake Pi sessions.
+  const nativeReplay = process.env.DIFF_TOOL_RANGE_PARITY_NATIVE === '1' ? await buildNativeReplay() : null;
   const parent = await mkdtemp(join(await realpath(tmpdir()), 'diff-tool-range-'));
   const f = await fixture(parent).catch(async error => {
     await rm(parent, { recursive: true, force: true, maxRetries: 5 });
@@ -216,11 +229,11 @@ test('Node range and turn selection on Git worktrees and fake sessions', async t
       nativeError: 'Agent turns belong to the original worktree' },
     { link: { session: pi.session, turnId: pi.id, worktree: f.linked }, review: pi.review });
 
-  if (process.env.DIFF_TOOL_RANGE_PARITY_NATIVE === '1') {
+  if (nativeReplay) {
     const corpus = join(parent, 'replay.json');
     await writeFile(corpus, JSON.stringify(cases));
-    const { stdout } = await exec('cargo', ['test', '--locked', '--test', 'range_parity', '--', '--ignored', '--nocapture'], {
-      cwd: join(project, 'native'), env: { ...process.env, DIFF_TOOL_RANGE_PARITY_CORPUS: corpus }, timeout: 600_000,
+    const { stdout } = await exec(nativeReplay, ['--ignored', '--nocapture'], {
+      cwd: join(project, 'native'), env: { ...process.env, DIFF_TOOL_RANGE_PARITY_CORPUS: corpus }, timeout: 60_000,
     });
     t.diagnostic(stdout.trim());
   }
