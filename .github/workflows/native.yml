@@ -52,33 +52,19 @@ jobs:
       - name: Unit tests
         run: node --test scripts/gpui/*.test.mjs
       - name: Baseline (small 1, runner-installed Chrome, headless)
-        run: npm run baseline -- small 1 2>&1 | tee baseline.log
+        id: measure
+        shell: bash
+        run: |
+          npm run baseline -- small 1 | tee baseline.log
+          sed -n 's/^Artifacts: /dir=/p' baseline.log >> "$GITHUB_OUTPUT"
         env:
           BASELINE_BROWSER: >-
             ${{ matrix.os == 'macos-latest' &&
             '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' ||
             'C:\Program Files\Google\Chrome\Application\chrome.exe' }}
-      - name: Copy baseline artifacts from unique temp path
-        # scripts/gpui/baseline.mjs prints the unique temp path as
-        # "Artifacts: <path>"; copy from it via node so path handling
-        # is platform-neutral across macOS and Windows runners.
-        run: |
-          set -euo pipefail
-          export BASELINE_ARTIFACTS="$(
-            sed -n 's/^Artifacts: //p' baseline.log | head -n 1
-          )"
-          node -e '
-            const fs = require("node:fs");
-            const p = process.env.BASELINE_ARTIFACTS.trim();
-            if (!p || !fs.existsSync(p)) {
-              throw new Error("Artifacts path not found: " + p);
-            }
-            fs.cpSync(p, "baseline-artifacts", { recursive: true });
-            console.log("Copied baseline artifacts from", p);
-          '
       - name: Upload baseline artifacts
         uses: actions/upload-artifact@v4
         with:
           name: baseline-${{ matrix.os }}
-          path: baseline-artifacts
+          path: ${{ steps.measure.outputs.dir }}
           if-no-files-found: error
