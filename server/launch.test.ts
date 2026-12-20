@@ -15,10 +15,10 @@ test('native opt-in sends the private review only through stdin', { skip: proces
   t.after(() => rm(dir, { recursive: true, force: true }));
   const executable = join(dir, 'fake-native');
   const output = join(dir, 'received');
-  await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > "$OUTPUT"\ncat >> "$OUTPUT"\n`, { mode: 0o700 });
+  await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > "$OUTPUT"\nif env | grep -qi '^DIFF_TOOL_'; then echo leaked >> "$OUTPUT"; fi\ncat >> "$OUTPUT"\n`, { mode: 0o700 });
   const launcher = new URL('../bin/launch.ts', import.meta.url).href;
   const script = `import {openBrowser} from ${JSON.stringify(launcher)}; openBrowser(new URL('http://127.0.0.1:3000/?session=pi:a#review=' + 'private'));`;
-  const env = { PATH: process.env.PATH, DIFF_TOOL_NATIVE_BIN: executable, OUTPUT: output };
+  const env = { PATH: process.env.PATH, DIFF_TOOL_TOKEN: 'test-only', DIFF_TOOL_BROWSER_URL: 'http://localhost/#review=test-only', OUTPUT: output };
   const invoke = (bin: string) => run(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
     env: { ...env, DIFF_TOOL_NATIVE_BIN: bin },
   });

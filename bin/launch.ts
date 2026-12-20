@@ -85,7 +85,8 @@ export function openBrowser(url: URL) {
       } else openSystemBrowser(url);
     };
     if (!isAbsolute(native) || !existsSync(native)) return fallback();
-    const app = spawn(native, ['--review-stdin'], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DIFF_TOOL_/i.test(key)));
+    const app = spawn(native, ['--review-stdin'], { env, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
     app.once('error', fallback);
     app.stdin.on('error', () => { /* The app may close before reading. */ });
     app.stdin.end(url.href);
