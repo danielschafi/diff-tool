@@ -1,4 +1,7 @@
+mod composer;
 mod stream;
+
+use composer::Composer;
 
 use gpui::{
     App, Bounds, Context, Entity, IntoElement, Render, Window, WindowBounds, WindowOptions, div,
@@ -9,6 +12,7 @@ use std::{path::Path, time::Instant};
 use stream::Stream;
 
 struct Review {
+    composer: Entity<Composer>,
     stream: Entity<Stream>,
 }
 
@@ -66,6 +70,7 @@ impl Render for Review {
                     .overflow_hidden()
                     .child(self.stream.clone()),
             )
+            .child(div().p_3().child(self.composer.clone()))
     }
 }
 
@@ -161,7 +166,8 @@ fn main() -> std::io::Result<()> {
                         window.on_next_frame(move |window, cx| probe.tick(target, window, cx));
                     });
                 }
-                cx.new(|_| Review { stream })
+                let composer = cx.new(|cx| Composer::new(window, cx));
+                cx.new(|_| Review { stream, composer })
             })
             .detach_and_log_err(cx);
             cx.activate(true);

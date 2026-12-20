@@ -6,7 +6,7 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{ActiveTheme, Selectable as _, Sizable as _, h_flex, v_flex};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Change,
     Ask,
@@ -14,14 +14,17 @@ enum Mode {
 
 impl Mode {
     fn placeholder(self) -> &'static str {
-        [
-            "Describe the change to request...",
-            "Ask a question about this code...",
-        ][self as usize]
+        match self {
+            Self::Change => "Describe the change to request…",
+            Self::Ask => "Ask a question about this code…",
+        }
     }
 
     fn aria_label(self) -> &'static str {
-        ["Request change details", "Clarification question"][self as usize]
+        match self {
+            Self::Change => "Request change details",
+            Self::Ask => "Clarification question",
+        }
     }
 
     fn toggled(self) -> Self {
@@ -62,7 +65,7 @@ impl Composer {
         cx.notify();
     }
 
-    fn on_mode_click(&mut self, clicks: &Vec<usize>, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_mode_click(&mut self, clicks: &[usize], window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = clicks.first() else {
             return;
         };
@@ -120,7 +123,9 @@ impl Render for Composer {
                                     .label("Ask clarification")
                                     .selected(mode == Mode::Ask),
                             )
-                            .on_click(cx.listener(Self::on_mode_click)),
+                            .on_click(cx.listener(|this, clicks: &Vec<usize>, window, cx| {
+                                this.on_mode_click(clicks, window, cx)
+                            })),
                     )
                     .child(
                         h_flex()
@@ -133,5 +138,57 @@ impl Render for Composer {
                     ),
             )
             .child(Textarea::new(&self.text).aria_label(aria_label).w_full())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ClipboardItem, EntityInputHandler, TestAppContext};
+    use gpui_kit::component::Root;
+    use gpui_kit::component::input::{Paste, SelectAll, Undo};
+
+    #[gpui::test]
+    fn switching_modes_keeps_multiline_input(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let composer = cx.new(|cx| Composer::new(window, cx));
+            view = Some(composer.clone());
+            Root::new(composer, window, cx)
+        });
+        let composer = view.unwrap();
+        cx.simulate_accessibility_activation();
+        cx.update(|window, cx| {
+            let state = composer.read(cx);
+            assert_eq!(state.mode, Mode::Change);
+            state.text.focus_handle(cx).focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+        cx.simulate_input("Résumé 👋");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            composer.read(cx).text.clone().update(cx, |state, cx| {
+                state.replace_and_mark_text_in_range(None, "しつもん", Some(4..4), window, cx);
+                state.replace_text_in_range(None, "質問", window, cx);
+            });
+        });
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into())));
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Paste);
+        cx.update(|_, cx| assert_eq!(composer.read(cx).text.read(cx).value().as_ref(), "one\ntwo"));
+        cx.dispatch_action(Undo);
+        for expected in [Mode::Ask, Mode::Change] {
+            cx.simulate_keystrokes("shift-tab");
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                let state = composer.read(cx);
+                assert_eq!(state.mode, expected);
+                assert!(state.text.focus_handle(cx).is_focused(window));
+                assert_eq!(state.text.read(cx).value().as_ref(), "Résumé 👋\n質問");
+                let tree = window.debug_a11y_tree_json().expect("accessible window");
+                assert!(tree.contains(expected.aria_label()));
+            });
+        }
     }
 }

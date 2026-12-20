@@ -1337,6 +1337,8 @@ dependencies = [
  "gpui",
  "gpui-kit",
  "gpui_platform",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
