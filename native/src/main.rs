@@ -1,5 +1,7 @@
 mod composer;
 mod keys;
+#[cfg(test)]
+mod screenshots;
 mod stream;
 
 use composer::Composer;
@@ -2887,7 +2889,7 @@ mod tests {
     use gpui_kit::component::Root;
     use std::io::{Read, Write};
 
-    fn fake_service() -> String {
+    pub(super) fn fake_service() -> String {
         fn diff(source: &str) -> String {
             format!(
                 r#"{{"id":"d1","revision":"r1","source":"{source}","label":"L","base":"HEAD","target":"worktree","files":[{{"id":"f1","oldPath":"a.ts","newPath":"a.ts","status":"modified","additions":1,"deletions":1,"hunks":[{{"header":"@@ -1 +1 @@","oldStart":1,"newStart":1,"lines":[{{"type":"delete","text":"old","oldLine":1,"newLine":null}},{{"type":"add","text":"new","oldLine":null,"newLine":1}}]}}]}}],"summary":{{"files":1,"additions":1,"deletions":1}}}}"#
