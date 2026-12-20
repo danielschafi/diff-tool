@@ -1,0 +1,14 @@
+{
+  "id": "empty",
+  "revision": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+  "source": "worktree",
+  "label": "Current worktree",
+  "base": "367806df8ec3d64b67785a98dc219786fe3d0600",
+  "target": "367806df8ec3d64b67785a98dc219786fe3d0600",
+  "files": [],
+  "summary": {
+    "files": 0,
+    "additions": 0,
+    "deletions": 0
+  }
+}

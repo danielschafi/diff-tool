@@ -1,0 +1,155 @@
+{
+  "id": "mixed",
+  "revision": "33153a1258393d6aaf6b5c8e65144068f939529f88596a2082d0f802bbed1226",
+  "source": "worktree",
+  "label": "Current worktree",
+  "base": "367806df8ec3d64b67785a98dc219786fe3d0600",
+  "target": "f1047dcd538fd17548bcdaac78c8114f09ef5acd",
+  "files": [
+    {
+      "id": "56cae0aeab582da9",
+      "oldPath": "data.bin",
+      "newPath": "data.bin",
+      "status": "binary",
+      "additions": 0,
+      "deletions": 0,
+      "hunks": []
+    },
+    {
+      "id": "9e72cd89e6ddecee",
+      "oldPath": "gone.txt",
+      "newPath": "gone.txt",
+      "status": "deleted",
+      "additions": 0,
+      "deletions": 1,
+      "hunks": [
+        {
+          "header": "@@ -1 +0,0 @@",
+          "oldStart": 1,
+          "newStart": 0,
+          "lines": [
+            {
+              "type": "delete",
+              "text": "removed",
+              "oldLine": 1,
+              "newLine": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bd94953a0704bb0f",
+      "oldPath": "new file.txt",
+      "newPath": "new file.txt",
+      "status": "added",
+      "additions": 1,
+      "deletions": 0,
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1 @@",
+          "oldStart": 0,
+          "newStart": 1,
+          "lines": [
+            {
+              "type": "add",
+              "text": "untracked",
+              "oldLine": null,
+              "newLine": 1
+            },
+            {
+              "type": "meta",
+              "text": "\\ No newline at end of file",
+              "oldLine": null,
+              "newLine": null
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "aeb0f2cbd204de8e",
+      "oldPath": "old.txt",
+      "newPath": "renamed.txt",
+      "status": "renamed",
+      "additions": 0,
+      "deletions": 0,
+      "hunks": []
+    },
+    {
+      "id": "248a6e019a45af4c",
+      "oldPath": "staged.txt",
+      "newPath": "staged.txt",
+      "status": "added",
+      "additions": 1,
+      "deletions": 0,
+      "hunks": [
+        {
+          "header": "@@ -0,0 +1 @@",
+          "oldStart": 0,
+          "newStart": 1,
+          "lines": [
+            {
+              "type": "add",
+              "text": "staged",
+              "oldLine": null,
+              "newLine": 1
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "a0eae465bf44b4f2",
+      "oldPath": "tracked.txt",
+      "newPath": "tracked.txt",
+      "status": "modified",
+      "additions": 2,
+      "deletions": 1,
+      "hunks": [
+        {
+          "header": "@@ -1,3 +1,4 @@",
+          "oldStart": 1,
+          "newStart": 1,
+          "lines": [
+            {
+              "type": "context",
+              "text": "start",
+              "oldLine": 1,
+              "newLine": 1
+            },
+            {
+              "type": "delete",
+              "text": "before",
+              "oldLine": 2,
+              "newLine": null
+            },
+            {
+              "type": "add",
+              "text": "after",
+              "oldLine": null,
+              "newLine": 2
+            },
+            {
+              "type": "add",
+              "text": "extra",
+              "oldLine": null,
+              "newLine": 3
+            },
+            {
+              "type": "context",
+              "text": "end",
+              "oldLine": 3,
+              "newLine": 4
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "summary": {
+    "files": 6,
+    "additions": 4,
+    "deletions": 2
+  }
+}
