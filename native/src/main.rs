@@ -26,7 +26,16 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     label::Label,
 };
-use std::{path::Path, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    future::{Future, poll_fn},
+    path::{Path, PathBuf},
+    pin::Pin,
+    rc::Rc,
+    sync::{Arc, Mutex},
+    task::Poll,
+    time::Instant,
+};
 use stream::Stream;
 
 // ---------------------------------------------------------------------------
@@ -98,8 +107,122 @@ struct Review {
     selected_session: SelectedSession,
     pending_session: Option<SelectedSession>,
     store: UiState,
-    state_file: Option<std::path::PathBuf>,
+    state_file: Option<PathBuf>,
     state_warning: Option<&'static str>,
+    state_saves: StateSaves,
+}
+
+#[derive(Default)]
+struct SaveQueue {
+    running: bool,
+    pending: Option<(PathBuf, UiState)>,
+}
+
+impl SaveQueue {
+    fn drain(queue: &Mutex<Self>, mut write: impl FnMut(&Path, &UiState) -> bool) -> bool {
+        let mut failed = false;
+        loop {
+            let (path, store) = {
+                let mut queue = queue.lock().expect("save queue lock poisoned");
+                let Some(pending) = queue.pending.take() else {
+                    queue.running = false;
+                    return failed;
+                };
+                pending
+            };
+            failed = write(&path, &store);
+        }
+    }
+}
+
+// Only the UI polls this task during normal use. Quit takes the task handle
+// and waits for the background writer without depending on a window or view.
+type SaveTask = Rc<RefCell<Option<Task<bool>>>>;
+
+struct StateSaves {
+    queue: Arc<Mutex<SaveQueue>>,
+    latest: Rc<RefCell<Option<SaveTask>>>,
+}
+
+impl StateSaves {
+    fn new(cx: &App) -> Self {
+        let latest: Rc<RefCell<Option<SaveTask>>> = Rc::default();
+        let quit_task = Rc::clone(&latest);
+        cx.on_app_quit(move |_| {
+            let task = quit_task
+                .borrow_mut()
+                .take()
+                .and_then(|task| task.borrow_mut().take());
+            async move {
+                if let Some(task) = task {
+                    task.await;
+                }
+            }
+        })
+        .detach();
+        Self {
+            queue: Arc::default(),
+            latest,
+        }
+    }
+
+    fn save(&self, path: PathBuf, store: UiState, cx: &Context<Review>) {
+        let mut queue = self.queue.lock().expect("save queue lock poisoned");
+        queue.pending = Some((path, store));
+        if queue.running {
+            return;
+        }
+        queue.running = true;
+        drop(queue);
+
+        let queue = Arc::clone(&self.queue);
+        let writer = cx.background_executor().spawn(async move {
+            SaveQueue::drain(&queue, |path, store| state::save_to(path, store).is_err())
+        });
+        let task = Rc::new(RefCell::new(Some(writer)));
+        *self.latest.borrow_mut() = Some(Rc::clone(&task));
+        let latest = Rc::clone(&self.latest);
+        cx.spawn(async move |this, cx| {
+            let result = poll_fn(|cx| {
+                let mut handle = task.borrow_mut();
+                let Some(writer) = handle.as_mut() else {
+                    return Poll::Ready(None); // The quit hook took over.
+                };
+                let result = std::task::ready!(Pin::new(writer).poll(cx));
+                handle.take();
+                Poll::Ready(Some(result))
+            }).await;
+            let Some(failed) = result else { return };
+            if latest.borrow().as_ref().is_some_and(|current| Rc::ptr_eq(current, &task)) {
+                let _ = this.update(cx, |view, cx| {
+                    view.state_warning = failed.then_some(
+                        "Could not save settings or reviewed marks. Changes are only in this window.",
+                    );
+                    cx.notify();
+                });
+            }
+        }).detach();
+    }
+}
+
+// The server's live-worktree id follows the requested base name. Keep old keys
+// on disk but never apply them to an unproven snapshot. Pinned sources retain
+// their service keys. Live keys cover the tree (fingerprinted so settings
+// never record filesystem paths), the resolved base, the snapshot and the
+// revision, so marks follow the same content and never another tree. The
+// prefix cannot collide with the service's hex ids.
+fn reviewed_key(diff: &DiffResponse, tree: &str) -> String {
+    if diff.source != DiffSource::Worktree {
+        return diff.id.clone();
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::hash::DefaultHasher::new();
+    tree.hash(&mut hasher);
+    format!(
+        "worktree-v1:{:016x}:{}",
+        hasher.finish(),
+        serde_json::json!([diff.base, diff.target, diff.revision])
+    )
 }
 
 struct BenchState {
@@ -215,6 +338,7 @@ impl Review {
             store,
             state_file,
             state_warning,
+            state_saves: StateSaves::new(cx),
         }
     }
 
@@ -247,6 +371,8 @@ impl Review {
                 match result {
                     Ok((stored, bootstrap, diff, highlights)) => {
                         view.selected_session = stored.default_session(&bootstrap);
+                        let tree = stored.selected_worktree().unwrap_or(&bootstrap.repo.path);
+                        let key = reviewed_key(&diff, tree);
                         view.connection = Some(stored);
                         let selected_file = 0;
                         let indexed = rows::index_view(
@@ -257,12 +383,7 @@ impl Review {
                         let count = indexed.len();
                         let file_map = Rc::new(filtered_file_indexes(&diff, &view.file_query));
                         let files = file_map.len();
-                        let reviewed = view
-                            .store
-                            .reviewed
-                            .get(&diff.id)
-                            .cloned()
-                            .unwrap_or_default();
+                        let reviewed = view.store.reviewed.get(&key).cloned().unwrap_or_default();
                         view.selection = None;
                         view.loaded = Some(Loaded {
                             bootstrap,
@@ -361,14 +482,18 @@ impl Review {
         let count = indexed.len();
         let file_map = Rc::new(filtered_file_indexes(&diff, &self.file_query));
         let files = file_map.len();
-        let reviewed = self
-            .store
-            .reviewed
-            .get(&diff.id)
-            .cloned()
-            .unwrap_or_default();
         if let Some(loaded) = &mut self.loaded {
-            loaded.reviewed = reviewed;
+            let tree = self
+                .connection
+                .as_ref()
+                .and_then(Connection::selected_worktree)
+                .unwrap_or(&loaded.bootstrap.repo.path);
+            loaded.reviewed = self
+                .store
+                .reviewed
+                .get(&reviewed_key(&diff, tree))
+                .cloned()
+                .unwrap_or_default();
             loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
             loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
             loaded.file_map = file_map;
@@ -451,8 +576,8 @@ impl Review {
                 view.switching = false;
                 match result {
                     Ok((diff, highlights)) => {
-                        view.apply_loaded_diff(diff, highlights);
                         view.connection = Some(candidate);
+                        view.apply_loaded_diff(diff, highlights);
                     }
                     Err(message) => view.switch_error = Some(message),
                 }
@@ -789,7 +914,7 @@ impl Review {
         }
         loaded.rows = new_rows;
         self.store.split = self.split;
-        self.save_store();
+        self.save_store(cx);
         cx.notify();
     }
 
@@ -803,7 +928,7 @@ impl Review {
         }
         self.single_file = single;
         self.store.single_file = single;
-        self.save_store();
+        self.save_store(cx);
         let mut file_changed = false;
         {
             if let Some(loaded) = &mut self.loaded {
@@ -845,11 +970,9 @@ impl Review {
         cx.notify();
     }
 
-    fn save_store(&mut self) {
+    fn save_store(&self, cx: &Context<Self>) {
         if let Some(path) = &self.state_file {
-            self.state_warning = state::save_to(path, &self.store).err().map(
-                |_| "Could not save settings or reviewed marks. Changes are only in this window.",
-            );
+            self.state_saves.save(path.clone(), self.store.clone(), cx);
         }
     }
 
@@ -862,10 +985,15 @@ impl Review {
         } else {
             loaded.reviewed.push(file_id.to_string());
         }
-        let reviewed = loaded.reviewed.clone();
-        let diff_id = loaded.diff.id.clone();
-        self.store.reviewed.insert(diff_id, reviewed);
-        self.save_store();
+        let tree = self
+            .connection
+            .as_ref()
+            .and_then(Connection::selected_worktree)
+            .unwrap_or(&loaded.bootstrap.repo.path);
+        self.store
+            .reviewed
+            .insert(reviewed_key(&loaded.diff, tree), loaded.reviewed.clone());
+        self.save_store(cx);
         cx.notify();
     }
 
@@ -2295,9 +2423,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn toggling_reviewed_persists_per_diff(cx: &mut gpui::TestAppContext) {
+    fn reviewed_scope_and_save_order_survive_reconnect(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
-        let url = fake_service();
+        let url = format!("{}?source=worktree", fake_service());
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let review = cx.new(|cx| Review::new(window, cx, None));
@@ -2309,51 +2437,154 @@ mod tests {
             "diff-tool-native-reviewed-test-{}.json",
             std::process::id()
         ));
-        let _ = std::fs::remove_file(&state_path);
-        cx.update(|_, cx| {
-            view.update(cx, |view, _| {
+        std::fs::write(
+            &state_path,
+            br#"{"reviewed":{"d1":["f1"],"pinned":["f1"]}}"#,
+        )
+        .unwrap();
+        let link = cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.store = state::try_load_from(&state_path).unwrap();
                 view.state_file = Some(state_path.clone());
-                view.store = UiState::default();
                 view.split = false;
                 view.single_file = false;
+                view.link
+                    .update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
+                view.connect(window, cx);
+                view.link.clone()
             })
         });
-        let link = cx.update(|_, cx| view.read(cx).link.clone());
-        cx.update(|window, cx| {
-            link.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
-            link.focus_handle(cx).focus(window, cx);
-            window.draw(cx).clear(cx);
-        });
-        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
-        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
-        cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
-            let view = view.read(cx);
-            assert_eq!(
-                view.loaded.as_ref().unwrap().reviewed,
-                vec!["f1".to_string()]
+        let (original, key) = cx.update(|_, cx| {
+            let loaded = view.read(cx).loaded.as_ref().unwrap();
+            assert!(
+                loaded.reviewed.is_empty(),
+                "ambiguous legacy mark must stay hidden"
             );
+            (
+                (*loaded.diff).clone(),
+                reviewed_key(&loaded.diff, &loaded.bootstrap.repo.path),
+            )
         });
-        let saved = state::load_from(&state_path);
-        assert_eq!(saved.reviewed["d1"], vec!["f1".to_string()]);
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
-        let saved = state::load_from(&state_path);
-        assert!(saved.reviewed["d1"].is_empty());
+        // The save runs on the background executor, so nothing is on disk yet.
+        let queue = cx.update(|_, cx| Arc::clone(&view.read(cx).state_saves.queue));
+        assert!(queue.lock().expect("save queue lock poisoned").running);
+        assert!(
+            !state::try_load_from(&state_path)
+                .unwrap()
+                .reviewed
+                .contains_key(&key)
+        );
+        cx.executor().run_until_parked();
+        let saved = state::try_load_from(&state_path).unwrap();
+        assert_eq!(saved.reviewed[&key], ["f1"]);
+        assert!(!queue.lock().expect("save queue lock poisoned").running);
+
+        // Queue a second, opposite snapshot while the first save is still in
+        // flight; only the latest snapshot may reach the file.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        cx.executor().run_until_parked();
+        assert_eq!(
+            state::try_load_from(&state_path).unwrap().reviewed[&key],
+            ["f1"]
+        );
+        // One more clean toggle so the later failure test starts from a
+        // matching file.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        cx.executor().run_until_parked();
+        assert!(state::try_load_from(&state_path).unwrap().reviewed[&key].is_empty());
+
         cx.update(|_, cx| {
             view.update(cx, |view, cx| {
                 view.state_file = Some(state_path.join("not-a-directory"));
                 view.toggle_reviewed("f1", cx);
-                assert!(view.state_warning.is_some());
-                assert!(state::load_from(&state_path).reviewed["d1"].is_empty());
-                view.state_file = Some(state_path.clone());
-                view.save_store();
-                assert!(view.state_warning.is_none());
-                assert_eq!(state::load_from(&state_path).reviewed["d1"], ["f1"]);
             })
         });
-        let _ = std::fs::remove_file(&state_path);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert!(view.read(cx).state_warning.is_some());
+            assert_eq!(view.read(cx).loaded.as_ref().unwrap().reviewed, ["f1"]);
+        });
+        assert!(state::try_load_from(&state_path).unwrap().reviewed[&key].is_empty());
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.state_file = Some(state_path.clone());
+                view.save_store(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(view.read(cx).state_warning.is_none()));
+        let saved = state::try_load_from(&state_path).unwrap();
+        for key in [key.as_str(), "d1", "pinned"] {
+            assert_eq!(saved.reviewed[key], ["f1"]);
+        }
+
+        cx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.disconnect(window, cx);
+                view.store = saved;
+                link.update(cx, |state, cx| state.set_value(url.as_str(), window, cx));
+                view.connect(window, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |view, _| {
+                assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
+                let mut new_revision = original.clone();
+                new_revision.revision = "r2".into();
+                let mut new_base = original.clone();
+                new_base.base = "different resolved base".into();
+                let mut new_target = original.clone();
+                new_target.target = "different snapshot".into();
+                for diff in [new_revision, new_base, new_target] {
+                    let highlights = highlight::compute(&diff, false);
+                    view.apply_loaded_diff(diff, highlights);
+                    assert!(view.loaded.as_ref().unwrap().reviewed.is_empty());
+                }
+
+                let mut alias = original.clone();
+                alias.id = "alias".into();
+                view.apply_loaded_diff(alias, highlight::compute(&original, false));
+                assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
+
+                let mut pinned = original.clone();
+                pinned.source = DiffSource::Commit;
+                pinned.id = "pinned".into();
+                view.apply_loaded_diff(pinned, highlight::compute(&original, false));
+                assert_eq!(view.loaded.as_ref().unwrap().reviewed, ["f1"]);
+            })
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.switch_worktree(Some("/linked".into()), false, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let view = view.read(cx);
+            assert!(view.switch_error.is_none());
+            assert!(view.loaded.as_ref().unwrap().reviewed.is_empty());
+        });
+        cx.update(|_, cx| view.update(cx, |view, cx| view.switch_worktree(None, false, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).loaded.as_ref().unwrap().reviewed, ["f1"]));
+        // Quit while a save is queued but not written; it must still land.
+        cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_reviewed("f1", cx)));
+        drop(view);
+        drop(link);
+        cx.cx.update(App::shutdown);
+        assert!(state::try_load_from(&state_path).unwrap().reviewed[&key].is_empty());
+        assert!(
+            !std::fs::read_to_string(&state_path)
+                .unwrap()
+                .contains("/tmp/")
+        );
+        std::fs::remove_file(&state_path).unwrap();
     }
+
     #[gpui::test]
     fn single_file_mode_persists_and_keeps_original_indexes(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
@@ -2393,6 +2624,7 @@ mod tests {
             assert!(loaded.rows.iter().all(|row| row.file() == 1));
             assert_eq!(loaded.rows.len(), 4);
         });
+        cx.run_until_parked();
         assert!(state::load_from(&state_path).single_file);
         cx.update(|_, cx| view.update(cx, |view, cx| view.goto_file(0, cx)));
         cx.update(|window, cx| {
@@ -2402,6 +2634,7 @@ mod tests {
             assert!(loaded.rows.iter().all(|row| row.file() == 0));
         });
         cx.update(|_, cx| view.update(cx, |view, cx| view.toggle_file_mode(cx)));
+        cx.run_until_parked();
         assert!(!state::load_from(&state_path).single_file);
         let _ = std::fs::remove_file(&state_path);
     }
@@ -2546,6 +2779,7 @@ mod tests {
             assert_eq!(top.item_ix, 3);
             assert_eq!(top.offset_in_item, px(6.));
         });
+        cx.run_until_parked();
         let saved = state::load_from(&state_path);
         assert!(saved.single_file);
         assert!(!saved.split);
