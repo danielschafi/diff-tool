@@ -51,7 +51,11 @@ async function capture(repo, name) {
   const json = JSON.stringify({ ...response, id: name }, null, 2) + '\n';
   const file = new URL(`${name}.json`, fixtures);
   if (write) await writeFile(file, json);
-  else assert.equal(json, await readFile(file, 'utf8'), `${name} fixture changed`);
+  else {
+    // Git may check the fixture out with CRLF on Windows; compare logical lines.
+    const checkedOut = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n');
+    assert.equal(json, checkedOut, `${name} fixture changed`);
+  }
 }
 
 try {
