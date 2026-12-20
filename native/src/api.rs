@@ -6,9 +6,9 @@
 
 use crate::wire::{
     BatchSendResponse, BootstrapResponse, CancelResponse, CreateNoteRequest, DeleteResponse,
-    DiffResponse, DiffSource, ErrorResponse, Note, NoteResponse, NotesResponse, RefsResponse,
-    SendBatchRequest, SendResponse, Session, Turn, TurnStatus, UpdateNoteRequest,
-    WorktreesResponse,
+    DeliveryPreviewResponse, DiffResponse, DiffSource, ErrorResponse, Note, NoteResponse,
+    NotesResponse, RefsResponse, SendBatchRequest, SendNoteRequest, SendResponse, Session,
+    StaleSendResponse, Turn, TurnStatus, UpdateNoteRequest, WorktreesResponse,
 };
 use reqwest::Method;
 use reqwest::blocking::{Client, Response};
@@ -333,11 +333,29 @@ impl Connection {
         Ok(response.deleted)
     }
 
+    /// Preview delivery payload, note versions and destination without sending (`POST /api/notes/preview`).
+    pub fn preview_delivery(&self, ids: &[String]) -> Result<DeliveryPreviewResponse, ApiError> {
+        let req = SendBatchRequest {
+            ids: ids.to_vec(),
+            ..Default::default()
+        };
+        let body = self.mutate(Method::POST, "/api/notes/preview", Some(&req), &[200])?;
+        decode(&body)
+    }
+
     /// Send one note to its target agent session (`POST /api/notes/<id>/send`).
     pub fn send_note(&self, id: &str) -> Result<SendResponse, ApiError> {
+        self.send_note_with_preview(id, &SendNoteRequest::default())
+    }
+
+    /// Send one note with optional stale-preview expectations (`POST /api/notes/<id>/send`).
+    pub fn send_note_with_preview(
+        &self,
+        id: &str,
+        req: &SendNoteRequest,
+    ) -> Result<SendResponse, ApiError> {
         let path = note_path(id, "/send")?;
-        let empty = serde_json::json!({});
-        let body = self.mutate(Method::POST, &path, Some(&empty), &[200])?;
+        let body = self.mutate(Method::POST, &path, Some(req), &[200])?;
         decode(&body)
     }
 
@@ -352,8 +370,19 @@ impl Connection {
 
     /// Send multiple notes together as one batch (`POST /api/notes/send-batch`).
     pub fn send_batch(&self, ids: &[String]) -> Result<BatchSendResponse, ApiError> {
-        let req = SendBatchRequest { ids: ids.to_vec() };
-        let body = self.mutate(Method::POST, "/api/notes/send-batch", Some(&req), &[200])?;
+        let req = SendBatchRequest {
+            ids: ids.to_vec(),
+            ..Default::default()
+        };
+        self.send_batch_with_preview(&req)
+    }
+
+    /// Send multiple notes together with optional stale-preview expectations (`POST /api/notes/send-batch`).
+    pub fn send_batch_with_preview(
+        &self,
+        req: &SendBatchRequest,
+    ) -> Result<BatchSendResponse, ApiError> {
+        let body = self.mutate(Method::POST, "/api/notes/send-batch", Some(req), &[200])?;
         decode(&body)
     }
 
@@ -431,6 +460,19 @@ impl Connection {
     fn http_error(&self, status: u16, body: &[u8]) -> String {
         if (300..400).contains(&status) {
             return "Review service returned an unexpected redirect".to_string();
+        }
+        if status == 409
+            && let Ok(stale) = serde_json::from_slice::<StaleSendResponse>(body)
+            && stale.stale
+        {
+            let message = self.redact(&stale.error);
+            if message.is_empty() {
+                return "Preview is stale; refresh preview before sending".to_string();
+            }
+            if message.to_ascii_lowercase().contains("stale") {
+                return message;
+            }
+            return format!("Stale preview: {message}");
         }
         if let Ok(error) = serde_json::from_slice::<ErrorResponse>(body) {
             let message = self.redact(&error.error);
@@ -1772,6 +1814,12 @@ mod tests {
                 "update {bad_id:?}"
             );
             assert!(isolated.send_note(bad_id).is_err(), "send {bad_id:?}");
+            assert!(
+                isolated
+                    .send_note_with_preview(bad_id, &SendNoteRequest::default())
+                    .is_err(),
+                "send_with_preview {bad_id:?}"
+            );
             assert!(isolated.cancel_note(bad_id).is_err(), "cancel {bad_id:?}");
         }
         assert!(matches!(
@@ -1951,6 +1999,349 @@ mod tests {
             requests[2].json_body(),
             serde_json::json!({ "ids": ["n1", "n2"] })
         );
+    }
+
+    #[test]
+    fn preview_delivery_handles_herdr_pi_copy_and_mixed_sessions() {
+        use crate::wire::DeliveryDestination;
+
+        let pi = "pi:0123456789abcdef0123456789abcdef";
+        let herdr_note = sample_note(
+            "n-herdr",
+            crate::wire::NoteMode::Ask,
+            "Herdr?",
+            crate::wire::NoteStatus::Draft,
+            Some("herdr:1"),
+            None,
+        );
+        let pi_note = sample_note(
+            "n-pi",
+            crate::wire::NoteMode::Change,
+            "Pi fix",
+            crate::wire::NoteStatus::Draft,
+            Some(pi),
+            None,
+        );
+        let copy_note = sample_note(
+            "n-copy",
+            crate::wire::NoteMode::Ask,
+            "Copy?",
+            crate::wire::NoteStatus::Draft,
+            None,
+            None,
+        );
+
+        let herdr_preview = DeliveryPreviewResponse {
+            notes: vec![herdr_note.clone()],
+            versions: std::collections::BTreeMap::from([(
+                "n-herdr".to_string(),
+                "ver-herdr".to_string(),
+            )]),
+            payload: "Herdr payload".to_string(),
+            session_id: Some("herdr:1".to_string()),
+            destination: DeliveryDestination::Herdr,
+            can_send: true,
+            error: None,
+        };
+        let pi_preview = DeliveryPreviewResponse {
+            notes: vec![pi_note.clone()],
+            versions: std::collections::BTreeMap::from([(
+                "n-pi".to_string(),
+                "ver-pi".to_string(),
+            )]),
+            payload: "Pi payload".to_string(),
+            session_id: Some(pi.to_string()),
+            destination: DeliveryDestination::Pi,
+            can_send: true,
+            error: None,
+        };
+        let copy_preview = DeliveryPreviewResponse {
+            notes: vec![copy_note.clone()],
+            versions: std::collections::BTreeMap::from([(
+                "n-copy".to_string(),
+                "ver-copy".to_string(),
+            )]),
+            payload: "Copy payload".to_string(),
+            session_id: None,
+            destination: DeliveryDestination::Copy,
+            can_send: false,
+            error: Some("Choose one agent session to send to".to_string()),
+        };
+        let mixed_preview = DeliveryPreviewResponse {
+            notes: vec![herdr_note, copy_note],
+            versions: std::collections::BTreeMap::from([
+                ("n-herdr".to_string(), "ver-herdr".to_string()),
+                ("n-copy".to_string(), "ver-copy".to_string()),
+            ]),
+            payload: "Mixed payload".to_string(),
+            session_id: None,
+            destination: DeliveryDestination::Copy,
+            can_send: false,
+            error: Some("Choose one agent session to send to".to_string()),
+        };
+
+        let server = FakeServer::start(vec![
+            json_response(200, &serde_json::to_string(&herdr_preview).unwrap()),
+            json_response(200, &serde_json::to_string(&pi_preview).unwrap()),
+            json_response(200, &serde_json::to_string(&copy_preview).unwrap()),
+            json_response(200, &serde_json::to_string(&mixed_preview).unwrap()),
+        ]);
+        let link = format!("{}?token=tok&session={pi}#review=rev-tok", server.url);
+        let connection = Connection::parse(&link).unwrap();
+
+        let got_herdr = connection
+            .preview_delivery(&["n-herdr".to_string()])
+            .expect("herdr preview");
+        assert_eq!(got_herdr.destination, DeliveryDestination::Herdr);
+        assert_eq!(got_herdr.session_id.as_deref(), Some("herdr:1"));
+        assert!(got_herdr.can_send);
+        assert_eq!(got_herdr.error, None);
+        assert_eq!(
+            got_herdr.versions.get("n-herdr").map(String::as_str),
+            Some("ver-herdr")
+        );
+
+        let got_pi = connection
+            .preview_delivery(&["n-pi".to_string()])
+            .expect("pi preview");
+        assert_eq!(got_pi.destination, DeliveryDestination::Pi);
+        assert_eq!(got_pi.session_id.as_deref(), Some(pi));
+        assert!(got_pi.can_send);
+
+        let got_copy = connection
+            .preview_delivery(&["n-copy".to_string()])
+            .expect("copy preview");
+        assert_eq!(got_copy.destination, DeliveryDestination::Copy);
+        assert_eq!(got_copy.session_id, None);
+        assert!(!got_copy.can_send);
+        assert_eq!(
+            got_copy.error.as_deref(),
+            Some("Choose one agent session to send to")
+        );
+
+        let got_mixed = connection
+            .preview_delivery(&["n-herdr".to_string(), "n-copy".to_string()])
+            .expect("mixed preview");
+        assert_eq!(got_mixed.destination, DeliveryDestination::Copy);
+        assert_eq!(got_mixed.session_id, None);
+        assert!(!got_mixed.can_send);
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 4);
+        for (req, expected_ids) in requests.iter().zip([
+            serde_json::json!({ "ids": ["n-herdr"] }),
+            serde_json::json!({ "ids": ["n-pi"] }),
+            serde_json::json!({ "ids": ["n-copy"] }),
+            serde_json::json!({ "ids": ["n-herdr", "n-copy"] }),
+        ]) {
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.target, "/api/notes/preview");
+            assert_eq!(req.header("x-diff-tool-token"), Some("tok"));
+            assert_eq!(req.header("x-diff-tool-review"), Some("rev-tok"));
+            assert_eq!(req.json_body(), expected_ids);
+        }
+    }
+
+    #[test]
+    fn send_note_with_preview_handles_matching_and_409_stale() {
+        let note = sample_note(
+            "n1",
+            crate::wire::NoteMode::Change,
+            "Fix it",
+            crate::wire::NoteStatus::Sent,
+            Some("herdr:1"),
+            None,
+        );
+        let preview = DeliveryPreviewResponse {
+            notes: vec![note.clone()],
+            versions: std::collections::BTreeMap::from([("n1".to_string(), "v1".to_string())]),
+            payload: "Expected payload".to_string(),
+            session_id: Some("herdr:1".to_string()),
+            destination: crate::wire::DeliveryDestination::Herdr,
+            can_send: true,
+            error: None,
+        };
+        let send_resp = SendResponse {
+            note,
+            payload: "Expected payload".to_string(),
+            delivered: true,
+            error: None,
+        };
+        let stale_body = serde_json::json!({
+            "error": "Preview is stale; refresh preview before sending",
+            "stale": true
+        })
+        .to_string();
+        let custom_stale_body = serde_json::json!({
+            "error": "Version mismatch for token tok-secret",
+            "stale": true
+        })
+        .to_string();
+
+        let server = FakeServer::start(vec![
+            json_response(200, &serde_json::to_string(&send_resp).unwrap()),
+            FakeResponse {
+                status: 409,
+                reason: "Conflict",
+                body: stale_body,
+                content_length: None,
+                extra_headers: "",
+            },
+            FakeResponse {
+                status: 409,
+                reason: "Conflict",
+                body: custom_stale_body,
+                content_length: None,
+                extra_headers: "",
+            },
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok-secret", server.url)).unwrap();
+        let guard = SendNoteRequest::from_preview(&preview, "n1");
+
+        let ok = connection
+            .send_note_with_preview("n1", &guard)
+            .expect("matching preview sends");
+        assert!(ok.delivered);
+        assert_eq!(ok.payload, "Expected payload");
+
+        let stale_err = connection
+            .send_note_with_preview("n1", &guard)
+            .expect_err("409 returns stale error");
+        assert_eq!(
+            stale_err,
+            "Preview is stale; refresh preview before sending"
+        );
+
+        let custom_err = connection
+            .send_note_with_preview("n1", &guard)
+            .expect_err("409 custom stale error");
+        assert!(custom_err.starts_with("Stale preview: "));
+        assert!(!custom_err.contains("tok-secret"));
+        assert!(custom_err.contains("[redacted]"));
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].target, "/api/notes/n1/send");
+        assert_eq!(
+            requests[0].json_body(),
+            serde_json::json!({
+                "expectedVersion": "v1",
+                "expectedSessionId": "herdr:1",
+                "expectedPayload": "Expected payload"
+            })
+        );
+    }
+
+    #[test]
+    fn send_batch_with_preview_handles_matching_409_stale_and_null_session_id() {
+        let n1 = sample_note(
+            "n1",
+            crate::wire::NoteMode::Ask,
+            "One?",
+            crate::wire::NoteStatus::Sent,
+            Some("herdr:1"),
+            None,
+        );
+        let n2 = sample_note(
+            "n2",
+            crate::wire::NoteMode::Change,
+            "Two",
+            crate::wire::NoteStatus::Sent,
+            Some("herdr:1"),
+            None,
+        );
+        let preview = DeliveryPreviewResponse {
+            notes: vec![n1.clone(), n2.clone()],
+            versions: std::collections::BTreeMap::from([
+                ("n1".to_string(), "v1".to_string()),
+                ("n2".to_string(), "v2".to_string()),
+            ]),
+            payload: "Batch payload".to_string(),
+            session_id: Some("herdr:1".to_string()),
+            destination: crate::wire::DeliveryDestination::Herdr,
+            can_send: true,
+            error: None,
+        };
+        let batch_resp = BatchSendResponse {
+            notes: vec![n1, n2],
+            payload: "Batch payload".to_string(),
+            delivered: true,
+            error: None,
+        };
+        let stale_body = serde_json::json!({
+            "error": "Preview is stale; refresh preview before sending",
+            "stale": true
+        })
+        .to_string();
+
+        let server = FakeServer::start(vec![
+            json_response(200, &serde_json::to_string(&batch_resp).unwrap()),
+            FakeResponse {
+                status: 409,
+                reason: "Conflict",
+                body: stale_body.clone(),
+                content_length: None,
+                extra_headers: "",
+            },
+            FakeResponse {
+                status: 409,
+                reason: "Conflict",
+                body: stale_body,
+                content_length: None,
+                extra_headers: "",
+            },
+        ]);
+        let connection = Connection::parse(&format!("{}?token=tok", server.url)).unwrap();
+
+        let matching_req =
+            SendBatchRequest::from_preview(vec!["n1".to_string(), "n2".to_string()], &preview);
+        let sent = connection
+            .send_batch_with_preview(&matching_req)
+            .expect("matching batch send");
+        assert!(sent.delivered);
+        assert_eq!(sent.notes.len(), 2);
+
+        let stale_err = connection
+            .send_batch_with_preview(&matching_req)
+            .expect_err("409 batch stale");
+        assert_eq!(
+            stale_err,
+            "Preview is stale; refresh preview before sending"
+        );
+
+        let copy_req = SendBatchRequest {
+            ids: vec!["n1".to_string()],
+            expected_versions: None,
+            expected_session_id: Some(None),
+            expected_payload: None,
+        };
+        let copy_err = connection
+            .send_batch_with_preview(&copy_req)
+            .expect_err("409 null session stale");
+        assert_eq!(copy_err, "Preview is stale; refresh preview before sending");
+
+        let requests = server.finish();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].target, "/api/notes/send-batch");
+        assert_eq!(
+            requests[0].json_body(),
+            serde_json::json!({
+                "ids": ["n1", "n2"],
+                "expectedVersions": { "n1": "v1", "n2": "v2" },
+                "expectedSessionId": "herdr:1",
+                "expectedPayload": "Batch payload"
+            })
+        );
+        // `Some(None)` must serialize as explicit `"expectedSessionId": null`.
+        assert_eq!(
+            requests[2].json_body(),
+            serde_json::json!({
+                "ids": ["n1"],
+                "expectedSessionId": null
+            })
+        );
+        assert!(requests[2].json_body().get("expectedVersions").is_none());
+        assert!(requests[2].json_body().get("expectedPayload").is_none());
     }
 
     #[test]

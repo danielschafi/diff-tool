@@ -267,6 +267,68 @@ pub struct CancelResponse {
     pub notes: Vec<Option<Note>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeliveryDestination {
+    Copy,
+    Pi,
+    Herdr,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryPreviewResponse {
+    pub notes: Vec<Note>,
+    pub versions: BTreeMap<String, String>,
+    pub payload: String,
+    pub session_id: Option<String>,
+    pub destination: DeliveryDestination,
+    pub can_send: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StaleSendResponse {
+    pub error: String,
+    pub stale: bool,
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendNoteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_version: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub expected_session_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_payload: Option<String>,
+}
+
+impl SendNoteRequest {
+    /// Build stale-send expectations from a [`DeliveryPreviewResponse`] for `note_id`.
+    pub fn from_preview(preview: &DeliveryPreviewResponse, note_id: &str) -> Self {
+        Self {
+            expected_version: preview.versions.get(note_id).cloned(),
+            expected_session_id: Some(preview.session_id.clone()),
+            expected_payload: Some(preview.payload.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchSendResponse {
@@ -276,10 +338,32 @@ pub struct BatchSendResponse {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendBatchRequest {
     pub ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_versions: Option<BTreeMap<String, String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub expected_session_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_payload: Option<String>,
+}
+
+impl SendBatchRequest {
+    /// Build a batch send request with stale-send expectations from a [`DeliveryPreviewResponse`].
+    pub fn from_preview(ids: Vec<String>, preview: &DeliveryPreviewResponse) -> Self {
+        Self {
+            ids,
+            expected_versions: Some(preview.versions.clone()),
+            expected_session_id: Some(preview.session_id.clone()),
+            expected_payload: Some(preview.payload.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -716,6 +800,7 @@ mod tests {
 
         let batch_req = SendBatchRequest {
             ids: vec!["n1".to_string(), "n2".to_string()],
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_value(&batch_req).expect("serialize send-batch"),
@@ -737,5 +822,90 @@ mod tests {
         .expect("batch send response");
         assert!(!batch_resp.delivered);
         assert_eq!(batch_resp.error.as_deref(), Some("No session"));
+    }
+
+    #[test]
+    fn delivery_preview_and_stale_guard_types_handle_null_vs_omitted_session_id() {
+        let preview: DeliveryPreviewResponse = serde_json::from_value(serde_json::json!({
+            "notes": [],
+            "versions": { "n1": "0123456789abcdef" },
+            "payload": "Diff Tool review feedback.",
+            "sessionId": null,
+            "destination": "copy",
+            "canSend": false,
+            "error": "Choose one agent session to send to"
+        }))
+        .expect("copy preview response");
+        assert_eq!(preview.destination, DeliveryDestination::Copy);
+        assert_eq!(preview.session_id, None);
+        assert!(!preview.can_send);
+        assert_eq!(
+            preview.error.as_deref(),
+            Some("Choose one agent session to send to")
+        );
+
+        let pi_preview: DeliveryPreviewResponse = serde_json::from_value(serde_json::json!({
+            "notes": [],
+            "versions": { "n1": "fedcba9876543210" },
+            "payload": "Pi payload",
+            "sessionId": "pi:abc",
+            "destination": "pi",
+            "canSend": true
+        }))
+        .expect("pi preview response");
+        assert_eq!(pi_preview.destination, DeliveryDestination::Pi);
+        assert_eq!(pi_preview.session_id.as_deref(), Some("pi:abc"));
+        assert!(pi_preview.can_send);
+        assert_eq!(pi_preview.error, None);
+        let reencoded_pi = serde_json::to_value(&pi_preview).expect("re-encode preview");
+        assert!(reencoded_pi.get("error").is_none());
+
+        // `None` omits `expectedSessionId`; `Some(None)` encodes `null` and round-trips.
+        let omitted = SendNoteRequest::default();
+        assert_eq!(
+            serde_json::to_value(&omitted).expect("serialize empty send note"),
+            serde_json::json!({})
+        );
+        let decoded_omitted: SendNoteRequest =
+            serde_json::from_value(serde_json::json!({})).expect("decode omitted");
+        assert_eq!(decoded_omitted.expected_session_id, None);
+
+        let copy_guard = SendNoteRequest::from_preview(&preview, "n1");
+        let encoded_copy_guard = serde_json::to_value(&copy_guard).expect("serialize copy guard");
+        assert_eq!(
+            encoded_copy_guard,
+            serde_json::json!({
+                "expectedVersion": "0123456789abcdef",
+                "expectedSessionId": null,
+                "expectedPayload": "Diff Tool review feedback."
+            })
+        );
+        let decoded_copy_guard: SendNoteRequest =
+            serde_json::from_value(encoded_copy_guard).expect("decode copy guard");
+        assert_eq!(decoded_copy_guard, copy_guard);
+        assert_eq!(decoded_copy_guard.expected_session_id, Some(None));
+
+        let batch_guard = SendBatchRequest::from_preview(vec!["n1".to_string()], &pi_preview);
+        let encoded_batch_guard =
+            serde_json::to_value(&batch_guard).expect("serialize batch guard");
+        assert_eq!(
+            encoded_batch_guard,
+            serde_json::json!({
+                "ids": ["n1"],
+                "expectedVersions": { "n1": "fedcba9876543210" },
+                "expectedSessionId": "pi:abc",
+                "expectedPayload": "Pi payload"
+            })
+        );
+        let decoded_batch_guard: SendBatchRequest =
+            serde_json::from_value(encoded_batch_guard).expect("decode batch guard");
+        assert_eq!(decoded_batch_guard, batch_guard);
+
+        let stale: StaleSendResponse = serde_json::from_value(serde_json::json!({
+            "error": "Preview is stale; refresh preview before sending",
+            "stale": true
+        }))
+        .expect("stale response");
+        assert!(stale.stale);
     }
 }
