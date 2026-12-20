@@ -1,17 +1,66 @@
-import Fastify from 'fastify';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { feedbackPayload } from './delivery.js';
+import { feedbackPayload, previewDelivery, StalePreviewError, type DeliveryExpectations } from './delivery.js';
 import { findRepo, getDiff, listRefSuggestions, listWorktrees, reviewTree, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
 import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches } from './herdr.js';
-import { openStore } from './store.js';
+import { openStore, type Store } from './store.js';
 import { registerPi } from './pi.js';
 import type { Anchor, DiffSource, Note } from '../shared/types.js';
 
-const repo = await findRepo(process.env.DIFF_TOOL_REPO || process.cwd());
-const store = await openStore(repo);
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function parseNoteIds(ids: unknown): string[] | null {
+  if (!Array.isArray(ids) || ids.length === 0 || ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length) {
+    return null;
+  }
+  return ids;
+}
+
+function parseExpectations(
+  rawBody: unknown,
+  singleNoteId?: string,
+): { expectations?: DeliveryExpectations; error?: string } {
+  const body = rawBody ?? {};
+  if (!isPlainObject(body)) return { error: 'Invalid request body' };
+  const { expectedSessionId, expectedPayload } = body;
+  if (expectedSessionId !== undefined && expectedSessionId !== null && typeof expectedSessionId !== 'string') {
+    return { error: 'expectedSessionId must be a string or null' };
+  }
+  if (expectedPayload !== undefined && typeof expectedPayload !== 'string') {
+    return { error: 'expectedPayload must be a string' };
+  }
+
+  let expectedVersions: Record<string, string> | undefined;
+  if (singleNoteId !== undefined) {
+    if (body.expectedVersion !== undefined) {
+      if (typeof body.expectedVersion !== 'string') return { error: 'expectedVersion must be a string' };
+      expectedVersions = { [singleNoteId]: body.expectedVersion };
+    }
+  } else if (body.expectedVersions !== undefined) {
+    if (!isPlainObject(body.expectedVersions) || Object.values(body.expectedVersions).some(v => typeof v !== 'string')) {
+      return { error: 'expectedVersions must be a map of strings' };
+    }
+    expectedVersions = body.expectedVersions as Record<string, string>;
+  }
+
+  if (expectedVersions === undefined && expectedSessionId === undefined && expectedPayload === undefined) {
+    return {};
+  }
+  return {
+    expectations: {
+      ...(expectedVersions !== undefined ? { expectedVersions } : {}),
+      ...(expectedSessionId !== undefined ? { expectedSessionId: expectedSessionId as string | null } : {}),
+      ...(expectedPayload !== undefined ? { expectedPayload } : {}),
+    },
+  };
+}
+
+export async function createApp(repo: string, store: Store, options: { serveStatic?: boolean } = {}) {
 const app = Fastify({ logger: process.env.DIFF_TOOL_LOG === '1', bodyLimit: 2 * 1024 * 1024 });
 
 app.addHook('onRequest', async (request, reply) => {
@@ -133,7 +182,10 @@ app.patch('/api/notes/:id', async (request, reply) => {
   }
   const existing = store.getNote(id);
   if (!existing || !pi.canAccess(request, existing) || existing.status !== 'draft') return reply.code(404).send({ error: 'Unsent draft not found' });
-  const note = store.updateNote(id, { body: body.body?.trim(), mode: body.mode });
+  const note = store.updateNote(id, {
+    ...(body.body !== undefined ? { body: body.body.trim() } : {}),
+    ...(body.mode !== undefined ? { mode: body.mode } : {}),
+  });
   return note ? { note } : reply.code(404).send({ error: 'Note not found' });
 });
 
@@ -143,11 +195,46 @@ app.delete('/api/notes/:id', async (request, reply) => {
   return note && pi.canAccess(request, note) && store.deleteDraftNote(id) ? { deleted: true } : reply.code(404).send({ error: 'Unsent draft not found' });
 });
 
+function loadAccessibleNotes(request: FastifyRequest, ids: string[]): Note[] | null {
+  const notes = ids.map(id => store.getNote(id));
+  if (notes.some(note => !note || !pi.canAccess(request, note))) return null;
+  return notes as Note[];
+}
+
+async function sendDelivering(
+  notes: Note[],
+  expectations: DeliveryExpectations | undefined,
+  reply: FastifyReply,
+): Promise<Awaited<ReturnType<typeof deliverNotes>> | null> {
+  try {
+    return await deliverNotes(notes, store, repo, expectations);
+  } catch (error) {
+    if (error instanceof StalePreviewError) {
+      reply.code(409).send({ error: error.message, stale: true });
+      return null;
+    }
+    throw error;
+  }
+}
+
+app.post('/api/notes/preview', async (request, reply) => {
+  const body = request.body ?? {};
+  if (!isPlainObject(body)) return reply.code(400).send({ error: 'Invalid request body' });
+  const ids = parseNoteIds(body.ids);
+  if (!ids) return reply.code(400).send({ error: 'ids must be a nonempty array' });
+  const notes = loadAccessibleNotes(request, ids);
+  if (!notes) return reply.code(404).send({ error: 'One or more notes not found' });
+  return previewDelivery(notes);
+});
+
 app.post('/api/notes/:id/send', async (request, reply) => {
   const { id } = request.params as { id: string };
   const note = store.getNote(id);
   if (!note || !pi.canAccess(request, note)) return reply.code(404).send({ error: 'Note not found' });
-  const result = await deliverNotes([note], store, repo);
+  const parsed = parseExpectations(request.body, note.id);
+  if (parsed.error) return reply.code(400).send({ error: parsed.error });
+  const result = await sendDelivering([note], parsed.expectations, reply);
+  if (!result) return reply;
   return { note: result.notes[0], payload: result.payload, delivered: result.delivered, error: result.error };
 });
 
@@ -160,13 +247,16 @@ app.post('/api/notes/:id/cancel', async (request, reply) => {
 });
 
 app.post('/api/notes/send-batch', async (request, reply) => {
-  const { ids } = (request.body || {}) as { ids?: string[] };
-  if (!Array.isArray(ids) || ids.length === 0 || ids.some(id => typeof id !== 'string') || new Set(ids).size !== ids.length) {
-    return reply.code(400).send({ error: 'ids must be a nonempty array' });
-  }
-  const notes = ids.map(id => store.getNote(id));
-  if (notes.some(note => !note || !pi.canAccess(request, note))) return reply.code(404).send({ error: 'One or more notes not found' });
-  return deliverNotes(notes as Note[], store, repo);
+  const body = request.body ?? {};
+  if (!isPlainObject(body)) return reply.code(400).send({ error: 'Invalid request body' });
+  const ids = parseNoteIds(body.ids);
+  if (!ids) return reply.code(400).send({ error: 'ids must be a nonempty array' });
+  const parsed = parseExpectations(body);
+  if (parsed.error) return reply.code(400).send({ error: parsed.error });
+  const notes = loadAccessibleNotes(request, ids);
+  if (!notes) return reply.code(404).send({ error: 'One or more notes not found' });
+  const result = await sendDelivering(notes, parsed.expectations, reply);
+  return result ?? reply;
 });
 
 app.post('/api/answers', async (request, reply) => {
@@ -185,43 +275,53 @@ app.post('/api/replies', async (request, reply) => {
   return { note: store.updateNote(noteId, { reply: text.trim(), status: 'answered' }) };
 });
 
-const appRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
-const builtClient = process.env.DIFF_TOOL_CLIENT_DIST || join(appRoot, 'client', 'dist');
-if (existsSync(builtClient)) {
-  await app.register(fastifyStatic, { root: builtClient, prefix: '/' });
-  app.setNotFoundHandler((request, reply) => {
-    if (request.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found' });
-    return reply.sendFile('index.html');
-  });
-}
-
-const port = Number(process.env.PORT || 3000);
-const host = process.env.HOST || '127.0.0.1';
-let lastActivity = Date.now();
-const managed = process.env.DIFF_TOOL_MANAGED === '1';
-if (managed) app.addHook('onRequest', async () => { lastActivity = Date.now(); });
-const address = await app.listen({ port, host });
-if (managed) process.send?.(Number(new URL(address).port));
-
-let retryInProgress = false;
-const retryTimer = setInterval(async () => {
-  if (retryInProgress) return;
-  if (managed && Date.now() - lastActivity > 30 * 60_000 && !store.listQueuedDispatches().length) {
-    await shutdown();
-    return;
+if (options.serveStatic !== false) {
+  const appRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+  const builtClient = process.env.DIFF_TOOL_CLIENT_DIST || join(appRoot, 'client', 'dist');
+  if (existsSync(builtClient)) {
+    await app.register(fastifyStatic, { root: builtClient, prefix: '/' });
+    app.setNotFoundHandler((request, reply) => {
+      if (request.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found' });
+      return reply.sendFile('index.html');
+    });
   }
-  retryInProgress = true;
-  try { await retryQueuedDispatches(store, repo); }
-  catch (error) { app.log.error(error); }
-  finally { retryInProgress = false; }
-}, 3000);
-retryTimer.unref();
-
-async function shutdown() {
-  clearInterval(retryTimer);
-  await app.close();
-  closeHerdr();
-  store.close();
-  process.exit(0);
 }
-for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, shutdown);
+return app;
+}
+
+const isEntry = !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1]);
+if (isEntry) {
+  const repo = await findRepo(process.env.DIFF_TOOL_REPO || process.cwd());
+  const store = await openStore(repo);
+  const app = await createApp(repo, store);
+  const port = Number(process.env.PORT || 3000);
+  const host = process.env.HOST || '127.0.0.1';
+  let lastActivity = Date.now();
+  const managed = process.env.DIFF_TOOL_MANAGED === '1';
+  if (managed) app.addHook('onRequest', async () => { lastActivity = Date.now(); });
+  const address = await app.listen({ port, host });
+  if (managed) process.send?.(Number(new URL(address).port));
+
+  let retryInProgress = false;
+  const retryTimer = setInterval(async () => {
+    if (retryInProgress) return;
+    if (managed && Date.now() - lastActivity > 30 * 60_000 && !store.listQueuedDispatches().length) {
+      await shutdown();
+      return;
+    }
+    retryInProgress = true;
+    try { await retryQueuedDispatches(store, repo); }
+    catch (error) { app.log.error(error); }
+    finally { retryInProgress = false; }
+  }, 3000);
+  retryTimer.unref();
+
+  async function shutdown() {
+    clearInterval(retryTimer);
+    await app.close();
+    closeHerdr();
+    store.close();
+    process.exit(0);
+  }
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, shutdown);
+}

@@ -80,3 +80,20 @@ export interface Turn {
   afterTree: string | null;
   label: string | null;
 }
+
+export type DeliveryDestination = 'copy' | 'pi' | 'herdr';
+
+export interface DeliveryPreviewResponse {
+  notes: Note[];
+  versions: Record<string, string>;
+  payload: string;
+  sessionId: string | null;
+  destination: DeliveryDestination;
+  canSend: boolean;
+  error?: string;
+}
+
+export interface StaleSendResponse {
+  error: string;
+  stale: true;
+}
