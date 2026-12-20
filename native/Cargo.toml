@@ -1,0 +1,13 @@
+[package]
+name = "diff-tool-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = "=0.3.0"
+gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+
+# Compile the Metal shaders at runtime so Command Line Tools suffice on macOS.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["runtime_shaders"] }
