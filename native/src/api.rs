@@ -207,10 +207,9 @@ impl Connection {
             .session
             .as_deref()
             .is_some_and(|s| s.starts_with("pi:"))
+            && let Some(review) = &self.review
         {
-            if let Some(review) = &self.review {
-                request = request.header("X-Diff-Tool-Review", review.as_str());
-            }
+            request = request.header("X-Diff-Tool-Review", review.as_str());
         }
         let response = request.send().map_err(|error| {
             if error.is_timeout() {
@@ -257,27 +256,32 @@ impl Connection {
                 text = text.replace(&encoded, "[redacted]");
             }
         }
+        // Service errors can echo the request URL; never surface the local origin.
+        if let Some(host) = self.origin.host_str() {
+            text = text.replace(host, "[redacted]");
+        }
         text.chars().take(200).collect()
     }
 
     fn select(&self, bootstrap: &BootstrapResponse) -> Result<Selection, String> {
         let sessions = &bootstrap.sessions;
-        if let Some(session) = &self.session {
-            if session.starts_with("pi:") && !sessions.iter().any(|s| &s.id == session) {
-                return Err("This Pi session is unavailable; reopen the link from Pi".to_string());
-            }
+        if let Some(session) = &self.session
+            && session.starts_with("pi:")
+            && !sessions.iter().any(|s| &s.id == session)
+        {
+            return Err("This Pi session is unavailable; reopen the link from Pi".to_string());
         }
 
-        if let Some(source) = self.requested_source {
-            if source != DiffSource::Turn {
-                return Ok(Selection {
-                    source,
-                    turn_id: None,
-                    worktree: self.worktree.clone(),
-                    target: self.target.clone(),
-                    base: self.base.clone(),
-                });
-            }
+        if let Some(source) = self.requested_source
+            && source != DiffSource::Turn
+        {
+            return Ok(Selection {
+                source,
+                turn_id: None,
+                worktree: self.worktree.clone(),
+                target: self.target.clone(),
+                base: self.base.clone(),
+            });
         }
 
         let requested_turn = match &self.turn_id {
@@ -430,10 +434,10 @@ fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, String> {
 }
 
 fn read_bounded(response: Response) -> Result<Vec<u8>, String> {
-    if let Some(length) = response.content_length() {
-        if length > MAX_BODY_BYTES as u64 {
-            return Err("Review service response is too large".to_string());
-        }
+    if let Some(length) = response.content_length()
+        && length > MAX_BODY_BYTES as u64
+    {
+        return Err("Review service response is too large".to_string());
     }
     let mut body = Vec::new();
     response
@@ -550,7 +554,7 @@ mod tests {
         assert!(!requests[0].target.contains("super-secret-token"));
         assert_eq!(
             requests[1].target,
-            "/api/diff?source=worktree&worktree=%2Ftmp%2Fwork+tree&base=main&target=feature%2Fx"
+            "/api/diff?source=worktree&worktree=%2Ftmp%2Fwork+tree&target=feature%2Fx&base=main"
         );
         assert_eq!(
             requests[1].header("x-diff-tool-token"),
@@ -646,7 +650,8 @@ mod tests {
             json_response(
                 200,
                 &bootstrap(
-                    vec![ready_turn("older", "local"), ready_turn("latest", pi)],
+                    // Server orders turns newest-first; browser picks the first match.
+                    vec![ready_turn("latest", pi), ready_turn("older", "local")],
                     vec![session(pi)],
                 ),
             ),
