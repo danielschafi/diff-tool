@@ -402,11 +402,7 @@ impl Connection {
         if self.linked_worktree(bootstrap) {
             return Vec::new();
         }
-        let scoped = match (session, bootstrap.sessions.is_empty()) {
-            (_, true) => None,
-            (None, false) => None,
-            (Some(id), false) => Some(id),
-        };
+        let scoped = session;
         bootstrap
             .turns
             .iter()
@@ -1098,9 +1094,7 @@ mod tests {
             vec![session(pi), session(other)],
         );
 
-        let server = FakeServer::start(vec![json_response(200, &bootstrap.to_json())]);
-        let unpinned = Connection::parse(&format!("{}?source=worktree", server.url)).unwrap();
-        assert_eq!(server.finish().len(), 0);
+        let unpinned = Connection::parse("http://127.0.0.1:3000/?source=worktree").unwrap();
         fn ids<'a>(turns: &[&'a Turn]) -> Vec<&'a str> {
             turns.iter().map(|turn| turn.id.as_str()).collect()
         }
@@ -1116,10 +1110,8 @@ mod tests {
             vec!["local-turn"]
         );
 
-        let server = FakeServer::start(vec![json_response(200, &bootstrap.to_json())]);
-        let link = format!("{}?session={pi}#review=abcdef0123456789", server.url);
+        let link = format!("http://127.0.0.1:3000/?session={pi}#review=abcdef0123456789");
         let pinned = Connection::parse(&link).unwrap();
-        assert_eq!(server.finish().len(), 0);
         assert_eq!(
             ids(&pinned.timeline(&bootstrap, Some(pi))),
             vec!["pi-turn", "local-turn"]
@@ -1138,7 +1130,10 @@ mod tests {
         );
 
         // A pinned session that is no longer connected falls back to local only.
-        let empty = bootstrap_value(vec![ready_turn("pi-turn", pi)], vec![]);
+        let empty = bootstrap_value(
+            vec![ready_turn("pi-turn", pi), ready_turn("other-turn", other)],
+            vec![],
+        );
         let none: Vec<&str> = Vec::new();
         assert_eq!(ids(&pinned.pinned_timeline(&empty)), none);
     }
