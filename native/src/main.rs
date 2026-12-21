@@ -6,6 +6,7 @@ mod delivery;
 mod hover;
 mod keys;
 mod menus;
+mod probe;
 #[cfg(test)]
 mod screenshots;
 mod stream;
@@ -211,6 +212,7 @@ enum PendingDraftAction {
 
 struct Review {
     bench: Option<BenchState>,
+    measurement: Option<probe::Observation>,
     link: Entity<InputState>,
     phase: Phase,
     loaded: Option<Loaded>,
@@ -501,6 +503,7 @@ impl Review {
         );
         Self {
             bench,
+            measurement: None,
             link,
             phase: Phase::Link,
             loaded: None,
@@ -603,6 +606,7 @@ impl Review {
         self.last_dark = dark;
         let split = self.split;
         let single_file = self.single_file;
+        let mut timings = self.measurement.as_ref().map(|_| Default::default());
         cx.notify();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -610,11 +614,12 @@ impl Review {
                 .spawn(async move {
                     let connection = Connection::parse(&text)?;
                     let stored = connection.clone();
-                    let (bootstrap, diff) = connection.load()?;
+                    let (bootstrap, diff) = connection.load_with_timings(timings.as_mut())?;
                     let highlights = highlight::compute(&diff, dark);
                     let indexed = rows::index_view(&diff, split, single_file.then_some(0));
                     Ok::<_, String>((
                         stored,
+                        timings,
                         bootstrap,
                         diff,
                         highlights,
@@ -634,7 +639,10 @@ impl Review {
                 view.layout_generation += 1;
                 view.layout_task = None;
                 match result {
-                    Ok((stored, bootstrap, diff, highlights, preindexed)) => {
+                    Ok((stored, timings, bootstrap, diff, highlights, preindexed)) => {
+                        if let Some(probe) = &mut view.measurement {
+                            probe.timings = timings;
+                        }
                         view.selected_session = stored.default_session(&bootstrap);
                         let tree = stored.selected_worktree().unwrap_or(&bootstrap.repo.path);
                         let key = reviewed_key(&diff, tree);
@@ -3938,6 +3946,7 @@ impl Review {
                         .min_h_0()
                         .child(
                             list(loaded.list.clone(), {
+                                let marker = self.measurement.as_ref().map(|m| m.marker.clone());
                                 let main_diff = diff.clone();
                                 let highlights = loaded.highlights.clone();
                                 let notes = notes.clone();
@@ -3993,7 +4002,10 @@ impl Review {
                                         comment: Some(&comment),
                                         symbol: symbol.as_ref(),
                                     };
-                                    let code_row = paint::row(&main_diff, row_item, view, cx);
+                                    let mut code_row = paint::row(&main_diff, row_item, view, cx);
+                                    if let Some(marker) = &marker {
+                                        code_row = marker.observe(ix, code_row);
+                                    }
                                     let row_notes = note_layout.by_row.get(&ix);
                                     let has_composer =
                                         composer_row_ix == Some(ix) && composer_entity.is_some();
@@ -4872,6 +4884,15 @@ fn main() -> std::io::Result<()> {
     let benchmark = args
         .next_if_eq(std::ffi::OsStr::new("--benchmark"))
         .is_some();
+    let measure = if !benchmark
+        && args
+            .next_if_eq(std::ffi::OsStr::new("--measure-link-stdin"))
+            .is_some()
+    {
+        Some(probe::Config::from_args(&mut args)?)
+    } else {
+        None
+    };
     let fixture_rows = match args.next() {
         Some(path) => stream::fixture(Path::new(&path))?,
         None => Vec::new(),
@@ -4892,7 +4913,7 @@ fn main() -> std::io::Result<()> {
                 window_min_size: Some(size(px(640.), px(440.))),
                 ..Default::default()
             };
-            if benchmark {
+            if benchmark || measure.is_some() {
                 // Keep the probe at display cadence when the terminal takes focus.
                 // Normal windows retain GPUI's background power saving.
                 options.inactive_frame_interval = None;
@@ -4918,13 +4939,17 @@ fn main() -> std::io::Result<()> {
                 } else {
                     None
                 };
-                cx.new(|cx| {
+                let review = cx.new(|cx| {
                     let mut review = Review::new(window, cx, bench);
                     if let Some(link) = handoff {
                         review.connect_link(link, window, cx);
                     }
                     review
-                })
+                });
+                if let Some(config) = measure {
+                    probe::start(review.clone(), config, window, cx);
+                }
+                review
             })
             .detach_and_log_err(cx);
             cx.activate(true);

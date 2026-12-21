@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -436,6 +436,43 @@ test('enforces private loopback link handoff and rejects secret leakage in trace
   const events = parseTrace(traceText, { secretToken: secret });
   const report = validateAndAggregate(events, { minLaunches: 1 });
   assert.equal(report.budgets.allPassed, true);
+});
+
+test('an incomplete native run fails and keeps its partial trace for offline rejection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'native-measure-incomplete-'));
+  cleanup(t, dir);
+  const mockProbe = join(dir, 'incomplete-probe.mjs');
+  const tracePath = join(dir, 'trace.ndjson');
+  await writeFile(
+    mockProbe,
+    [
+      "import { writeFileSync } from 'node:fs';",
+      "process.stdin.resume();",
+      "process.stdin.on('end', () => {",
+      "  const outIndex = process.argv.indexOf('--measure-out');",
+      `  const events = [${JSON.stringify(makeSession({ fixtureSize: 'large' }))}, ${JSON.stringify(makeLaunch(0))}];`,
+      "  writeFileSync(process.argv[outIndex + 1], events.map(e => JSON.stringify(e)).join('\\n') + '\\n');",
+      "  console.error('Measurement rejected: A hunk jump was not painted');",
+      "  process.exit(2);",
+      "});",
+    ].join('\n'),
+  );
+  await assert.rejects(
+    invokeNativeProbe({
+      binary: process.execPath,
+      extraArgs: [mockProbe],
+      url: 'http://127.0.0.1:51234/?token=secret',
+      tracePath,
+      size: 'large',
+      runs: 1,
+    }),
+    /Native probe failed \(2\): Measurement rejected: A hunk jump was not painted/,
+  );
+  const partial = await readFile(`${tracePath}.rejected`, 'utf8');
+  assert.throws(
+    () => validateAndAggregate(parseTrace(partial), { minJumps: 200, minReloads: 10 }),
+    /Insufficient jump samples/,
+  );
 });
 
 test('CLI validates trace offline and exits non-zero on invalid traces', async t => {

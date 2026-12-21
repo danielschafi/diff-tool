@@ -1,7 +1,8 @@
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline';
 import { cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createFixture, fixtureEnv } from './fixture.mjs';
@@ -513,6 +514,7 @@ export function validateAndAggregate(events, options = {}) {
 export async function invokeNativeProbe({
   binary,
   extraArgs = [],
+  sampleRss,
   url,
   tracePath,
   size,
@@ -530,7 +532,9 @@ export async function invokeNativeProbe({
   if (!isPositiveSafeInteger(runs)) {
     throw new Error(`Invalid run count: ${JSON.stringify(runs)}`);
   }
-  const secretToken = new URL(url).searchParams.get('token') || undefined;
+  const secretToken = new URL(url).searchParams.get('token');
+  if (!secretToken) throw new Error('Missing private measurement token');
+  if (!isPositiveSafeInteger(timeoutMs) || timeoutMs > DEFAULT_PROBE_TIMEOUT_MS) throw new Error('Invalid probe timeout');
   const args = [
     ...extraArgs,
     '--measure-link-stdin',
@@ -543,7 +547,7 @@ export async function invokeNativeProbe({
   ];
   const child = spawn(binary, args, {
     env: env ?? fixtureEnv(),
-    stdio: ['pipe', 'ignore', 'pipe'],
+    stdio: ['pipe', 'pipe', 'pipe'],
   });
   let stderr = '';
   child.stderr.setEncoding('utf8');
@@ -553,14 +557,14 @@ export async function invokeNativeProbe({
 
   const exited = new Promise((resolveExit, rejectExit) => {
     const timer = setTimeout(() => {
-      child.kill();
+      child.kill('SIGKILL');
       rejectExit(new Error(`Native probe timed out after ${timeoutMs} ms`));
     }, timeoutMs);
     child.once('error', error => {
       clearTimeout(timer);
       rejectExit(error);
     });
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       clearTimeout(timer);
       resolveExit({ code, signal });
     });
@@ -569,16 +573,55 @@ export async function invokeNativeProbe({
   child.stdin.on('error', () => {
     // Process exit status and stderr capture any early-exit error.
   });
-  child.stdin.end(`${url}\n`);
+  if (sampleRss) {
+    let remaining = runs + (size === 'large' ? 10 : 0);
+    createInterface({ input: child.stdout }).on('line', line => {
+      if (line !== 'measure-rss') return;
+      try {
+        if (--remaining < 0) throw new Error('Too many samples');
+        const [native, service] = sampleRss(child.pid);
+        child.stdin.write(`${native} ${service}\n`);
+      } catch { child.stdin.end('unavailable\n'); }
+    });
+    child.stdin.write(`${url}\n`);
+  } else {
+    child.stdout.resume();
+    child.stdin.end(`${url}\n`);
+  }
 
   const { code, signal } = await exited;
+  const trace = await readFile(tracePath, 'utf8').catch(() => '');
+  if (trace) {
+    try { parseTrace(trace, { secretToken }); }
+    catch (error) {
+      await rm(tracePath, { force: true });
+      throw error;
+    }
+  }
   if (code !== 0) {
+    if (trace) await rename(tracePath, `${tracePath}.rejected`);
     const detail = redactText(stderr.trim(), secretToken);
     throw new Error(
       `Native probe failed (${code ?? signal})${detail ? `: ${detail}` : ''}`,
     );
   }
-  return readFile(tracePath, 'utf8');
+  if (!trace) throw new Error('Native probe returned no trace');
+  return trace;
+}
+
+// Only the runner knows the two child PIDs. Sample both after each readable
+// paint, before another load can begin. Never reuse an earlier RSS value.
+function sampleChildren(nativePid, servicePid) {
+  if (!['darwin', 'linux'].includes(platform())) throw new Error('RSS sampling needs ps');
+  const text = execFileSync('/bin/ps', ['-o', 'pid=,rss=', '-p', `${nativePid},${servicePid}`], {
+    encoding: 'utf8', timeout: 1500, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  const rows = new Map(text.trim().split('\n').map(line => line.trim().split(/\s+/).map(Number)));
+  return [nativePid, servicePid].map(pid => {
+    const bytes = rows.get(pid) * 1024;
+    if (!isPositiveSafeInteger(bytes)) throw new Error('Missing RSS sample');
+    return bytes;
+  });
 }
 
 async function withServer({ entry, repo, token }, fn) {
@@ -591,7 +634,7 @@ async function withServer({ entry, repo, token }, fn) {
     DIFF_TOOL_HC_COMMAND: join(repo, '.git', 'no-live-agent'),
   };
   if (token) {
-    env.DIFF_TOOL_TOKEN = token;
+    env.DIFF_TOOL_REMOTE_TOKEN = token;
   }
   const server = fork(entry, [], { cwd: repo, env });
   const closed = once(server, 'close');
@@ -602,9 +645,10 @@ async function withServer({ entry, repo, token }, fn) {
         throw new Error('Server exited before startup');
       }),
     ]);
-    return await fn(port);
+    if (!isPositiveSafeInteger(port) || port > 65535) throw new Error('Invalid fixture service port');
+    return await fn(port, server.pid);
   } finally {
-    server.kill();
+    server.kill('SIGKILL');
     await closed;
   }
 }
@@ -635,18 +679,17 @@ export async function runNativeMeasurement({
   const repo = await createFixture(size);
   const secretToken = randomBytes(24).toString('hex');
   try {
-    const { redactedUrl, nativeMetrics } = await withServer({ entry, repo, token: secretToken }, async port => {
+    const { redactedUrl, nativeMetrics } = await withServer({ entry, repo, token: secretToken }, async (port, serverPid) => {
       const privateUrl = `http://127.0.0.1:${port}/?token=${secretToken}`;
       const tracePath = join(outputDir, 'trace.ndjson');
+      const env = { ...fixtureEnv(), HOME: outputDir, XDG_DATA_HOME: outputDir, APPDATA: outputDir };
+      delete env.DIFFTOOL_LSP;
       const traceText = await invokeNativeProbe({
-        binary: nativeBin,
-        url: privateUrl,
-        tracePath,
-        size,
-        runs,
-        timeoutMs,
+        binary: nativeBin, url: privateUrl, tracePath, size, runs, timeoutMs, env,
+        sampleRss: nativePid => sampleChildren(nativePid, serverPid),
       });
       const events = parseTrace(traceText, { secretToken });
+      if (events[0].fixtureSize !== size) throw new Error('Unexpected fixture size');
       const metrics = validateAndAggregate(events, {
         expectedRefreshHz,
         refreshToleranceHz,

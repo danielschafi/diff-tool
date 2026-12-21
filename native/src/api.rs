@@ -19,7 +19,16 @@ use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Cumulative bootstrap and diff costs for one opt-in review measurement.
+#[derive(Default, Clone, Copy)]
+pub struct LoadTimings {
+    pub service: Duration,
+    pub transfer: Duration,
+    pub decode: Duration,
+    pub bytes: usize,
+}
 use url::{Host, Url};
 
 /// Error message returned by [`Connection`] operations after secret and URL
@@ -287,14 +296,16 @@ impl Connection {
     /// loads agent turns: an explicitly requested turn is refused and turn
     /// selection is never automatic.
     pub fn load(&self) -> Result<(BootstrapResponse, DiffResponse), String> {
-        let bootstrap: BootstrapResponse = decode(&self.get("/api/bootstrap", None)?)?;
+        self.load_with_timings(None)
+    }
+
+    pub fn load_with_timings(
+        &self,
+        mut timings: Option<&mut LoadTimings>,
+    ) -> Result<(BootstrapResponse, DiffResponse), String> {
+        let bootstrap = self.load_json("/api/bootstrap", None, timings.as_deref_mut())?;
         let selection = self.select(&bootstrap)?;
-        let diff = self.load_diff(
-            selection.source,
-            selection.target.as_deref(),
-            selection.base.as_deref(),
-            selection.turn_id.as_deref(),
-        )?;
+        let diff = self.load_selection(selection, timings)?;
         Ok((bootstrap, diff))
     }
 
@@ -327,11 +338,42 @@ impl Connection {
             target: target.map(str::to_string),
             base: base.map(str::to_string),
         };
-        let diff: DiffResponse = decode(&self.get("/api/diff", Some(selection.query()))?)?;
-        if diff.source != source {
+        self.load_selection(selection, None)
+    }
+
+    fn load_selection(
+        &self,
+        selection: Selection,
+        timings: Option<&mut LoadTimings>,
+    ) -> Result<DiffResponse, String> {
+        let diff: DiffResponse = self.load_json("/api/diff", Some(selection.query()), timings)?;
+        if diff.source != selection.source {
             return Err("Review service returned an unexpected comparison".to_string());
         }
         Ok(diff)
+    }
+
+    fn load_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: Option<String>,
+        timings: Option<&mut LoadTimings>,
+    ) -> Result<T, ApiError> {
+        let start = timings.as_ref().map(|_| Instant::now());
+        let response = self.request(Method::GET, path, query.as_deref(), None)?;
+        let headers = start.map(|_| Instant::now());
+        let body = self.checked_body(response, &[200])?;
+        let received = start.map(|_| Instant::now());
+        let result = decode(&body)?;
+        if let (Some(t), Some(start), Some(headers), Some(received)) =
+            (timings, start, headers, received)
+        {
+            t.service += headers - start;
+            t.transfer += received - headers;
+            t.decode += received.elapsed();
+            t.bytes += body.len();
+        }
+        Ok(result)
     }
 
     /// List visible notes and drafts for one review (`GET /api/notes`).
@@ -479,6 +521,14 @@ impl Connection {
         expected_statuses: &[u16],
     ) -> Result<Vec<u8>, ApiError> {
         let response = self.request(method, path, query, json_body)?;
+        self.checked_body(response, expected_statuses)
+    }
+
+    fn checked_body(
+        &self,
+        response: Response,
+        expected_statuses: &[u16],
+    ) -> Result<Vec<u8>, ApiError> {
         let status = response.status().as_u16();
         let body = read_bounded(response)?;
         if !expected_statuses.contains(&status) {
