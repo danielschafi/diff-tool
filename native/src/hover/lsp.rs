@@ -110,10 +110,20 @@ pub(super) fn lookup(config: Config, target: Target, active: Weak<()>) -> Option
         return None;
     }
     let root_uri = Url::from_directory_path(&config.root).ok()?;
-    BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .ok()?;
-    let permit = Permit;
-    let mut child = Command::new(executable)
+    // A previous answer may still be closing its pipes. Never queue indefinitely.
+    let start = Instant::now();
+    while BUSY
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if start.elapsed() >= Duration::from_millis(150) || active.upgrade().is_none() {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    let permit = std::sync::Arc::new(Permit);
+    active.upgrade()?;
+    let child = Command::new(executable)
         .args(config.args)
         .current_dir(root)
         .stdin(Stdio::piped())
@@ -121,53 +131,71 @@ pub(super) fn lookup(config: Config, target: Target, active: Weak<()>) -> Option
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    run_session(&mut child, permit, active, root_uri, doc, target)
+    run_session(Server(child), permit, active, root_uri, doc, target)
+}
+
+// Also runs when the cleanup thread cannot start or a lookup is cancelled.
+struct Server(std::process::Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Server {
+    fn finish(mut self, active: Weak<()>) {
+        for _ in 0..15 {
+            if active.upgrade().is_none() || matches!(self.0.try_wait(), Ok(Some(_))) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 }
 
 fn run_session(
-    child: &mut std::process::Child,
-    permit: Permit,
+    mut child: Server,
+    permit: std::sync::Arc<Permit>,
     active: Weak<()>,
     root_uri: Url,
     doc: Value,
     target: Target,
 ) -> Option<String> {
     let (send, receive) = mpsc::sync_channel(1);
-    let pipes = child.stdin.take().zip(child.stdout.take());
+    let pipes = child.0.stdin.take().zip(child.0.stdout.take());
+    let reader_permit = permit.clone();
     let worker = thread::Builder::new()
         .name("symbol-docs".into())
         .spawn(move || {
-            let _permit = permit;
+            let _permit = reader_permit;
             if let Some((mut input, output)) = pipes {
                 let mut output = BufReader::new(output.take(MAX_OUTPUT));
-                let result = session(&mut input, &mut output, &root_uri, &doc, &target);
-                let _ = send.send(result.ok().flatten());
+                if let Ok(answer) = session(&mut input, &mut output, &root_uri, &doc, &target)
+                    && send.send(answer).is_ok()
+                {
+                    let _ = shutdown(&mut input, &mut output, &doc["uri"]);
+                }
             }
         });
     let start = Instant::now();
-    let mut result = None;
     while worker.is_ok() && start.elapsed() < TIMEOUT && active.upgrade().is_some() {
         match receive.recv_timeout(Duration::from_millis(25)) {
             Ok(answer) => {
-                result = answer;
-                break;
+                // Shutdown runs independently of the answer and has its own short deadline.
+                let _ = thread::Builder::new()
+                    .name("symbol-cleanup".into())
+                    .spawn(move || {
+                        child.finish(active);
+                        drop(permit);
+                    });
+                return answer;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(_) => break,
         }
     }
-    // Allow an orderly exit after shutdown; cancel hung sessions promptly.
-    if result.is_some() {
-        for _ in 0..10 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return result;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    result
+    None
 }
 
 fn send(writer: &mut impl Write, message: Value) -> io::Result<()> {
@@ -262,6 +290,10 @@ fn session(
         }}),
     )?;
     let result = response(writer, reader, 2)?;
+    Ok(contents(&result["contents"]))
+}
+
+fn shutdown(writer: &mut impl Write, reader: &mut impl BufRead, uri: &Value) -> io::Result<()> {
     send(
         writer,
         json!({"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}),
@@ -271,8 +303,7 @@ fn session(
         json!({"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}),
     )?;
     response(writer, reader, 3)?;
-    send(writer, json!({"jsonrpc":"2.0","method":"exit"}))?;
-    Ok(contents(&result["contents"]))
+    send(writer, json!({"jsonrpc":"2.0","method":"exit"}))
 }
 
 fn contents(value: &Value) -> Option<String> {
