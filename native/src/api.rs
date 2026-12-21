@@ -26,6 +26,23 @@ use url::{Host, Url};
 /// redaction.
 pub type ApiError = String;
 
+/// Classify delivery by HTTP status and protocol fields, never by server prose.
+#[derive(Debug)]
+pub enum SendFailure {
+    Denied,
+    Stale(ApiError),
+    Unconfirmed(ApiError),
+}
+
+impl SendFailure {
+    fn message(self) -> ApiError {
+        match self {
+            Self::Denied => "Send denied (HTTP 403)".into(),
+            Self::Stale(message) | Self::Unconfirmed(message) => message,
+        }
+    }
+}
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
@@ -369,9 +386,16 @@ impl Connection {
         id: &str,
         req: &SendNoteRequest,
     ) -> Result<SendResponse, ApiError> {
-        let path = note_path(id, "/send")?;
-        let body = self.mutate(Method::POST, &path, Some(req), &[200])?;
-        decode(&body)
+        self.try_send_note(id, req).map_err(SendFailure::message)
+    }
+
+    pub fn try_send_note(
+        &self,
+        id: &str,
+        req: &SendNoteRequest,
+    ) -> Result<SendResponse, SendFailure> {
+        let path = note_path(id, "/send").map_err(SendFailure::Unconfirmed)?;
+        self.dispatch(&path, req)
     }
 
     /// Cancel a queued dispatch for a note (`POST /api/notes/<id>/cancel`).
@@ -397,8 +421,35 @@ impl Connection {
         &self,
         req: &SendBatchRequest,
     ) -> Result<BatchSendResponse, ApiError> {
-        let body = self.mutate(Method::POST, "/api/notes/send-batch", Some(req), &[200])?;
-        decode(&body)
+        self.try_send_batch(req).map_err(SendFailure::message)
+    }
+
+    pub fn try_send_batch(&self, req: &SendBatchRequest) -> Result<BatchSendResponse, SendFailure> {
+        self.dispatch("/api/notes/send-batch", req)
+    }
+
+    fn dispatch<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &impl Serialize,
+    ) -> Result<T, SendFailure> {
+        let json = serde_json::to_vec(req)
+            .map_err(|_| SendFailure::Unconfirmed("Could not encode the review request".into()))?;
+        let response = self
+            .request(Method::POST, path, None, Some(json))
+            .map_err(SendFailure::Unconfirmed)?;
+        let status = response.status().as_u16();
+        if status == 403 {
+            return Err(SendFailure::Denied);
+        }
+        let body = read_bounded(response).map_err(SendFailure::Unconfirmed)?;
+        match status {
+            200 => decode(&body).map_err(SendFailure::Unconfirmed),
+            409 if serde_json::from_slice::<StaleSendResponse>(&body).is_ok_and(|s| s.stale) => {
+                Err(SendFailure::Stale(self.http_error(status, &body)))
+            }
+            _ => Err(SendFailure::Unconfirmed(self.http_error(status, &body))),
+        }
     }
 
     fn get(&self, path: &str, query: Option<String>) -> Result<Vec<u8>, ApiError> {
@@ -427,6 +478,22 @@ impl Connection {
         json_body: Option<Vec<u8>>,
         expected_statuses: &[u16],
     ) -> Result<Vec<u8>, ApiError> {
+        let response = self.request(method, path, query, json_body)?;
+        let status = response.status().as_u16();
+        let body = read_bounded(response)?;
+        if !expected_statuses.contains(&status) {
+            return Err(self.http_error(status, &body));
+        }
+        Ok(body)
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        json_body: Option<Vec<u8>>,
+    ) -> Result<Response, ApiError> {
         if !path.starts_with('/') || path.contains(['?', '#']) {
             return Err("Invalid request path".to_string());
         }
@@ -455,7 +522,7 @@ impl Connection {
                 .header("Content-Type", "application/json")
                 .body(bytes);
         }
-        let response = request.send().map_err(|error| {
+        request.send().map_err(|error| {
             if error.is_timeout() {
                 "Review service timed out".to_string()
             } else if error.is_redirect() {
@@ -463,13 +530,7 @@ impl Connection {
             } else {
                 "Could not reach the review service".to_string()
             }
-        })?;
-        let status = response.status();
-        let body = read_bounded(response)?;
-        if !expected_statuses.contains(&status.as_u16()) {
-            return Err(self.http_error(status.as_u16(), &body));
-        }
-        Ok(body)
+        })
     }
 
     fn http_error(&self, status: u16, body: &[u8]) -> String {

@@ -8273,6 +8273,7 @@ mod tests {
         notes: Vec<Note>,
         sends: Vec<serde_json::Value>,
         stale_once: bool,
+        deny_send: bool,
         created_requests: Vec<serde_json::Value>,
         fail_next_post: Option<(u16, String)>,
         drop_next_post: bool,
@@ -8411,7 +8412,7 @@ mod tests {
                     } else {
                         "pi:a"
                     };
-                    let can_send = destination == "pi";
+                    let can_send = matches!(destination.as_str(), "pi" | "herdr");
                     (
                         200,
                         "OK",
@@ -8430,7 +8431,10 @@ mod tests {
                     guard
                         .sends
                         .push(serde_json::from_slice(&body_bytes).unwrap());
-                    if guard.stale_once {
+                    if guard.deny_send {
+                        // Misleading prose must not override the HTTP status.
+                        (403, "Forbidden", r#"{"error":"Preview is stale"}"#.into())
+                    } else if guard.stale_once {
                         guard.stale_once = false;
                         guard.notes[0].body = "changed".into();
                         (409, "Conflict", r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into())
@@ -8727,6 +8731,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn delivery_reports_http_denial_and_only_rechecks_status(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        })).unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        state.lock().unwrap().deny_send = true;
+        let path =
+            std::env::temp_dir().join(format!("diff-delivery-denied-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "batch");
+        click(cx, "delivery-preview");
+        click(cx, "delivery-send");
+        assert!(cx.debug_bounds("delivery-send").is_none());
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            let tray = review.delivery.as_ref().unwrap();
+            assert!(tray.finished);
+            assert!(tray.message.starts_with("Send denied (HTTP 403)"));
+            assert!(tray.message.contains("a: Draft"));
+            assert_eq!(review.notes[0].status, NoteStatus::Draft);
+        });
+        click(cx, "delivery-recheck");
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
     fn delivery_rechecks_saved_status_without_resending_after_outage(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -8860,8 +8905,18 @@ mod tests {
         };
         click(cx, "batch");
         click(cx, "delivery-preview");
-        // Herdr is copy-only: no send button, only Copy, and Copy never sends.
+        // The service permits Herdr delivery. The native guard must still refuse it.
         assert!(cx.debug_bounds("delivery-send").is_none());
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let tray = review.delivery.as_ref().unwrap();
+                assert!(tray.preview.as_ref().unwrap().can_send);
+                review.request_delivery(true, cx);
+            });
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        assert!(state.lock().unwrap().sends.is_empty());
         assert!(cx.debug_bounds("delivery-copy").is_some());
         click(cx, "delivery-copy");
         assert!(state.lock().unwrap().sends.is_empty());

@@ -1,4 +1,5 @@
 use super::*;
+use diff_tool_native::api::SendFailure;
 use diff_tool_native::wire::{
     DeliveryDestination, DeliveryPreviewResponse as Preview, SendBatchRequest, SendNoteRequest,
 };
@@ -7,7 +8,7 @@ use diff_tool_native::wire::{
 pub(super) struct Tray {
     drafts: Vec<Note>,
     ids: Vec<String>,
-    preview: Option<Preview>,
+    pub(super) preview: Option<Preview>,
     busy: bool,
     pub(super) message: String,
     pub(super) finished: bool,
@@ -43,11 +44,11 @@ enum Outcome {
 fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -> Outcome {
     let result = if let [id] = ids {
         connection
-            .send_note_with_preview(id, &SendNoteRequest::from_preview(p, id))
+            .try_send_note(id, &SendNoteRequest::from_preview(p, id))
             .map(|r| (vec![r.note], r.error))
     } else {
         connection
-            .send_batch_with_preview(&SendBatchRequest::from_preview(ids.to_vec(), p))
+            .try_send_batch(&SendBatchRequest::from_preview(ids.to_vec(), p))
             .map(|r| (r.notes, r.error))
     };
     match result {
@@ -55,25 +56,23 @@ fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -
             saved: notes,
             message: error.unwrap_or_default(),
         },
-        Err(e) if e.starts_with("Preview is stale") || e.starts_with("Stale preview:") => {
-            Outcome::Preview(preview(connection, ids), true)
-        }
-        Err(e) => {
-            // The dispatch outcome is uncertain: the note may have landed even
-            // though the response never came back. Load saved statuses once so
-            // the user can confirm what actually happened. If that read also
-            // fails, keep the tray open so "Recheck" can retry without sending.
+        Err(error) => {
+            let reason = match error {
+                SendFailure::Stale(_) => return Outcome::Preview(preview(connection, ids), true),
+                SendFailure::Denied => "Send denied (HTTP 403)".into(),
+                SendFailure::Unconfirmed(e) => format!("Send not confirmed ({e})"),
+            };
+            // A denial does not tell us the current saved status. Read it once,
+            // just as for a dropped response, without retrying the send.
             match connection.notes(review) {
                 Ok(saved) => Outcome::Sent {
                     saved,
-                    message: format!(
-                        "Send not confirmed ({e}). Saved status below; no retry was made."
-                    ),
+                    message: format!("{reason}. Saved status below; no retry was made."),
                 },
                 Err(fetch_err) => Outcome::Sent {
                     saved: Vec::new(),
                     message: format!(
-                        "Send not confirmed ({e}), and saved status could not be loaded ({fetch_err}). Recheck saved status without resending."
+                        "{reason}. Saved status could not be loaded ({fetch_err}). Recheck saved status without resending."
                     ),
                 },
             }
@@ -113,7 +112,7 @@ impl Review {
         cx.notify();
     }
 
-    fn request_delivery(&mut self, send: bool, cx: &mut Context<Self>) {
+    pub(super) fn request_delivery(&mut self, send: bool, cx: &mut Context<Self>) {
         let (Some(tray), Some(connection), Some(loaded)) =
             (&mut self.delivery, self.connection.clone(), &self.loaded)
         else {
