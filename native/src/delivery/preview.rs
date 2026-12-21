@@ -9,8 +9,8 @@ pub(super) struct Tray {
     ids: Vec<String>,
     preview: Option<Preview>,
     busy: bool,
-    message: String,
-    finished: bool,
+    pub(super) message: String,
+    pub(super) finished: bool,
 }
 
 fn can_send(p: &Preview) -> bool {
@@ -37,7 +37,7 @@ fn preview(connection: &Connection, ids: &[String]) -> Result<Preview, String> {
 
 enum Outcome {
     Preview(Result<Preview, String>, bool),
-    Sent(Vec<Note>, String),
+    Sent { saved: Vec<Note>, message: String },
 }
 
 fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -> Outcome {
@@ -51,18 +51,32 @@ fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -
             .map(|r| (r.notes, r.error))
     };
     match result {
-        Ok((notes, error)) => Outcome::Sent(notes, error.unwrap_or_default()),
+        Ok((notes, error)) => Outcome::Sent {
+            saved: notes,
+            message: error.unwrap_or_default(),
+        },
         Err(e) if e.starts_with("Preview is stale") || e.starts_with("Stale preview:") => {
             Outcome::Preview(preview(connection, ids), true)
         }
         Err(e) => {
-            let saved = connection.notes(review).unwrap_or_default();
-            Outcome::Sent(
-                saved,
-                format!(
-                    "Send not confirmed ({e}). Check saved status before resending. No retry was made."
-                ),
-            )
+            // The dispatch outcome is uncertain: the note may have landed even
+            // though the response never came back. Load saved statuses once so
+            // the user can confirm what actually happened. If that read also
+            // fails, keep the tray open so "Recheck" can retry without sending.
+            match connection.notes(review) {
+                Ok(saved) => Outcome::Sent {
+                    saved,
+                    message: format!(
+                        "Send not confirmed ({e}). Saved status below; no retry was made."
+                    ),
+                },
+                Err(fetch_err) => Outcome::Sent {
+                    saved: Vec::new(),
+                    message: format!(
+                        "Send not confirmed ({e}), and saved status could not be loaded ({fetch_err}). Recheck saved status without resending."
+                    ),
+                },
+            }
         }
     }
 }
@@ -154,11 +168,59 @@ impl Review {
                     Outcome::Preview(Err(e), _) => {
                         tray.message = format!("Preview unavailable: {e}")
                     }
-                    Outcome::Sent(saved, message) => {
+                    Outcome::Sent { saved, message } => {
                         let statuses = reconcile(&mut view.notes, &tray.ids, &saved);
                         tray.message = format!("{message}\n{statuses}");
                         tray.finished = true;
                         view.sync_list_for_notes();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-read saved note statuses for the selected IDs without dispatching
+    /// again. Used after an uncertain send (including when the status read that
+    /// followed the send also failed) so the user can confirm what landed.
+    fn request_recheck(&mut self, cx: &mut Context<Self>) {
+        let (Some(tray), Some(connection), Some(loaded)) =
+            (&mut self.delivery, self.connection.clone(), &self.loaded)
+        else {
+            return;
+        };
+        if tray.busy || !tray.finished || tray.ids.is_empty() {
+            return;
+        }
+        let review = loaded.diff.id.clone();
+        tray.busy = true;
+        tray.message = "Checking saved status…".into();
+        cx.notify();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { connection.notes(&review) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                let Some(tray) = &mut view.delivery else {
+                    return;
+                };
+                tray.busy = false;
+                match outcome {
+                    Ok(saved) => {
+                        let statuses = reconcile(&mut view.notes, &tray.ids, &saved);
+                        tray.message = format!("Saved status:\n{statuses}");
+                        view.sync_list_for_notes();
+                    }
+                    Err(e) => {
+                        tray.message = format!(
+                            "Could not load saved status ({e}). No notes were re-sent. Recheck again when the service is back."
+                        );
                     }
                 }
                 cx.notify();
@@ -233,6 +295,7 @@ impl Tray {
                     Button::new("delivery-send")
                         .debug_selector(|| "delivery-send".into())
                         .primary()
+                        .disabled(self.busy)
                         .label(format!("Send ({})", self.ids.len()))
                         .on_click(cx.listener(|view, _, _, cx| {
                             crate::menus::mark_press("delivery-send");
@@ -244,6 +307,17 @@ impl Tray {
                 "Copy to your agent"
             }
         } else if self.finished {
+            actions = actions.child(crate::menus::pulse(
+                "delivery-recheck",
+                Button::new("delivery-recheck")
+                    .debug_selector(|| "delivery-recheck".into())
+                    .label("Recheck saved status")
+                    .disabled(self.busy || self.ids.is_empty())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        crate::menus::mark_press("delivery-recheck");
+                        view.request_recheck(cx)
+                    })),
+            ));
             "Delivery status"
         } else {
             for (index, note) in self.drafts.iter().enumerate() {

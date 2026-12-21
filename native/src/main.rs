@@ -8278,6 +8278,9 @@ mod tests {
         drop_next_post: bool,
         reconcile_post_on_drop: bool,
         next_id: usize,
+        fail_next_notes_get: Option<(u16, String)>,
+        preview_destination: Option<String>,
+        omit_batch_note: bool,
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
@@ -8369,21 +8372,25 @@ mod tests {
                         .nth(1)
                         .and_then(|s| s.split('&').next())
                         .unwrap_or("");
-                    let guard = shared.lock().unwrap();
-                    let filtered: Vec<Note> = guard
-                        .notes
-                        .iter()
-                        .filter(|n| n.review_id == review_id)
-                        .cloned()
-                        .collect();
-                    (
-                        200,
-                        "OK",
-                        serde_json::to_string(&diff_tool_native::wire::NotesResponse {
-                            notes: filtered,
-                        })
-                        .unwrap(),
-                    )
+                    let mut guard = shared.lock().unwrap();
+                    if let Some((code, msg)) = guard.fail_next_notes_get.take() {
+                        (code, "Error", format!(r#"{{"error":"{msg}"}}"#))
+                    } else {
+                        let filtered: Vec<Note> = guard
+                            .notes
+                            .iter()
+                            .filter(|n| n.review_id == review_id)
+                            .cloned()
+                            .collect();
+                        (
+                            200,
+                            "OK",
+                            serde_json::to_string(&diff_tool_native::wire::NotesResponse {
+                                notes: filtered,
+                            })
+                            .unwrap(),
+                        )
+                    }
                 } else if path == "/api/notes/preview" {
                     let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
                     let ids = body["ids"].as_array().unwrap();
@@ -8395,7 +8402,29 @@ mod tests {
                         .collect();
                     let versions: std::collections::BTreeMap<_, _> =
                         notes.iter().map(|n| (&n.id, &n.updated_at)).collect();
-                    (200, "OK", serde_json::json!({"notes": notes, "versions": versions, "sessionId":"pi:a", "canSend":true,"destination":"pi", "payload":format!("  code β\n{}\n", notes[0].body)}).to_string())
+                    let destination = guard
+                        .preview_destination
+                        .clone()
+                        .unwrap_or_else(|| "pi".into());
+                    let session_id = if destination == "herdr" {
+                        "herdr:a"
+                    } else {
+                        "pi:a"
+                    };
+                    let can_send = destination == "pi";
+                    (
+                        200,
+                        "OK",
+                        serde_json::json!({
+                            "notes": notes,
+                            "versions": versions,
+                            "sessionId": session_id,
+                            "canSend": can_send,
+                            "destination": destination,
+                            "payload": format!("  code β\n{}\n", notes[0].body),
+                        })
+                        .to_string(),
+                    )
                 } else if path == "/api/notes/send-batch" || path.ends_with("/send") {
                     let mut guard = shared.lock().unwrap();
                     guard
@@ -8413,7 +8442,12 @@ mod tests {
                         guard.notes[0].status = NoteStatus::Answered;
                         guard.notes[0].answer = Some("first".into());
                         guard.notes[1].status = NoteStatus::Error;
-                        (200, "OK", serde_json::json!({"notes":[guard.notes[1],guard.notes[0]],"delivered":false,"error":"partial", "payload":"batch"}).to_string())
+                        let notes = if guard.omit_batch_note {
+                            vec![guard.notes[1].clone()]
+                        } else {
+                            vec![guard.notes[1].clone(), guard.notes[0].clone()]
+                        };
+                        (200, "OK", serde_json::json!({"notes":notes,"delivered":false,"error":"partial", "payload":"batch"}).to_string())
                     }
                 } else if path == "/api/notes" && method == "POST" {
                     let mut guard = shared.lock().unwrap();
@@ -8689,6 +8723,154 @@ mod tests {
         click(cx, "delivery-send");
         assert_eq!(state.lock().unwrap().sends.len(), 3);
         cx.update(|_, cx| assert_eq!(view.read(cx).notes[0].status, NoteStatus::Sent));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn delivery_rechecks_saved_status_without_resending_after_outage(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        })).unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        let path =
+            std::env::temp_dir().join(format!("diff-delivery-recheck-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "batch");
+        click(cx, "delivery-preview");
+        assert!(cx.debug_bounds("delivery-send").is_some());
+
+        // Double outage: the single-note send drops its response (uncertain),
+        // and the status read that follows also fails. The tray must stay open
+        // for a manual recheck and must not re-send.
+        state.lock().unwrap().fail_next_notes_get = Some((500, "status down".into()));
+        click(cx, "delivery-send");
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        assert!(cx.debug_bounds("delivery-recheck").is_some());
+        assert!(cx.debug_bounds("delivery-send").is_none());
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let tray = r.delivery.as_ref().unwrap();
+            assert!(tray.finished);
+            assert!(tray.message.contains("could not be loaded"));
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+        });
+
+        // Recovery: recheck re-reads saved status without sending again.
+        click(cx, "delivery-recheck");
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            let message = &r.delivery.as_ref().unwrap().message;
+            assert!(message.contains("Saved status"));
+            assert!(message.contains("a: Sent"));
+        });
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn delivery_reconciles_missing_batch_result_then_rechecks(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let drafts = ["a", "b"].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "id":id,"reviewId":"d-Worktree","mode":"ask","body":id,"anchor":{"path":"a.ts","newLine":2},
+                "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+            })).unwrap()
+        });
+        let (url, state) = notes_service(vec![], drafts.into());
+        // The batch response drops the first note, simulating a missing result.
+        state.lock().unwrap().omit_batch_note = true;
+        let path =
+            std::env::temp_dir().join(format!("diff-delivery-missing-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "batch");
+        click(cx, "delivery-preview");
+        click(cx, "delivery-send");
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+            assert_eq!(r.notes[1].status, NoteStatus::Error);
+            let message = &r.delivery.as_ref().unwrap().message;
+            assert!(message.contains("a: unknown"));
+            assert!(message.contains("b: Error"));
+        });
+
+        // Recheck recovers the note missing from the partial batch response.
+        click(cx, "delivery-recheck");
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Answered);
+            assert_eq!(r.notes[1].status, NoteStatus::Error);
+        });
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn delivery_herdr_destination_stays_copy_only(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"herdr:a","status":"draft","createdAt":"t","updatedAt":"v"
+        })).unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        state.lock().unwrap().preview_destination = Some("herdr".into());
+        let path =
+            std::env::temp_dir().join(format!("diff-delivery-herdr-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "batch");
+        click(cx, "delivery-preview");
+        // Herdr is copy-only: no send button, only Copy, and Copy never sends.
+        assert!(cx.debug_bounds("delivery-send").is_none());
+        assert!(cx.debug_bounds("delivery-copy").is_some());
+        click(cx, "delivery-copy");
+        assert!(state.lock().unwrap().sends.is_empty());
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "  code β\na\n"
+            );
+        });
         let _ = std::fs::remove_file(path);
     }
 
