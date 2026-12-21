@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { feedbackPayload, noteVersion, previewDelivery, StalePreviewError } from './delivery.js';
 import { openStore } from './store.js';
 import type { DeliveryPreviewResponse, Note, StaleSendResponse } from '../shared/types.js';
@@ -27,10 +27,15 @@ function note(overrides: Partial<Note> & Pick<Note, 'mode' | 'body' | 'anchor'>)
   } as Note;
 }
 
-const fixtureDir = await mkdtemp(join(tmpdir(), 'diff-tool-delivery-test-'));
+const originalCwd = process.cwd();
+const fixtureDir = await mkdtemp(join(tmpdir(), 'diff-tool delivery test-'));
 const sharedRepo = join(fixtureDir, 'repo');
 execFileSync('git', ['init', '-q', sharedRepo]);
-process.env.DIFF_TOOL_HC_COMMAND = fileURLToPath(new URL('../integrations/herdr/mock-hc.mjs', import.meta.url));
+const mockHc = fileURLToPath(new URL('../integrations/herdr/mock-hc.mjs', import.meta.url));
+await writeFile(join(fixtureDir, 'package.json'), '{"type":"module"}\n');
+await writeFile(join(fixtureDir, 'connect.js'), `import ${JSON.stringify(pathToFileURL(mockHc).href)};\n`);
+process.chdir(fixtureDir);
+process.env.DIFF_TOOL_HC_COMMAND = process.execPath;
 process.env.MOCK_HC_CWD = sharedRepo;
 
 const { createApp } = await import('./index.js');
@@ -38,6 +43,7 @@ const { createApp } = await import('./index.js');
 after(async () => {
   const { closeHerdr } = await import('./herdr.js');
   closeHerdr();
+  process.chdir(originalCwd);
   await rm(fixtureDir, { recursive: true, force: true, maxRetries: 10 });
 });
 

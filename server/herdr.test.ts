@@ -7,15 +7,16 @@ import { after, test } from 'node:test';
 import { openStore, type Store } from './store.js';
 import type { Note } from '../shared/types.js';
 
-const fixtureDir = await mkdtemp(join(tmpdir(), 'diff-tool-herdr-test-'));
+const originalCwd = process.cwd();
+const fixtureDir = await mkdtemp(join(tmpdir(), 'diff-tool herdr test-'));
 const repo = join(fixtureDir, 'repo');
-const fakeHc = join(fixtureDir, 'fake-hc.mjs');
+const fakeHc = join(fixtureDir, 'connect.js');
 const stateFile = join(fixtureDir, 'state.json');
 const sendsFile = join(fixtureDir, 'sends.jsonl');
 execFileSync('git', ['init', '-q', '-b', 'main', repo]);
 
-await writeFile(fakeHc, `#!/usr/bin/env node
-import { appendFileSync, readFileSync } from 'node:fs';
+await writeFile(join(fixtureDir, 'package.json'), '{"type":"module"}\n');
+await writeFile(fakeHc, `import { appendFileSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const stateFile = process.env.MOCK_HC_STATE_FILE;
@@ -98,9 +99,10 @@ lines.on('line', (line) => {
   }
   fail(request.id, 'not_found', 'unknown method');
 });
-`, { mode: 0o755 });
+`);
 
-process.env.DIFF_TOOL_HC_COMMAND = fakeHc;
+process.chdir(fixtureDir);
+process.env.DIFF_TOOL_HC_COMMAND = process.execPath;
 process.env.MOCK_HC_STATE_FILE = stateFile;
 process.env.MOCK_HC_SENDS_FILE = sendsFile;
 
@@ -108,6 +110,7 @@ const { deliverNotes, herdrSessions, retryQueuedDispatches, closeHerdr } = await
 
 after(async () => {
   closeHerdr();
+  process.chdir(originalCwd);
   await rm(fixtureDir, { recursive: true, force: true, maxRetries: 10 });
 });
 

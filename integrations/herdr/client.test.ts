@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -60,8 +60,23 @@ test('times out requests and reports unavailable hc', async () => {
   }
 });
 
+test('runs the mock connector through Node from a path with spaces', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'diff-tool herdr client spaces-'));
+  t.after(async () => { await rm(dir, { recursive: true, force: true, maxRetries: 10 }); });
+  const path = join(dir, 'mock hc.mjs');
+  await copyFile(fixture, path);
+  const client = new HerdrClient({ command: process.execPath, args: [path] });
+  try {
+    const terminals = await client.listTerminals();
+    assert.equal(terminals[0]?.address, 't1');
+    assert.equal(terminals[0]?.status?.state, 'idle');
+  } finally {
+    client.close();
+  }
+});
+
 async function writeFixture(t: test.TestContext, source: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), 'diff-tool-herdr-client-'));
+  const dir = await mkdtemp(join(tmpdir(), 'diff-tool herdr client test-'));
   t.after(async () => { await rm(dir, { recursive: true, force: true, maxRetries: 10 }); });
   const path = join(dir, 'fixture.mjs');
   await writeFile(path, source, 'utf8');
