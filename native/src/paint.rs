@@ -798,4 +798,145 @@ mod tests {
             );
         }
     }
+
+    /// Renders one unified context row whose text can be swapped between
+    /// draws, so a test can measure how different strings soft-wrap.
+    struct WrappedRowView {
+        text: String,
+    }
+
+    impl gpui::Render for WrappedRowView {
+        fn render(
+            &mut self,
+            _window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            // The debug selector mirrors the wrapper `main.rs` puts around
+            // rows so tests can read the rendered row bounds. The outer div
+            // fills the window so the measured div gets a definite width,
+            // like the list that hosts rows in the real app.
+            div().child(
+                div()
+                    .w_full()
+                    .debug_selector(|| "wrap-test-row".into())
+                    .child(row(
+                        &single_line_diff(&self.text),
+                        crate::rows::Row::Line {
+                            file: 0,
+                            hunk: 0,
+                            left: Some(0),
+                            right: Some(0),
+                        },
+                        RowView {
+                            split: false,
+                            wrap: true,
+                            row_ix: 0,
+                            scroll_x: 0.,
+                            highlights: None,
+                            selection: None,
+                            select: None,
+                            comment: None,
+                        },
+                        cx,
+                    )),
+            )
+        }
+    }
+
+    fn single_line_diff(text: &str) -> DiffResponse {
+        DiffResponse {
+            id: "d".into(),
+            revision: "r".into(),
+            source: DiffSource::Worktree,
+            label: String::new(),
+            base: String::new(),
+            target: String::new(),
+            files: vec![DiffFile {
+                id: "f".into(),
+                submodule_path: None,
+                old_path: String::new(),
+                new_path: "a.txt".into(),
+                status: FileStatus::Modified,
+                additions: 0,
+                deletions: 0,
+                hunks: vec![DiffHunk {
+                    header: "@@".into(),
+                    old_start: 1,
+                    new_start: 1,
+                    lines: vec![DiffLine {
+                        kind: DiffLineType::Context,
+                        text: text.into(),
+                        old_line: Some(1),
+                        new_line: Some(1),
+                    }],
+                }],
+            }],
+            summary: DiffSummary {
+                files: 1,
+                additions: 0,
+                deletions: 0,
+            },
+        }
+    }
+
+    /// Set the row text, draw the window and return the rendered row height
+    /// from the `wrap-test-row` debug selector.
+    fn rendered_row_height(
+        cx: &mut gpui::VisualTestContext,
+        view: &gpui::Entity<WrappedRowView>,
+        text: &str,
+    ) -> gpui::Pixels {
+        cx.update(|_, cx| view.update(cx, |view, _| view.text = text.to_string()));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.debug_bounds("wrap-test-row")
+            .unwrap_or_else(|| panic!("missing debug selector wrap-test-row"))
+            .size
+            .height
+    }
+
+    #[gpui::test]
+    fn leading_spaces_survive_actual_soft_wrap(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (view, cx) = cx.add_window_view(|_window, _cx| WrappedRowView {
+            text: "x".repeat(64),
+        });
+        cx.simulate_resize(gpui::size(px(1536.), px(400.)));
+
+        let fits_one_line = |cx: &mut gpui::VisualTestContext, text: &str| {
+            rendered_row_height(cx, &view, text) == px(LINE_HEIGHT)
+        };
+
+        // Find the longest run of `x` that still fits on one visual line in
+        // this window; anything wider soft-wraps and grows the row.
+        let mut lo = 1;
+        let mut hi = 64;
+        while fits_one_line(cx, &"x".repeat(hi)) {
+            lo = hi;
+            hi *= 2;
+            assert!(hi <= 16384, "row never wrapped; is text shaping broken?");
+        }
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if fits_one_line(cx, &"x".repeat(mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+
+        // Control: one `x` short of the wrap point stays on a single line.
+        let tail = "x".repeat(lo.saturating_sub(1));
+        assert_eq!(rendered_row_height(cx, &view, &tail), px(LINE_HEIGHT));
+
+        // The same tail prefixed with leading spaces must cross the wrap
+        // width and soft-wrap onto a second line, proving the spaces still
+        // consume layout width. A regression that collapses leading
+        // whitespace under wrap renders this flush-left like `tail` and
+        // fails here. Sixteen spaces are wider than one `x` in any font.
+        let indented = format!("{}{tail}", " ".repeat(16));
+        assert_eq!(
+            rendered_row_height(cx, &view, &indented),
+            px(2. * LINE_HEIGHT)
+        );
+    }
 }
