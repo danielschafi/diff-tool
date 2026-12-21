@@ -85,7 +85,7 @@ tar -xzf -
 cp dist/ssh-lock.json package-lock.json
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2
 node dist/bin/diff-tool.js --help >/dev/null
-touch .authenticated
+touch .ssh-proof-v1
 node --input-type=module -e 'import "fastify"'
 cd "$base"
 if [ -d "$app" ]; then mv "$app" "$work/old"; fi
@@ -102,7 +102,7 @@ if [ ! -L "$link" ]; then ln -s "$base/run" "$link"; fi
 
 export async function setupSsh(host: string, onlyMissing = false) {
   assertHost(host);
-  if (onlyMissing && ssh(host, 'if [ -x "$HOME/.local/share/diff-tool/run" ] && [ -f "$HOME/.local/share/diff-tool/node_modules/diff-tool/.authenticated" ]; then echo installed; fi') === 'installed') return;
+  if (onlyMissing && ssh(host, 'if [ -x "$HOME/.local/share/diff-tool/run" ] && [ -f "$HOME/.local/share/diff-tool/node_modules/diff-tool/.ssh-proof-v1" ]; then echo installed; fi') === 'installed') return;
   const root = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../' : '../../', import.meta.url));
   const archive = execFileSync('tar', ['-czf', '-', 'package.json', 'dist/ssh-lock.json', 'dist/bin', 'dist/server', 'dist/shared', 'dist/integrations'], { cwd: root, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   console.log(`Checking ${host} over SSH (requires key or agent login)…`);

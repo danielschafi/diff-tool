@@ -1,4 +1,5 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { challengeFor, repoId } from '../shared/ssh-proof.ts';
 import { homedir } from 'node:os';
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, renameSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -22,18 +23,21 @@ export function worktree(cwd = process.cwd()) {
 
 type Worktree = ReturnType<typeof worktree>;
 
-const credentials = new Map<string, string>();
+const credentials = new Map<string, { token: string; repo: string }>();
 
 export function remoteHeaders(origin: string): Record<string, string> {
-  const token = credentials.get(origin);
+  const token = credentials.get(origin)?.token;
   return token ? { 'x-diff-tool-token': token } : {};
 }
 
 // Only attach the managed credential on the private handoff, not to agent transcripts.
 export function desktopLink(url: URL) {
   const link = new URL(url.href);
-  const token = credentials.get(url.origin);
-  if (token) link.searchParams.set('token', token);
+  const credential = credentials.get(url.origin);
+  if (credential) {
+    link.searchParams.set('token', credential.token);
+    link.searchParams.set('sshRepo', repoId(credential.repo));
+  }
   return link;
 }
 
@@ -44,7 +48,7 @@ function remoteSession(repo: string) {
   mkdirSync(base, { recursive: true, mode: 0o700 });
   const stat = lstatSync(base);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('Expected a private Diff Tool directory');
-  return join(base, `${createHash('sha256').update(repo).digest('hex')}.session`);
+  return join(base, `${repoId(repo)}.session`);
 }
 
 function registeredPort(state: string) {
@@ -57,14 +61,14 @@ function registeredPort(state: string) {
 export async function runningServer({ repo, state }: Worktree) {
   const session = remoteSession(repo);
   if (session) {
-    if (!existsSync(session)) return;
-    const { port, token } = JSON.parse(readFileSync(session, 'utf8'));
-    if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) return;
-    const origin = `http://127.0.0.1:${port}`;
     try {
-      const res = await fetch(`${origin}/api/health`, { headers: { 'x-diff-tool-token': token }, signal: AbortSignal.timeout(1000), redirect: 'error' });
-      if (!res.ok || (await res.json() as { repo?: string }).repo !== repo) return;
-      credentials.set(origin, token);
+      const { port, token } = JSON.parse(readFileSync(session, 'utf8'));
+      if (!Number.isInteger(port) || port < 1024 || port > 65535 || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return;
+      const origin = `http://127.0.0.1:${port}`;
+      const { challenge, expected } = challengeFor(token, repoId(repo));
+      const res = await fetch(`${origin}/api/health`, { method: 'HEAD', headers: { 'x-diff-tool-challenge': challenge }, signal: AbortSignal.timeout(1000), redirect: 'error' });
+      if (res.status !== 204 || res.headers.get('x-diff-tool-proof') !== expected) return;
+      credentials.set(origin, { token, repo });
       return origin;
     } catch { return; }
   }
@@ -80,7 +84,7 @@ export async function runningServer({ repo, state }: Worktree) {
   }
 }
 
-function start(repo: string, token?: string): Promise<number> {
+function start(repo: string, token?: string): Promise<{ port: number; stop: () => void }> {
   return new Promise((resolvePort, reject) => {
     const compiled = existsSync(join(root, 'server/index.js'));
     const child = fork(join(root, compiled ? 'server/index.js' : 'server/index.ts'), [], {
@@ -101,7 +105,7 @@ function start(repo: string, token?: string): Promise<number> {
       child.disconnect();
       child.stderr?.destroy();
       child.unref();
-      if (typeof port === 'number') resolvePort(port);
+      if (typeof port === 'number') resolvePort({ port, stop: () => { child.kill(); } });
       else { child.kill(); reject(new Error('Unexpected Diff Tool startup response')); }
     });
   });
@@ -181,15 +185,22 @@ export async function launch(tree: Worktree): Promise<string> {
     if (existing) return existing;
     const session = remoteSession(tree.repo);
     const token = session && randomBytes(32).toString('hex');
-    const port = await start(tree.repo, token);
+    const { port, stop } = await start(tree.repo, token);
     const origin = `http://127.0.0.1:${port}`;
-    if (session && token) {
-      const temp = `${session}.${process.pid}`;
-      writeFileSync(temp, JSON.stringify({ port, token }), { mode: 0o600, flag: 'wx' });
-      renameSync(temp, session);
-      credentials.set(origin, token);
-    } else writeFileSync(join(tree.state, 'port'), String(port));
-    return origin;
+    try {
+      if (session && token) {
+        const temp = `${session}.${randomBytes(16).toString('hex')}`;
+        try {
+          writeFileSync(temp, JSON.stringify({ port, token }), { mode: 0o600, flag: 'wx' });
+          renameSync(temp, session);
+        } finally { rmSync(temp, { force: true }); }
+        credentials.set(origin, { token, repo: tree.repo });
+      } else writeFileSync(join(tree.state, 'port'), String(port));
+      return origin;
+    } catch (error) {
+      stop();
+      throw error;
+    }
   } finally {
     rmSync(lock, { force: true });
   }

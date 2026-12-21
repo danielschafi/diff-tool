@@ -1,3 +1,4 @@
+import { repoId, serviceProof } from '../shared/ssh-proof.js';
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -64,6 +65,11 @@ delete process.env.DIFF_TOOL_REMOTE_TOKEN;
 const app = Fastify({ logger: process.env.DIFF_TOOL_LOG === '1', bodyLimit: 2 * 1024 * 1024 });
 
 app.addHook('onRequest', async (request, reply) => {
+  const challenge = request.headers['x-diff-tool-challenge'];
+  if (remoteToken && request.method === 'HEAD' && request.url === '/api/health' &&
+      typeof challenge === 'string' && /^[a-f0-9]{64}$/.test(challenge)) {
+    return reply.code(204).header('x-diff-tool-proof', serviceProof(remoteToken, repoId(repo), challenge)).send();
+  }
   if (remoteToken && request.headers['x-diff-tool-token'] !== remoteToken) {
     return reply.code(403).send({ error: 'Invalid remote review credential' });
   }
