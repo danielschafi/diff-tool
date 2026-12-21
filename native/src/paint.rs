@@ -19,6 +19,13 @@ const TINT_ALPHA: f32 = 0.12;
 /// Receives a clicked source position and whether Shift was held.
 pub type SelectHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
 
+/// Byte offset from the shaped text, or None on leaving the code cell.
+pub type SymbolMove = Rc<dyn Fn(Position, Option<usize>, &mut App)>;
+pub struct SymbolHandler {
+    pub on_move: SymbolMove,
+    pub focused: Option<(Position, std::ops::Range<usize>)>,
+}
+
 /// Receives a clicked `+` comment trigger position and whether Shift was held.
 pub type CommentHandler = Rc<dyn Fn(Position, bool, &mut Window, &mut App)>;
 
@@ -32,6 +39,7 @@ pub struct RowView<'a> {
     pub selection: Option<&'a Selection>,
     pub select: Option<&'a SelectHandler>,
     pub comment: Option<&'a CommentHandler>,
+    pub symbol: Option<&'a SymbolHandler>,
 }
 
 /// Render a file, hunk or unified/split line row from the real wire diff.
@@ -286,23 +294,64 @@ pub fn max_scroll_x(longest: usize, split: bool, width: f32) -> f32 {
     (longest as f32 * FONT_SIZE * 0.62 - available).max(0.)
 }
 
-fn code_cell(text: String, spans: Option<&[Span]>, scroll_x: f32, wrap: bool, cx: &App) -> Div {
+fn code_cell(
+    text: String,
+    spans: Option<&[Span]>,
+    scroll_x: f32,
+    wrap: bool,
+    symbol: Option<(Position, &SymbolHandler)>,
+    cx: &App,
+) -> Div {
     let el = div().flex_1().min_w_0().text_color(cx.theme().foreground);
-    if wrap {
-        el.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .whitespace_normal()
-                .child(code_text(text, spans)),
-        )
+    let content = if let Some((position, handler)) =
+        symbol.filter(|(p, _)| p.side == AnchorSide::New)
+    {
+        let text =
+            if let Some((_, range)) = handler.focused.as_ref().filter(|(p, _)| *p == position) {
+                let highlight = HighlightStyle {
+                    background_color: Some(cx.theme().primary.opacity(0.25)),
+                    ..Default::default()
+                };
+                StyledText::new(text).with_highlights(gpui::combine_highlights(
+                    code_styles(spans),
+                    [(range.clone(), highlight)],
+                ))
+            } else {
+                StyledText::new(text).with_highlights(code_styles(spans))
+            };
+        let layout = text.layout().clone();
+        let moved = handler.on_move.clone();
+        let left = handler.on_move.clone();
+        div()
+            .id("symbol-hit")
+            .debug_selector(move || {
+                format!(
+                    "symbol-hit-{}-{}-{}",
+                    position.file, position.hunk, position.line
+                )
+            })
+            .on_mouse_move(move |event, _, cx| {
+                moved(position, layout.index_for_position(event.position).ok(), cx)
+            })
+            .on_hover(move |inside, _, cx| {
+                if !inside {
+                    left(position, None, cx);
+                }
+            })
+            .child(text)
+            .into_any_element()
+    } else if spans.is_some_and(|s| !s.is_empty()) {
+        StyledText::new(text)
+            .with_highlights(code_styles(spans))
+            .into_any_element()
     } else {
-        el.overflow_hidden().child(
-            div()
-                .ml(px(-scroll_x))
-                .whitespace_nowrap()
-                .child(code_text(text, spans)),
-        )
+        text.into_any_element()
+    };
+    if wrap {
+        el.child(div().w_full().min_w_0().whitespace_normal().child(content))
+    } else {
+        el.overflow_hidden()
+            .child(div().ml(px(-scroll_x)).whitespace_nowrap().child(content))
     }
 }
 
@@ -322,18 +371,15 @@ fn fg_color((r, g, b): (u8, u8, u8)) -> Hsla {
     })
 }
 
-fn code_text(text: String, spans: Option<&[Span]>) -> AnyElement {
-    match spans {
-        Some(spans) if !spans.is_empty() => StyledText::new(text)
-            .with_highlights(spans.iter().map(|s| {
-                (
-                    s.start..s.start + s.len,
-                    HighlightStyle::color(fg_color(s.fg)),
-                )
-            }))
-            .into_any_element(),
-        _ => text.into_any_element(),
-    }
+fn code_styles(
+    spans: Option<&[Span]>,
+) -> impl Iterator<Item = (std::ops::Range<usize>, HighlightStyle)> {
+    spans.unwrap_or_default().iter().map(|s| {
+        (
+            s.start..s.start + s.len,
+            HighlightStyle::color(fg_color(s.fg)),
+        )
+    })
 }
 
 fn unified_line_row(
@@ -404,7 +450,14 @@ fn unified_line_row(
         };
         index.and_then(|i| h.get(file, hunk, side, i))
     });
-    let code = code_cell(text, spans, view.scroll_x, view.wrap, cx);
+    let code = code_cell(
+        text,
+        spans,
+        view.scroll_x,
+        view.wrap,
+        position.zip(view.symbol),
+        cx,
+    );
     el = wire_select(el, position, view.select, selector);
     el.child(code).into_any_element()
 }
@@ -472,6 +525,7 @@ fn split_line_row(
             wrap: view.wrap,
             selected: old_selected,
             position: old_position,
+            symbol: None,
             select: view.select,
             comment: view.comment,
             row_ix: view.row_ix,
@@ -488,6 +542,7 @@ fn split_line_row(
             wrap: view.wrap,
             selected: new_selected,
             position: new_position,
+            symbol: view.symbol,
             select: view.select,
             comment: view.comment,
             row_ix: view.row_ix,
@@ -506,6 +561,7 @@ struct SplitCell<'a> {
     spans: Option<&'a [Span]>,
     selected: bool,
     position: Option<Position>,
+    symbol: Option<&'a SymbolHandler>,
     select: Option<&'a SelectHandler>,
     comment: Option<&'a CommentHandler>,
     row_ix: usize,
@@ -522,6 +578,7 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         spans,
         selected,
         position,
+        symbol,
         select,
         comment,
         row_ix,
@@ -557,7 +614,14 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     if let Some(line) = line {
         let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
         let sign = sign.text_color(marker_color);
-        let code = code_cell(line.text.clone(), spans, scroll_x, wrap, cx);
+        let code = code_cell(
+            line.text.clone(),
+            spans,
+            scroll_x,
+            wrap,
+            position.zip(symbol),
+            cx,
+        );
         el = el.child(gutter(number, cx));
         el = el.child(action_slot(position, comment, add_selector, cx));
         el = el.child(sign.child(marker.to_string()));
@@ -702,6 +766,7 @@ mod tests {
             selection: Some(&deleted),
             select: None,
             comment: None,
+            symbol: None,
         };
         assert!(unified_selected(view, &diff, 0, 0, Some(1), None));
         assert!(unified_selected(view, &diff, 0, 0, Some(2), None));
@@ -836,6 +901,7 @@ mod tests {
                             selection: None,
                             select: None,
                             comment: None,
+                            symbol: None,
                         },
                         cx,
                     )),

@@ -224,6 +224,11 @@ impl Connection {
         self.worktree.as_deref()
     }
 
+    /// Token-bearing services may be SSH forwards, not local filesystems.
+    pub fn has_service_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     /// The session pinned in the review link, if any.
     pub fn pinned_session(&self) -> Option<&str> {
         self.session.as_deref()

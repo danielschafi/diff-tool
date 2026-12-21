@@ -22,6 +22,8 @@ actions!(
         NextHunk,
         PreviousHunk,
         OpenComposer,
+        NextSymbol,
+        PreviousSymbol,
     ]
 );
 
@@ -52,6 +54,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-alt-down", NextFile, Some(DIFF_CONTEXT)),
         KeyBinding::new("shift-alt-up", PreviousFile, Some(DIFF_CONTEXT)),
         KeyBinding::new("c", OpenComposer, Some(DIFF_CONTEXT)),
+        KeyBinding::new("f1", NextSymbol, Some(DIFF_CONTEXT)),
+        KeyBinding::new("shift-f1", PreviousSymbol, Some(DIFF_CONTEXT)),
         #[cfg(target_os = "macos")]
         KeyBinding::new("cmd-c", CopySelection, Some(DIFF_CONTEXT)),
         #[cfg(not(target_os = "macos"))]

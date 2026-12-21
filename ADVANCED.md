@@ -26,6 +26,21 @@ The launcher reuses a server for the same worktree or starts one on a free local
 
 When `HC_TERMINAL_ID` is present, the browser selects that terminal if it reports agent status in the same worktree. Otherwise, the browser starts in copy mode. Opening a review does not start turn capture or send any feedback.
 
+## Local symbol documentation (opt-in)
+
+Diff Tool starts no language server by default. Use only a trusted local worktree and an installed, trusted language server. The server can read project files and run its own plugins. Diff Tool does not sandbox it.
+
+For Python, activate your project environment. Point `executable` at your installed `pyright-langserver` outside the repository. Set `root` to the exact absolute worktree path, including the linked worktree name if applicable.
+
+```sh
+cd /Users/alex/projects/example
+DIFFTOOL_LSP='{"root":"/Users/alex/projects/example","executable":"/opt/homebrew/bin/pyright-langserver","args":["--stdio"],"language":"python","extension":"py"}' diff-tool all
+```
+
+Hover over `linspace` in `np.linspace` on a current worktree line. Or focus the diff and move between lines with the arrow keys. Press **F1** or **Shift+F1** to cycle through symbols on that line. Press **Escape** to close documentation.
+
+Diff Tool runs one short stdio session per lookup after a brief pause. It sends the local file only when the displayed line matches disk. It skips token-bearing reviews, historical sources, deletions, submodules, and files over 1 MiB. A missing server or a six-second timeout leaves the diff usable. Launch without `DIFFTOOL_LSP` to disable lookups.
+
 ## Run the server manually
 
 Requires Node.js 24 and Git. From this checkout:

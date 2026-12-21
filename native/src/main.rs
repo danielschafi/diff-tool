@@ -3,6 +3,7 @@
 mod composer;
 #[path = "delivery/preview.rs"]
 mod delivery;
+mod hover;
 mod keys;
 mod menus;
 #[cfg(test)]
@@ -239,6 +240,7 @@ struct Review {
     diff_focus: gpui::FocusHandle,
     selection: Option<Selection>,
     keyboard_cursor: Option<Position>,
+    docs: hover::Docs,
     pending_focus_diff: bool,
     ref_input: Entity<InputState>,
     ref_results: Vec<RefSuggestion>,
@@ -528,6 +530,7 @@ impl Review {
             diff_focus,
             selection: None,
             keyboard_cursor: None,
+            docs: hover::Docs::new(),
             pending_focus_diff: false,
             ref_input,
             ref_results: Vec::new(),
@@ -1249,6 +1252,7 @@ impl Review {
     }
 
     fn schedule_rows_index(&mut self, scroll: ScrollAfterIndex, cx: &mut Context<Self>) {
+        self.docs.clear();
         let Some(loaded) = &self.loaded else {
             return;
         };
@@ -1409,6 +1413,7 @@ impl Review {
     }
 
     fn select_at(&mut self, position: Position, extend: bool, cx: &mut Context<Self>) {
+        self.docs.clear();
         let Some(diff) = self.loaded.as_ref().map(|loaded| loaded.diff.clone()) else {
             return;
         };
@@ -1490,6 +1495,10 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.docs.clear() {
+            cx.notify();
+            return;
+        }
         if self.phase != Phase::Loaded || self.loaded.is_none() {
             return;
         }
@@ -1754,6 +1763,7 @@ impl Review {
     }
 
     fn pause_polling(&mut self) {
+        self.docs.clear();
         self.poll_notes_error = None;
         self.poll_diff_error = None;
         // Keep in-flight tasks attached or let them finish; PollScheduler holds
@@ -1974,6 +1984,7 @@ impl Review {
     ) {
         self.layout_generation += 1;
         self.layout_task = None;
+        self.docs.clear();
 
         // Re-resolve active composer target without disturbing typed text or focus.
         if let Some(session) = &mut self.composer {
@@ -2898,6 +2909,7 @@ impl Review {
     /// A plain move clears the selection; an extension stays on the anchor's
     /// side inside its hunk, so the range always copies exact source lines.
     fn keyboard_step(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
+        self.docs.clear();
         let Some(loaded) = self.loaded.as_ref() else {
             return;
         };
@@ -2944,6 +2956,7 @@ impl Review {
     }
 
     fn goto_file(&mut self, file: usize, cx: &mut Context<Self>) {
+        self.docs.clear();
         let changes_file = self
             .loaded
             .as_ref()
@@ -3036,6 +3049,7 @@ impl Review {
     }
 
     fn step_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.docs.clear();
         let diff = self.loaded.as_ref().map(|loaded| loaded.diff.clone());
         let mut file_changed = false;
         let mut landed_hunk = None;
@@ -3151,6 +3165,7 @@ impl Review {
         let entity = cx.entity().clone();
         // The rail's list closure owns one handle; the popovers reuse another.
         let rail_entity = entity.clone();
+        let symbol = self.symbol_handler(cx);
         let select: paint::SelectHandler = {
             let watcher = cx.entity().downgrade();
             let focus = self.diff_focus.clone();
@@ -3876,6 +3891,9 @@ impl Review {
                 .min_h_0()
                 .overflow_hidden()
                 .on_scroll(cx.listener(move |view, event: &gpui::ScrollEvent, _, cx| {
+                    if view.docs.clear() {
+                        cx.notify();
+                    }
                     let delta = event.delta.pixel_delta(px(21.));
                     let dx = f32::from(delta.x);
                     let dy = f32::from(delta.y);
@@ -3887,6 +3905,14 @@ impl Review {
                 .debug_selector(|| "code-pane".into())
                 .track_focus(&self.diff_focus)
                 .key_context(DIFF_CONTEXT)
+                .on_action(
+                    cx.listener(|view, _: &keys::NextSymbol, _, cx| {
+                        view.keyboard_symbol(false, cx)
+                    }),
+                )
+                .on_action(cx.listener(|view, _: &keys::PreviousSymbol, _, cx| {
+                    view.keyboard_symbol(true, cx)
+                }))
                 .on_action(cx.listener(Self::on_copy_selection))
                 .on_action(cx.listener(Self::on_open_composer))
                 .on_action(cx.listener(Self::on_next_file))
@@ -3965,6 +3991,7 @@ impl Review {
                                         selection: selection.as_ref(),
                                         select: Some(&select),
                                         comment: Some(&comment),
+                                        symbol: symbol.as_ref(),
                                     };
                                     let code_row = paint::row(&main_diff, row_item, view, cx);
                                     let row_notes = note_layout.by_row.get(&ix);
@@ -4095,6 +4122,7 @@ impl Review {
                             .min_h_0(),
                         ),
                 )
+                .children(self.docs.panel(cx))
                 .into_any_element()
         };
 
@@ -7751,6 +7779,52 @@ mod tests {
             assert_eq!(view.read(cx).file_query, "b.");
         });
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn symbol_focus_is_scoped_to_live_lines_and_escape(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = format!(
+            "{}?source=worktree",
+            service_with_gate(selection_diff, None)
+        );
+        let state_path =
+            std::env::temp_dir().join(format!("diff-symbol-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.docs = hover::Docs::fixture();
+                cx.notify();
+            })
+        });
+        draw_window(cx);
+        let hit = cx.debug_bounds("symbol-hit-0-0-0").unwrap();
+        let pointer = gpui::point(hit.left() + px(3.), hit.center().y);
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        cx.update(|_, cx| view.update(cx, |review, _| assert!(review.docs.clear())));
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        cx.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, Default::default());
+        cx.update(|_, cx| view.update(cx, |review, _| assert!(!review.docs.clear())));
+        cx.simulate_keystrokes("f1");
+        draw_window(cx);
+        assert!(cx.debug_bounds("symbol-docs").is_some());
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        assert!(cx.debug_bounds("symbol-docs").is_none());
+        cx.simulate_keystrokes("down f1");
+        draw_window(cx);
+        assert!(cx.debug_bounds("symbol-docs").is_none(), "deleted line");
+        cx.simulate_keystrokes("down down shift-f1");
+        draw_window(cx);
+        assert!(cx.debug_bounds("symbol-docs").is_some());
+        let _ = std::fs::remove_file(state_path);
     }
 
     #[gpui::test]
