@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { snapshotWorktree } from '../server/git.ts';
-import { launch, openBrowser, worktree } from './launch.ts';
+import { launch, openBrowser, remoteHeaders, worktree } from './launch.ts';
 
 interface Capture { before: string; after: string; label: string }
 interface Review { id: string; payload: string }
@@ -23,7 +23,7 @@ export function connectPi(cwd: string, sessionId: string) {
     const headers: Record<string, string> = { 'content-type': 'application/json', 'x-diff-tool-agent': secret };
     if (process.env.DIFF_TOOL_TOKEN) headers['x-diff-tool-token'] = process.env.DIFF_TOOL_TOKEN;
     const res = await fetch(`${origin}/api/pi/${action}`, {
-      method: 'POST', headers, body: JSON.stringify({ session, ...data }), redirect: 'error',
+      method: 'POST', headers: { ...headers, ...remoteHeaders(origin) }, body: JSON.stringify({ session, ...data }), redirect: 'error',
       signal: AbortSignal.timeout(action === 'capture' ? 30_000 : 5000),
     });
     if (!res.ok) {
@@ -61,7 +61,7 @@ export function connectPi(cwd: string, sessionId: string) {
       if (server.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(server.hostname)) {
         throw new Error('Pi feedback requires a local Diff Tool server');
       }
-      const health = await fetch(`${server.origin}/api/health`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+      const health = await fetch(`${server.origin}/api/health`, { headers: remoteHeaders(server.origin), redirect: 'error', signal: AbortSignal.timeout(5000) });
       const info = await health.json() as { pi?: number; repo?: string };
       if (!info.repo || realpathSync(info.repo) !== tree.repo) throw new Error('Diff Tool is reviewing another worktree');
       if (info.pi !== 1) throw new Error('Restart the older Diff Tool server to enable Pi feedback');

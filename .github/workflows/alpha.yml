@@ -1,0 +1,74 @@
+name: Alpha desktop packages
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*.*.*-alpha.*']
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libasound2-dev \
+            libfontconfig1-dev libfreetype-dev libwayland-dev \
+            libxkbcommon-x11-dev libxcb1-dev libx11-xcb-dev \
+            libxkbcommon-dev libssl-dev libvulkan-dev libegl-dev \
+            libsqlite3-dev libgit2-dev libzstd-dev libdbus-1-dev \
+            libglib2.0-dev libclang-dev libpipewire-0.3-dev
+      - run: npm ci
+      - name: Build native app with pinned Rust
+        working-directory: native
+        run: cargo build --release --locked
+      - run: npm run build:server
+      - run: npm test
+        if: runner.os != 'Windows'
+      - run: node --test scripts/ensure-cargo.test.mjs bin/remote.test.ts
+        if: runner.os == 'Windows'
+      - run: npm run package:alpha
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: desktop-${{ matrix.os }}
+          path: release/*
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          path: release
+          merge-multiple: true
+      - name: Publish pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$'
+          [[ "$GITHUB_REF_NAME" =~ $pattern ]] || exit 1
+          for target in darwin-arm64 linux-x64 win32-x64; do
+            test -f "release/diff-tool-$target.tar.gz"
+            test -f "release/diff-tool-$target.tar.gz.sha256"
+          done
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --prerelease --generate-notes

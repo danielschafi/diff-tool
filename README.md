@@ -1,18 +1,26 @@
-# Diff Tool
+# Diff Tool · Alpha
 
 Review Git changes in the native desktop app. Select a line, ask a question, or request a change. Your coding agent receives the feedback and answers under that line.
 
-Requires Node.js 24, Git, and Rust via [rustup](https://rustup.rs/). Works with Pi, OpenAI Codex, Google Antigravity, and any other MCP agent.
+## Install or update the alpha
 
-## Install
+These commands need a [published alpha](https://github.com/danielschafi/diff-tool/releases) and access to this private repository. Until the first release, [build from source](#build-from-source).
 
-From the Diff Tool checkout, install with one command:
+Install [GitHub CLI](https://cli.github.com/). Run `gh auth login` once. The installer downloads the latest alpha and checks its SHA-256 checksum. It includes Node.js and the native app. You don't need Cargo or a checkout.
+
+**macOS (Apple silicon) or Linux (x64, Ubuntu 24.04 with Wayland):**
 
 ```sh
-npm run install:local
+gh api -H 'Accept: application/vnd.github.raw+json' repos/danielschafi/diff-tool/contents/scripts/install.sh | sh
 ```
 
-This installs dependencies, builds the native release binary and TypeScript server/CLI, bundles the binary into `dist/native/`, and links `diff-tool` onto your `PATH`.
+**Windows x64 (PowerShell):**
+
+```powershell
+gh api -H 'Accept: application/vnd.github.raw+json' repos/danielschafi/diff-tool/contents/scripts/install.ps1 | Out-String | Invoke-Expression
+```
+
+The alpha is unsigned. Close Diff Tool before updating. If your shell cannot find `diff-tool`, follow the installer's PATH instructions.
 
 Launch a review from any Git repository:
 
@@ -24,11 +32,45 @@ Use `diff-tool all` for all worktree changes, `branch` for the branch, or `main`
 
 The launcher finds the bundled native binary automatically. Set `DIFF_TOOL_NATIVE_BIN` to an absolute path only if you want to override which binary opens.
 
-See [native/README.md](native/README.md) for macOS and Windows build prerequisites and development checks.
+## Review over SSH
+
+Use a trusted Linux or macOS host with Git, `tar`, and SSH key login. Check `ssh dev` first. Replace `dev` with your SSH alias or `user@host`.
+
+**From your desktop**, give Diff Tool the remote repository path:
+
+```sh
+diff-tool ssh dev projects/my-app
+```
+
+Paths start in the remote home directory. Absolute paths work too. Append `branch`, `last`, or a Git ref to change the comparison.
+
+**From a remote shell or agent**, start the watcher on your desktop:
+
+```sh
+diff-tool setup ssh dev
+```
+
+Run `~/.local/bin/diff-tool` inside the remote repository. For Codex, run `~/.local/bin/diff-tool setup codex` on the host. For Pi, run `pi install ~/.local/share/diff-tool/node_modules/diff-tool` on the host, then `/reload` and `/diff-tool` in Pi.
+
+Keep the desktop terminal open during reviews. Press Ctrl+C to disconnect. Use `diff-tool watch dev` to reconnect. Repeat `diff-tool setup ssh dev` after upgrading.
+
+`diff-tool ssh` and `diff-tool setup ssh` install the server under `~/.local/share/diff-tool` on first use. Only one desktop can watch a remote account at a time. The host needs npm registry access. Setup asks before downloading missing Node.js 24 and npm. That download requires `curl` and `sha256sum` or `shasum`. The host needs neither Rust nor a display.
+
+Managed SSH servers require a private credential for every request. Diff Tool passes it to the desktop through SSH. The printed remote link alone cannot open the review. Stop any older, unauthenticated servers before using a shared host.
+
+## Build from source
+
+Install Git and Node.js 24+ with npm. See [native/README.md](native/README.md) for compiler prerequisites. From the checkout, run:
+
+```sh
+npm run install:local
+```
+
+The installer asks before downloading Rust through rustup if Cargo is missing. Noninteractive sessions print manual steps instead. The build links `diff-tool` onto your PATH.
 
 ## Antigravity
 
-After `npm run install:local`:
+After installation:
 
 ```sh
 diff-tool setup antigravity
@@ -38,7 +80,7 @@ This writes the MCP server into `~/.gemini/config/mcp_config.json` and installs 
 
 ## Codex
 
-After `npm run install:local`:
+After installation:
 
 ```sh
 diff-tool setup codex
@@ -48,13 +90,11 @@ This registers Diff Tool with the Codex CLI. Start a new Codex session in a Git 
 
 ## Pi
 
-From the Diff Tool checkout:
+For the alpha, run `pi install ~/.local/opt/diff-tool` on macOS or Linux. On Windows, run `pi install "$env:LOCALAPPDATA\DiffTool\app"` in PowerShell.
 
-```sh
-npm run install:pi
-```
+For a source installation, run `npm run install:pi` in the checkout. Keep the checkout in place.
 
-Run `/reload` once in an open Pi session. Keep the checkout in place.
+Run `/reload` once in an open Pi session.
 
 1. Ask Pi to make a change in a Git repository.
 2. Type `/diff-tool`. Pi prints a private link and opens the native app.

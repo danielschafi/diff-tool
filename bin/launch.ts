@@ -1,5 +1,7 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
 import { execFileSync, fork, spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, renameSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -20,6 +22,31 @@ export function worktree(cwd = process.cwd()) {
 
 type Worktree = ReturnType<typeof worktree>;
 
+const credentials = new Map<string, string>();
+
+export function remoteHeaders(origin: string): Record<string, string> {
+  const token = credentials.get(origin);
+  return token ? { 'x-diff-tool-token': token } : {};
+}
+
+// Only attach the managed credential on the private handoff, not to agent transcripts.
+export function desktopLink(url: URL) {
+  const link = new URL(url.href);
+  const token = credentials.get(url.origin);
+  if (token) link.searchParams.set('token', token);
+  return link;
+}
+
+function remoteSession(repo: string) {
+  const base = join(homedir(), '.local/share/diff-tool');
+  if (process.platform === 'win32' || !(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY ||
+      process.env.DIFF_TOOL_SSH_DIRECT || existsSync(join(base, 'review.sock')) || root.startsWith(join(base, 'node_modules') + '/'))) return;
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const stat = lstatSync(base);
+  if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('Expected a private Diff Tool directory');
+  return join(base, createHash('sha256').update(repo).digest('hex') + '.session');
+}
+
 function registeredPort(state: string) {
   try {
     const port = Number(readFileSync(join(state, 'port'), 'utf8'));
@@ -28,6 +55,19 @@ function registeredPort(state: string) {
 }
 
 export async function runningServer({ repo, state }: Worktree) {
+  const session = remoteSession(repo);
+  if (session) {
+    if (!existsSync(session)) return;
+    const { port, token } = JSON.parse(readFileSync(session, 'utf8'));
+    if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[a-f0-9]{64}$/.test(token)) return;
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      const res = await fetch(`${origin}/api/health`, { headers: { 'x-diff-tool-token': token }, signal: AbortSignal.timeout(1000), redirect: 'error' });
+      if (!res.ok || (await res.json() as { repo?: string }).repo !== repo) return;
+      credentials.set(origin, token);
+      return origin;
+    } catch { return; }
+  }
   for (const port of new Set([registeredPort(state), 3000])) {
     if (!port) continue;
     const origin = `http://127.0.0.1:${port}`;
@@ -40,13 +80,13 @@ export async function runningServer({ repo, state }: Worktree) {
   }
 }
 
-function start(repo: string): Promise<number> {
+function start(repo: string, token?: string): Promise<number> {
   return new Promise((resolvePort, reject) => {
     const compiled = existsSync(join(root, 'server/index.js'));
     const child = fork(join(root, compiled ? 'server/index.js' : 'server/index.ts'), [], {
       cwd: root, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       execArgv: compiled ? [] : ['--import', 'tsx'],
-      env: { ...process.env, DIFF_TOOL_REPO: repo, HOST: '127.0.0.1', PORT: '0', DIFF_TOOL_MANAGED: '1' },
+      env: { ...process.env, ...(token && { DIFF_TOOL_REMOTE_TOKEN: token }), DIFF_TOOL_REPO: repo, HOST: '127.0.0.1', PORT: '0', DIFF_TOOL_MANAGED: '1' },
     });
     let errors = '';
     child.stderr?.on('data', chunk => { errors = (errors + chunk).slice(-2000); });
@@ -95,8 +135,8 @@ export function resolveNativeBin(): string | null {
 
 export function openBrowser(url: URL) {
   if (process.env.DIFF_TOOL_NO_OPEN === '1') return;
-  if (process.platform === 'linux' && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY || existsSync(join(process.env.HOME || '/', '.local/share/diff-tool/review.sock')))) {
-    notifyDesktop(url);
+  if (process.platform !== 'win32' && (process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY || existsSync(join(process.env.HOME || '/', '.local/share/diff-tool/review.sock')))) {
+    notifyDesktop(desktopLink(url));
     return;
   }
   if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Expected an HTTP browser URL');
@@ -139,9 +179,17 @@ export async function launch(tree: Worktree): Promise<string> {
   try {
     const existing = await runningServer(tree);
     if (existing) return existing;
-    const port = await start(tree.repo);
-    writeFileSync(join(tree.state, 'port'), String(port));
-    return `http://127.0.0.1:${port}`;
+    const session = remoteSession(tree.repo);
+    const token = session && randomBytes(32).toString('hex');
+    const port = await start(tree.repo, token);
+    const origin = `http://127.0.0.1:${port}`;
+    if (session && token) {
+      const temp = `${session}.${process.pid}`;
+      writeFileSync(temp, JSON.stringify({ port, token }), { mode: 0o600, flag: 'wx' });
+      renameSync(temp, session);
+      credentials.set(origin, token);
+    } else writeFileSync(join(tree.state, 'port'), String(port));
+    return origin;
   } finally {
     rmSync(lock, { force: true });
   }

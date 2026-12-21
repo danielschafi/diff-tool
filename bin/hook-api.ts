@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs';
-import { launch, openBrowser, worktree } from './launch.ts';
+import { launch, openBrowser, remoteHeaders, worktree } from './launch.ts';
 import type { Turn } from '../shared/types.ts';
 
 export type Json = Record<string, unknown>;
@@ -34,17 +34,18 @@ export function browserReviewUrl(turnId: string): string {
 /** Hand the review link to the user without claiming the CLI's stdout. */
 export function shareReview(url: string, noOpen = false): void {
   const overSsh = Boolean(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY);
-  if (overSsh) process.stderr.write(`Forward server port ${endpoint().port || '80'} over SSH to open this link locally.\n`);
+  if (overSsh && noOpen && !process.env.DIFF_TOOL_SSH_DIRECT) process.stderr.write(`Forward server port ${endpoint().port || '80'} over SSH to open this link locally.\n`);
   if (!noOpen) openBrowser(new URL(url));
 }
 
 export async function api(path: string, method = 'GET', body?: Json): Promise<Json> {
   const url = new URL(path, endpoint());
   const response = await fetch(url, {
-    method,
+    method, redirect: 'error',
     headers: {
       ...(body ? { 'content-type': 'application/json' } : {}),
       ...(process.env.DIFF_TOOL_TOKEN ? { 'x-diff-tool-token': process.env.DIFF_TOOL_TOKEN } : {}),
+      ...remoteHeaders(url.origin),
     },
     body: body ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(path.startsWith('/api/turns/') ? 60_000 : 10_000),

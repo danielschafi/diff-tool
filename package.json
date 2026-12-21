@@ -27,12 +27,13 @@
     "build:server": "tsc --noEmit -p tsconfig.server.json && node scripts/build-release.mjs",
     "build:native": "cargo build --manifest-path native/Cargo.toml --release --locked",
     "build": "npm run build:native && tsc --noEmit -p tsconfig.server.json && node scripts/build-release.mjs --require-native",
+    "package:alpha": "node scripts/package-alpha.mjs",
     "prepack": "npm run build",
-    "install:local": "npm ci && npm run build && npm link",
-    "install:pi": "npm run build && pi install .",
+    "install:local": "npm ci && node scripts/ensure-cargo.mjs && npm link",
+    "install:pi": "npm ci && node scripts/ensure-cargo.mjs && pi install .",
     "start": "tsx server/index.ts",
     "hook": "node bin/diff-tool.ts",
-    "test": "tsx --test scripts/gpui/*.test.mjs server/*.test.ts bin/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
+    "test": "tsx --test scripts/*.test.mjs scripts/gpui/*.test.mjs server/*.test.ts bin/*.test.ts integrations/herdr/*.test.ts integrations/pi/*.test.mjs"
   },
   "dependencies": {
     "fastify": "^5.6.0"

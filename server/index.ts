@@ -59,11 +59,16 @@ function parseExpectations(
 }
 
 export async function createApp(repo: string, store: Store) {
+const remoteToken = process.env.DIFF_TOOL_REMOTE_TOKEN;
+delete process.env.DIFF_TOOL_REMOTE_TOKEN;
 const app = Fastify({ logger: process.env.DIFF_TOOL_LOG === '1', bodyLimit: 2 * 1024 * 1024 });
 
 app.addHook('onRequest', async (request, reply) => {
+  if (remoteToken && request.headers['x-diff-tool-token'] !== remoteToken) {
+    return reply.code(403).send({ error: 'Invalid remote review credential' });
+  }
   if (request.method === 'GET' || request.method === 'HEAD' || request.method === 'OPTIONS') return;
-  const token = process.env.DIFF_TOOL_TOKEN;
+  const token = remoteToken || process.env.DIFF_TOOL_TOKEN;
   if (token && request.headers['x-diff-tool-token'] !== token) {
     return reply.code(403).send({ error: 'Invalid Diff Tool token' });
   }

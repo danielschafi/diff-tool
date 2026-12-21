@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { openBrowser, runningServer, worktree } from './launch.ts';
+import { desktopLink, openBrowser, runningServer, worktree } from './launch.ts';
 import { api, friendlyError, openReviewUrl, readyTurn, respondNote, shareReview, startTurn } from './hook-api.ts';
 import { listenForReviews, watchHost } from './remote.ts';
 
@@ -11,7 +11,9 @@ const help = `Diff Tool agent hook
 
 Usage:
   diff-tool [open] [all | branch | last | REF] [--no-open]
-  diff-tool watch SSH_ALIAS
+  diff-tool ssh SSH_ALIAS REPO [all | branch | last | REF]
+  diff-tool setup ssh SSH_ALIAS    Install the remote server and start watching
+  diff-tool watch SSH_ALIAS        Reconnect to a configured host
   diff-tool health
   diff-tool turn start [--session ID] [--label TEXT]
   diff-tool turn ready TURN_ID
@@ -70,7 +72,8 @@ async function inputText(options: Map<string, string>): Promise<string> {
 }
 
 function announceReview(url: string, noOpen = false): void {
-  process.stdout.write(`${url}\n`);
+  const link = process.env.DIFF_TOOL_SSH_DIRECT === '1' ? desktopLink(new URL(url)).href : url;
+  process.stdout.write(`${link}\n`);
   shareReview(url, noOpen);
 }
 
@@ -89,6 +92,12 @@ async function main(args: string[]): Promise<void> {
     return;
   }
   const command = args[0];
+  if (command === 'ssh') {
+    if (!args[2] || args.length > 4 || args[3]?.startsWith('-')) throw new Error('Usage: diff-tool ssh SSH_ALIAS REPO [MODE]');
+    const { setupSsh, remoteReview } = await import('./ssh-setup.ts');
+    await setupSsh(args[1], true);
+    return watchHost(args[1], openBrowser, remoteReview(args[1], args[2], args[3]));
+  }
   if (command === 'watch') return watchHost(args[1] || '', openBrowser);
   if (command === 'listen') return listenForReviews();
   if (command === 'mcp') {
@@ -96,6 +105,12 @@ async function main(args: string[]): Promise<void> {
     return runMcpServer();
   }
   if (command === 'setup') {
+    if (args[1] === 'ssh') {
+      if (args.length !== 3) throw new Error('Usage: diff-tool setup ssh SSH_ALIAS');
+      const { setupSsh } = await import('./ssh-setup.ts');
+      await setupSsh(args[2]);
+      return watchHost(args[2], openBrowser);
+    }
     const { printSetup } = await import('./setup.ts');
     return printSetup(args[1], fileURLToPath(import.meta.url));
   }

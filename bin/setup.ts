@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 type Json = Record<string, unknown>;
 type Out = (text: string) => void;
 
+const node = process.execPath;
 const antigravityConfig = join('.gemini', 'config', 'mcp_config.json');
 const antigravitySkill = join('.gemini', 'config', 'skills', 'diff-tool', 'SKILL.md');
 const antigravitySkillContent = `---
@@ -19,7 +20,7 @@ Pass any user argument as \`mode\` (\`all\`, \`branch\`, \`last\`, or a Git ref)
 
 function antigravityEntry(script: string): Json {
   return {
-    command: 'node',
+    command: node,
     args: [script, 'mcp'],
     tools: {
       diff_tool_start: { eager: true },
@@ -48,10 +49,10 @@ function runCli(command: string, args: string[]): Promise<string> {
 
 async function setupCodex(script: string, out: Out): Promise<void> {
   try {
-    const output = await runCli('codex', ['mcp', 'add', 'diff-tool', '--', 'node', script, 'mcp']);
+    const output = await runCli('codex', ['mcp', 'add', 'diff-tool', '--', node, script, 'mcp']);
     out(`Configured Diff Tool for OpenAI Codex.
 
-Server: node ${JSON.stringify(script)} mcp
+Server: ${JSON.stringify(node)} ${JSON.stringify(script)} mcp
 ${output.trim() ? `codex: ${output.trim()}\n` : ''}
 Start a new Codex session in a Git repository and ask for a change. Codex captures the turn and posts the review link when the work is ready. Review in the browser, copy the feedback into the Codex chat, and Codex answers each item by ID.
 
@@ -66,13 +67,13 @@ Check the registration any time with: codex mcp list`);
 
 Add the server by hand once Codex is installed:
 
-codex mcp add diff-tool -- node ${JSON.stringify(script)} mcp
+codex mcp add diff-tool -- ${JSON.stringify(node)} ${JSON.stringify(script)} mcp
 
 Or add this block to ~/.codex/config.toml:
 
 [mcp_servers.diff-tool]
-command = "node"
-args = ["${script}", "mcp"]
+command = ${JSON.stringify(node)}
+args = [${JSON.stringify(script)}, "mcp"]
 
 Then start a Codex session in a Git repository. Codex captures each turn and posts the review link when the work is ready.`);
   }
@@ -120,7 +121,7 @@ async function setupAntigravity(script: string, out: Out): Promise<void> {
 
 Config: ${file}${replaced ? ' (replaced the existing diff-tool entry)' : ''}
 Skill: ${skillFile}
-Server: node ${JSON.stringify(script)} mcp
+Server: ${JSON.stringify(node)} ${JSON.stringify(script)} mcp
 
 Next:
 1. Restart Antigravity, or run /mcp in the Antigravity CLI to reconnect.
@@ -138,8 +139,8 @@ export async function printSetup(target: string | undefined, entry: string): Pro
   if (target === 'mcp') {
     out(`Diff Tool MCP server
 
-Command: node ${JSON.stringify(script)} mcp
-Transport: stdio. Requires Node.js 24.
+Command: ${JSON.stringify(node)} ${JSON.stringify(script)} mcp
+Transport: stdio.
 
 The server exposes diff_tool_start, diff_tool_ready, diff_tool_answer, diff_tool_reply and diff_tool_open. Run it from a Git worktree, or set your client's cwd option to one. The first tool call finds a review server for that worktree, or starts one.
 
@@ -155,7 +156,7 @@ Each command configures the agent in one step:
   diff-tool setup antigravity   writes ~/.gemini/config/mcp_config.json
   diff-tool setup mcp           prints the server command for any other MCP client
 
-MCP server command: node ${JSON.stringify(script)} mcp
+MCP server command: ${JSON.stringify(node)} ${JSON.stringify(script)} mcp
 
 After setup, the agent captures each coding turn with diff_tool_start and posts a review link with diff_tool_ready. Review in the browser, copy the feedback into the agent chat, and the agent answers each item by ID.
 For Pi, keep using /diff-tool; the Pi extension receives the feedback directly.`);

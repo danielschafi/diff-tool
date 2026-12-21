@@ -12,7 +12,7 @@ Before the first `/diff-tool`, the extension remembers only the last task that c
 
 To use the shell command without Pi, run `npm ci`, `npm run build`, then `npm link` in this checkout. If you already built the Pi package, only run `npm link`.
 
-From the repository you want to review, run `diff-tool` in a shell or `!diff-tool` in Pi. The command prints the review URL and opens your default browser. Use `diff-tool --no-open` for the URL alone. Over SSH, the command prints the link without launching a remote browser.
+From the repository you want to review, run `diff-tool` in a shell or `!diff-tool` in Pi. The command prints the review URL and opens the native app. Use `diff-tool --no-open` for the URL alone. See [Review over SSH](README.md#review-over-ssh) for automatic forwarding.
 
 | Command | Review |
 | --- | --- |
@@ -44,7 +44,7 @@ The default server binds to `127.0.0.1`. To review a repository over SSH, start 
 ssh -L 3000:127.0.0.1:3000 user@host
 ```
 
-Open `http://127.0.0.1:3000` on the laptop. If the local port differs, set `DIFF_TOOL_BROWSER_URL` to the forwarded URL for the agent hook's review link.
+Paste the forwarded review URL into the desktop app. If the local port differs, set `DIFF_TOOL_BROWSER_URL` to the forwarded URL for the agent hook's review link.
 
 ## Manual agent hook without MCP
 
@@ -89,7 +89,19 @@ For worktree, commit, and branch comparisons, open either ref field to choose a 
 
 Pull requests and opening files in an editor are deferred. The current build also leaves isolated reviewer agents, question follow-ups, syntax highlighting, and lazy loading of very large diffs for later.
 
-## Build a release
+## Publish a GitHub alpha
+
+1. Merge the installer scripts into `main`. The GitHub CLI reads them from the default branch.
+2. Run **Alpha desktop packages** manually in GitHub Actions. This builds artifacts without publishing them.
+3. Test each artifact on its target desktop. Check local reviews, SSH reviews, and agent feedback.
+4. Tag the tested commit with `git tag v0.1.0-alpha.1`. Choose a new number for each release.
+5. Push that tag with `git push origin v0.1.0-alpha.1`.
+
+The tag workflow publishes a GitHub prerelease only after all three platform builds succeed. Installers select the newest published alpha. They check the archive against its release checksum. This detects corruption, not a compromised release account.
+
+To test packaging locally, run `npm run build` and `npm run package:alpha` with an official standalone Node.js 24 binary. Homebrew Node can depend on libraries outside the archive.
+
+## Build an npm package
 
 ```sh
 npm ci
@@ -97,6 +109,6 @@ npm test
 npm pack
 ```
 
-`npm pack` builds the browser, server, CLI and Pi extension into one archive. To test without publishing, install the archive with `npm install -g ./diff-tool-0.1.0.tgz`. Then run `pi install` with the absolute path of the installed package directory. After publication, users can install the extension directly with `pi install npm:<published-package-name>`.
+`npm pack` builds the desktop app, server, CLI and Pi extension into one archive. To test without publishing, install the archive with `npm install -g ./diff-tool-0.1.0.tgz`. Then run `pi install` with the absolute path of the installed package directory. After publication, users can install the extension directly with `pi install npm:<published-package-name>`.
 
 The Herdr connector tests use a mock `hc`. With Herdr Core running, you can make sure that the live connection works by opening `/api/sessions`. A response with `"available": true` and no sessions means that no terminal matches the worktree.

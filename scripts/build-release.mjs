@@ -10,6 +10,7 @@ const requireNative = process.argv.includes('--require-native');
 await rm('dist', { recursive: true, force: true });
 execFileSync(process.execPath, [require.resolve('typescript/bin/tsc'), '-p', 'tsconfig.release.json'], { stdio: 'inherit' });
 await chmod('dist/bin/diff-tool.js', 0o755);
+await cp('package-lock.json', 'dist/ssh-lock.json');
 
 const exe = process.platform === 'win32' ? 'diff-tool-native.exe' : 'diff-tool-native';
 const nativeSource = join('native', 'target', 'release', exe);

@@ -2,6 +2,7 @@ node_modules/
 .npm-cache/
 client/dist/
 dist/
+/release/
 .pi/
 *.sqlite
 *.sqlite-*

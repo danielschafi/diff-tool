@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/diff-tool.ts', import.meta.url));
 
-test('setup codex registers the server through the codex CLI', async t => {
+test('setup codex registers the server through the codex CLI', { skip: process.platform === 'win32' }, async t => {
   const temp = await mkdtemp(join(tmpdir(), 'diff tool setup codex '));
   t.after(async () => { await rm(temp, { recursive: true, force: true, maxRetries: 10 }); });
   const bin = join(temp, 'bin');
@@ -26,7 +26,7 @@ test('setup codex registers the server through the codex CLI', async t => {
   });
   assert.match(stdout, /Configured Diff Tool for OpenAI Codex/);
   assert.equal(await readFile(record, 'utf8'), [
-    'mcp', 'add', 'diff-tool', '--', 'node', realpathSync(cli), 'mcp', '',
+    'mcp', 'add', 'diff-tool', '--', process.execPath, realpathSync(cli), 'mcp', '',
   ].join('\n'));
 });
 
@@ -49,7 +49,7 @@ test('setup antigravity merges the server into mcp_config.json', async t => {
   const file = join(configDir, 'mcp_config.json');
   await mkdir(configDir, { recursive: true });
   await writeFile(file, `${JSON.stringify({ mcpServers: { other: { command: 'x', args: [] } } })}\n`);
-  const env = { ...process.env, HOME: temp };
+  const env = { ...process.env, HOME: temp, USERPROFILE: temp };
 
   const first = await run(process.execPath, [cli, 'setup', 'antigravity'], { env });
   assert.match(first.stdout, /Configured Diff Tool for Google Antigravity/);
@@ -63,7 +63,7 @@ test('setup antigravity merges the server into mcp_config.json', async t => {
   };
   assert.deepEqual(config.mcpServers.other, { command: 'x', args: [] });
   const entry = config.mcpServers['diff-tool'];
-  assert.equal(entry.command, 'node');
+  assert.equal(entry.command, process.execPath);
   assert.deepEqual(entry.args, [realpathSync(cli), 'mcp']);
   assert.deepEqual(Object.keys(entry.tools ?? {}).sort(), [
     'diff_tool_answer', 'diff_tool_open', 'diff_tool_ready', 'diff_tool_reply', 'diff_tool_start',
@@ -82,7 +82,7 @@ test('setup antigravity leaves an unparseable config untouched', async t => {
   await mkdir(configDir, { recursive: true });
   await writeFile(file, '{oops\n');
   const { stdout } = await run(process.execPath, [cli, 'setup', 'antigravity'], {
-    env: { ...process.env, HOME: temp },
+    env: { ...process.env, HOME: temp, USERPROFILE: temp },
   });
   assert.match(stdout, /not valid JSON/);
   assert.equal(await readFile(file, 'utf8'), '{oops\n');
