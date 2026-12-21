@@ -7,7 +7,7 @@ import { assertHost, remotePath } from './remote.ts';
 function ssh(host: string, script: string, input?: Buffer) {
   try {
     return execFileSync('ssh', ['-T', '-o', 'BatchMode=yes', host, `sh -c '${script.replaceAll("'", "'\\''")}'`], {
-      input, stdio: ['pipe', 'pipe', 'inherit'], encoding: 'utf8',
+      input, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'], encoding: 'utf8',
     }).trim();
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Install the OpenSSH client first.');
@@ -104,7 +104,7 @@ export async function setupSsh(host: string, onlyMissing = false) {
   assertHost(host);
   if (onlyMissing && ssh(host, 'if [ -x "$HOME/.local/share/diff-tool/run" ] && [ -f "$HOME/.local/share/diff-tool/node_modules/diff-tool/.authenticated" ]; then echo installed; fi') === 'installed') return;
   const root = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../' : '../../', import.meta.url));
-  const archive = execFileSync('tar', ['-czf', '-', 'package.json', 'dist/ssh-lock.json', 'dist/bin', 'dist/server', 'dist/shared', 'dist/integrations'], { cwd: root, maxBuffer: 8 * 1024 * 1024 });
+  const archive = execFileSync('tar', ['-czf', '-', 'package.json', 'dist/ssh-lock.json', 'dist/bin', 'dist/server', 'dist/shared', 'dist/integrations'], { cwd: root, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
   console.log(`Checking ${host} over SSH (requires key or agent login)…`);
   const platform = ssh(host, probe);
   if (platform !== 'ready') await installNode(host, platform);

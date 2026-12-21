@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod composer;
 #[path = "delivery/preview.rs"]
 mod delivery;

@@ -12,7 +12,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 export function worktree(cwd = process.cwd()) {
   try {
     const [top, gitDir] = execFileSync('git', ['rev-parse', '--show-toplevel', '--absolute-git-dir'], {
-      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      cwd, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
     }).trimEnd().split(/\r?\n/);
     return { repo: realpathSync(top), state: resolve(gitDir, 'diff-tool') };
   } catch {
@@ -40,11 +40,11 @@ export function desktopLink(url: URL) {
 function remoteSession(repo: string) {
   const base = join(homedir(), '.local/share/diff-tool');
   if (process.platform === 'win32' || !(process.env.SSH_CONNECTION || process.env.SSH_CLIENT || process.env.SSH_TTY ||
-      process.env.DIFF_TOOL_SSH_DIRECT || existsSync(join(base, 'review.sock')) || root.startsWith(join(base, 'node_modules') + '/'))) return;
+      process.env.DIFF_TOOL_SSH_DIRECT || existsSync(join(base, 'review.sock')) || root.startsWith(`${join(base, 'node_modules')}/`))) return;
   mkdirSync(base, { recursive: true, mode: 0o700 });
   const stat = lstatSync(base);
   if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) throw new Error('Expected a private Diff Tool directory');
-  return join(base, createHash('sha256').update(repo).digest('hex') + '.session');
+  return join(base, `${createHash('sha256').update(repo).digest('hex')}.session`);
 }
 
 function registeredPort(state: string) {
@@ -84,7 +84,7 @@ function start(repo: string, token?: string): Promise<number> {
   return new Promise((resolvePort, reject) => {
     const compiled = existsSync(join(root, 'server/index.js'));
     const child = fork(join(root, compiled ? 'server/index.js' : 'server/index.ts'), [], {
-      cwd: root, detached: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      cwd: root, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       execArgv: compiled ? [] : ['--import', 'tsx'],
       env: { ...process.env, ...(token && { DIFF_TOOL_REMOTE_TOKEN: token }), DIFF_TOOL_REPO: repo, HOST: '127.0.0.1', PORT: '0', DIFF_TOOL_MANAGED: '1' },
     });

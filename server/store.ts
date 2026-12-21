@@ -78,7 +78,7 @@ function rowTurn(row: Record<string, unknown>): Turn {
 }
 
 export async function openStore(repo: string): Promise<Store> {
-  const { stdout } = await execFileAsync('git', ['rev-parse', '--git-path', 'diff-tool/review.sqlite'], { cwd: repo });
+  const { stdout } = await execFileAsync('git', ['rev-parse', '--git-path', 'diff-tool/review.sqlite'], { cwd: repo, windowsHide: true });
   const path = resolve(repo, stdout.trim());
   await mkdir(dirname(path), { recursive: true });
   const db = new DatabaseSync(path);
@@ -263,10 +263,9 @@ export async function openStore(repo: string): Promise<Store> {
     finishDispatch(id, status, error) {
       const dispatch = api.getDispatch(id);
       if (!dispatch) return null;
-      const allowed = dispatch.status === 'queued' ? status === 'cancelled' :
-        dispatch.status === 'sending' ? status !== 'cancelled' : false;
-      if (!allowed) return null;
-      const noteStatus = status === 'sent' ? 'sent' : status === 'failed' ? 'error' : status === 'cancelled' ? 'draft' : 'queued';
+      const requiredStatus = status === 'cancelled' ? 'queued' : 'sending';
+      if (dispatch.status !== requiredStatus) return null;
+      const noteStatus = { sent: 'sent', failed: 'error', cancelled: 'draft', queued: 'queued' }[status];
       const now = new Date().toISOString();
       db.exec('BEGIN IMMEDIATE');
       try {

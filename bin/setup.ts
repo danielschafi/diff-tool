@@ -35,7 +35,7 @@ function antigravityEntry(script: string): Json {
 /** Run one client CLI and fail with its combined output when it exits nonzero. */
 function runCli(command: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child: ChildProcess = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child: ChildProcess = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
     child.stdout?.on('data', chunk => { output += chunk; });
     child.stderr?.on('data', chunk => { output += chunk; });

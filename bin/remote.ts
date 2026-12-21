@@ -75,7 +75,7 @@ async function forward(host: string, url: URL, tunnels: Map<string, Tunnel>, sig
   if (!tunnel) {
     const port = await localPort();
     signal.throwIfAborted();
-    const child = spawn('ssh', [...options, '-N', '-o', 'ExitOnForwardFailure=yes', '-L', `127.0.0.1:${port}:127.0.0.1:${remote}`, host], { stdio: ['ignore', 'ignore', 'inherit'] });
+    const child = spawn('ssh', [...options, '-N', '-o', 'ExitOnForwardFailure=yes', '-L', `127.0.0.1:${port}:127.0.0.1:${remote}`, host], { windowsHide: true, stdio: ['ignore', 'ignore', 'inherit'] });
     tunnel = { process: child, port };
     tunnels.set(remote, tunnel);
     child.once('error', error => console.error(error.message));
@@ -125,7 +125,7 @@ export async function watchHost(host: string, open: (url: URL) => void, direct?:
     let reconnecting = false;
     while (!signal.aborted) {
       let connected = false;
-      const child = spawn('ssh', [...options, host, `sh -c '${remotePath}; exec node ~/.local/share/diff-tool/node_modules/diff-tool/dist/bin/diff-tool.js listen'`], { stdio: ['pipe', 'pipe', 'inherit'] });
+      const child = spawn('ssh', [...options, host, `sh -c '${remotePath}; exec node ~/.local/share/diff-tool/node_modules/diff-tool/dist/bin/diff-tool.js listen'`], { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
       watcher = child;
       child.on('error', error => { console.error(error.message); process.exitCode = 1; stop(); });
       for await (const line of createInterface({ input: child.stdout })) {

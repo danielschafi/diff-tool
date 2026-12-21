@@ -141,7 +141,7 @@ export class HerdrClient {
 
   private ensureProcess(): ChildProcessWithoutNullStreams {
     if (this.process) return this.process;
-    const child = spawn(this.command, this.args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(this.command, this.args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     this.process = child;
     this.stdoutBuffer = '';
     this.stderrTail = '';

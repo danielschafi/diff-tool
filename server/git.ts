@@ -12,6 +12,7 @@ const MAX_BUFFER = 128 * 1024 * 1024;
 async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
   const { stdout } = await execFileAsync('git', args, {
     cwd,
+    windowsHide: true,
     env: env ? { ...process.env, ...env } : process.env,
     maxBuffer: MAX_BUFFER,
     encoding: 'utf8',
