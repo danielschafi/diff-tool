@@ -6,6 +6,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { pathToFileURL } from 'node:url';
 
 const GUIDANCE = `Rust was not installed. Install it manually, make sure cargo is on PATH, then re-run the command:
   https://rustup.rs              official rustup installer (macOS, Linux, Windows)
@@ -168,4 +169,7 @@ export async function main({ env = process.env, stdin = process.stdin, stdout = 
   return result.status ?? 1;
 }
 
-if (import.meta.main) process.exitCode = await main();
+// Early Node 24 releases do not expose import.meta.main.
+if (import.meta.main ?? (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url)) {
+  process.exitCode = await main();
+}
