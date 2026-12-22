@@ -1343,10 +1343,12 @@ dependencies = [
 name = "diff-tool-native"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gpui",
  "gpui-kit",
  "gpui_platform",
  "gpui_platform_apple",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

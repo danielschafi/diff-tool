@@ -88,9 +88,18 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
         ("view-unified", "Unified", !review.split),
         ("view-split", "Split", review.split),
         ("view-wrap", "Wrap long lines", review.store.wrap),
+        (
+            "view-context",
+            "Show 20 context lines",
+            review
+                .connection
+                .as_ref()
+                .is_some_and(|conn| conn.expanded_context),
+        ),
         ("view-continuous", "Continuous", !review.single_file),
         ("view-single", "Single file", review.single_file),
         ("theme-toggle", "Dark mode", cx.theme().mode.is_dark()),
+        ("server-setup", "Server setup", review.setup_open),
         ("disconnect", "Change review link", false),
     ] {
         if id == "view-continuous" || id == "theme-toggle" {
@@ -119,6 +128,7 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                     match id {
                         "view-unified" | "view-split" if !active => view.toggle_layout(cx),
                         "view-continuous" | "view-single" if !active => view.toggle_file_mode(cx),
+                        "view-context" => view.toggle_context(cx),
                         "view-wrap" => {
                             view.store.wrap = !view.store.wrap;
                             view.scroll_x = 0.;
@@ -136,6 +146,7 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                             window,
                             cx,
                         ),
+                        "server-setup" => view.setup_open = !active,
                         "disconnect" => view.disconnect(window, cx),
                         _ => {}
                     }

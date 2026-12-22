@@ -225,6 +225,14 @@ function pathFromMarker(marker: string): string {
 function headerPaths(line: string): { oldPath: string; newPath: string } {
   const quoted = /^diff --git ("a\/.*?") ("b\/.*")$/.exec(line);
   if (quoted) return { oldPath: pathFromMarker(quoted[1]), newPath: pathFromMarker(quoted[2]) };
+  // Git does not quote spaces. For a same-path header, find the separator
+  // whose two sides match (the path itself can contain " b/").
+  const paths = line.slice('diff --git a/'.length);
+  for (let i = paths.indexOf(' b/'); i !== -1; i = paths.indexOf(' b/', i + 1)) {
+    if (paths.slice(0, i) === paths.slice(i + 3)) {
+      return { oldPath: paths.slice(0, i), newPath: paths.slice(i + 3) };
+    }
+  }
   const plain = /^diff --git a\/(.*?) b\/(.*)$/.exec(line);
   return { oldPath: plain?.[1] ?? '', newPath: plain?.[2] ?? '' };
 }
@@ -240,7 +248,7 @@ export function parsePatch(patch: string): DiffFile[] {
     if (line.startsWith('diff --git ')) {
       const paths = headerPaths(line);
       file = {
-        id: createHash('sha1').update(`${paths.oldPath}\0${paths.newPath}`).digest('hex').slice(0, 16),
+        id: '',
         ...paths,
         status: 'modified', additions: 0, deletions: 0, hunks: [],
       };
@@ -278,6 +286,9 @@ export function parsePatch(patch: string): DiffFile[] {
       hunk.lines.push(diffLine);
     }
   }
+  for (const file of files) {
+    file.id = createHash('sha1').update(`${file.oldPath}\0${file.newPath}`).digest('hex').slice(0, 16);
+  }
   return files;
 }
 
@@ -301,6 +312,8 @@ async function defaultBranchBase(repo: string, target: string): Promise<{ ref: s
 
 export interface DiffSelection {
   source: DiffSource;
+  context?: 3 | 20;
+  previews?: boolean;
   target?: string;
   base?: string;
   turnId?: string;
@@ -318,12 +331,26 @@ async function gitlinks(repo: string, tree: string) {
   return links;
 }
 
-async function reviewFiles(repo: string, base: string, target: string, live: boolean, prefix = '', oldPrefix = prefix): Promise<DiffFile[]> {
+type PreviewEntry = { repo: string; tree: string; path: string; file: DiffFile; side: 'before' | 'after' };
+type Comparison = {
+  context: 3 | 20;
+  snapshots: string[][];
+  images?: PreviewEntry[];
+};
+
+async function reviewFiles(repo: string, base: string, target: string, live: boolean, comparison: Comparison, prefix = '', oldPrefix = prefix): Promise<DiffFile[]> {
   const [patch, before, after] = await Promise.all([
-    git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--find-renames', '--submodule=short', '--ignore-submodules=none', '--unified=3', base, target, '--']),
+    git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--find-renames', '--submodule=short', '--ignore-submodules=none', `--unified=${comparison.context}`, base, target, '--']),
     gitlinks(repo, base), gitlinks(repo, target),
   ]);
   const files = parsePatch(patch);
+  comparison.snapshots.push([oldPrefix, prefix, base, target]);
+  if (comparison.images) for (const file of files) {
+    if (file.hunks.length || before.has(file.oldPath) || after.has(file.newPath)) continue;
+    for (const [side, tree, path] of [['after', target, file.newPath], ['before', base, file.oldPath]] as const) {
+      if (/\.(png|jpe?g)$/i.test(path)) comparison.images.push({ repo, tree, path, file, side });
+    }
+  }
   const pointers = new Map(files.map(file => [file.newPath, file]));
   const renamed = new Set(files.filter(f => f.status === 'renamed').map(f => f.oldPath));
   const children: DiffFile[] = [];
@@ -348,7 +375,7 @@ async function reviewFiles(repo: string, base: string, target: string, live: boo
       const childLive = live && !!to;
       const childTarget = childLive ? await snapshotWorktree(dir) : to ?? await emptyTree(dir);
       if (!childLive && childBase === childTarget) continue;
-      children.push(...await reviewFiles(dir, childBase, childTarget, childLive, `${modulePath}/`, `${oldPrefix}${oldPath}/`));
+      children.push(...await reviewFiles(dir, childBase, childTarget, childLive, comparison, `${modulePath}/`, `${oldPrefix}${oldPath}/`));
     } catch {
       // A local checkout may lack one of the recorded commits. Keep its pointer diff.
     }
@@ -362,7 +389,36 @@ async function reviewFiles(repo: string, base: string, target: string, live: boo
   return files.concat(children);
 }
 
-export async function getDiff(repo: string, selection: DiffSelection): Promise<DiffResponse> {
+// Read only ordinary blobs from the captured comparison, not the checkout.
+const DIFF_BODY_LIMIT = 32 * 1024 * 1024; // Native client's response cap.
+const PREVIEW_BLOB_LIMIT = 3 * 1024 * 1024;
+const PREVIEW_TOTAL_LIMIT = 6 * 1024 * 1024;
+
+async function imagePreviews(entries: PreviewEntry[], jsonBytesLeft: number) {
+  const previews: NonNullable<DiffResponse['previews']> = {};
+  // Reserve space for the field name, IDs, and JSON punctuation for at most 16 sides.
+  let remaining = Math.min(PREVIEW_TOTAL_LIMIT, 3 * Math.floor((jsonBytesLeft - 2048) / 4));
+  for (const { repo, tree, path, file, side } of entries.slice(0, 16)) {
+    if (remaining <= 0) break;
+    try {
+      const entry = await git(repo, ['--literal-pathspecs', 'ls-tree', '-lz', tree, '--', path]);
+      const match = /^100(?:644|755) blob ([a-f0-9]+) +(\d+)\t/.exec(entry);
+      if (!match || entry.slice(match[0].length) !== `${path}\0` || Number(match[2]) > Math.min(remaining, PREVIEW_BLOB_LIMIT)) continue;
+      const { stdout } = await execFileAsync('git', ['cat-file', 'blob', match[1]], {
+        cwd: repo, windowsHide: true, encoding: 'buffer', maxBuffer: remaining,
+      });
+      if (!stdout.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) && !stdout.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))) continue;
+      remaining -= stdout.length;
+      previews[file.id] ??= {};
+      previews[file.id][side] = stdout.toString('base64');
+    } catch { /* An unavailable preview must not hide the diff. */ }
+  }
+  return previews;
+}
+
+export function getDiff(repo: string, selection: DiffSelection): Promise<DiffResponse>;
+export function getDiff(repo: string, selection: DiffSelection, knownRevision: string): Promise<DiffResponse | null>;
+export async function getDiff(repo: string, selection: DiffSelection, knownRevision?: string): Promise<DiffResponse | null> {
   const source = selection.source;
   let base: string;
   let target: string;
@@ -397,10 +453,12 @@ export async function getDiff(repo: string, selection: DiffSelection): Promise<D
     idParts = [repo, source, base, target];
   } else throw new Error('Unsupported diff source');
 
-  const files = await reviewFiles(repo, base, target, source === 'worktree');
-  return {
+  const comparison: Comparison = { context: selection.context ?? 3, snapshots: [], images: selection.previews ? [] : undefined };
+  const files = await reviewFiles(repo, base, target, source === 'worktree', comparison);
+  const diff: DiffResponse = {
     id: stableId(idParts),
-    revision: createHash('sha256').update(JSON.stringify(files)).digest('hex'),
+    // Snapshot identity must not depend on display context or preview availability.
+    revision: createHash('sha256').update(JSON.stringify(comparison.snapshots)).digest('hex'),
     source, label, base, target, files,
     summary: {
       files: files.length,
@@ -408,4 +466,10 @@ export async function getDiff(repo: string, selection: DiffSelection): Promise<D
       deletions: files.reduce((n, f) => n + f.deletions, 0),
     },
   };
+  if (knownRevision === diff.revision) return null;
+  if (comparison.images?.length) {
+    const previews = await imagePreviews(comparison.images, DIFF_BODY_LIMIT - Buffer.byteLength(JSON.stringify(diff)));
+    if (Object.keys(previews).length) diff.previews = previews;
+  }
+  return diff;
 }

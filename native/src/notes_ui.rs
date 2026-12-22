@@ -417,6 +417,7 @@ mod tests {
 
     fn sample_diff() -> DiffResponse {
         DiffResponse {
+            previews: Default::default(),
             id: "diff-1".into(),
             revision: "rev-1".into(),
             source: crate::wire::DiffSource::Worktree,

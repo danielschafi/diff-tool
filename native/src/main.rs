@@ -7,8 +7,9 @@ mod hover;
 mod keys;
 mod menus;
 mod probe;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod screenshots;
+mod setup;
 mod stream;
 
 use composer::{Composer, ComposerEvent, Mode as ComposerMode};
@@ -63,6 +64,29 @@ use stream::Stream;
 
 use keys::DIFF_CONTEXT;
 
+// Match a typical unwrapped code row; GPUI replaces each hint as it lays out that row.
+fn code_list(count: usize) -> ListState {
+    ListState::new(count, ListAlignment::Top, px(240.))
+        .with_uniform_item_height(paint::line_height())
+}
+
+fn keep_scrollbar_height_hints(list: &ListState) -> impl IntoElement + use<> {
+    let list = list.clone();
+    let previous_width = list.viewport_bounds().size.width;
+    // GPUI clears all hints in list prepaint on the first layout and on width changes.
+    // Restore them after the list lays out, before the scrollbar reads its range.
+    gpui::canvas(
+        move |_, _, _| {
+            if list.viewport_bounds().size.width != previous_width {
+                list.with_uniform_item_height(paint::line_height());
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size(px(0.))
+}
+
 const NOTES_POLL_INTERVAL: Duration = Duration::from_secs(4);
 const NOTES_POLL_MAX_BACKOFF: Duration = Duration::from_secs(30);
 const DIFF_POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -84,6 +108,8 @@ enum ScrollAfterIndex {
     },
     Top,
     FileTop(usize),
+    Hunk(usize, usize),
+    Answer(Position),
     None,
 }
 
@@ -107,6 +133,7 @@ struct Loaded {
     /// falls back to the old-text row.
     anchor_side: Option<(Row, rows::AnchorSide)>,
     worktree_base: Option<String>,
+    comparison_turn: Option<String>,
 }
 
 impl Loaded {
@@ -214,6 +241,9 @@ struct Review {
     bench: Option<BenchState>,
     measurement: Option<probe::Observation>,
     link: Entity<InputState>,
+    setup: Entity<setup::Setup>,
+    setup_open: bool,
+    hunk_target: Option<(usize, usize)>,
     phase: Phase,
     loaded: Option<Loaded>,
     connection: Option<Connection>,
@@ -258,6 +288,7 @@ struct Review {
     selected_session: SelectedSession,
     pending_session: Option<SelectedSession>,
     notes: Vec<Note>,
+    answer_id: Option<String>,
     notes_generation: u64,
     notes_task: Option<Task<()>>,
     notes_error: Option<String>,
@@ -505,6 +536,9 @@ impl Review {
             bench,
             measurement: None,
             link,
+            setup: cx.new(|cx| setup::Setup::new(window, cx)),
+            setup_open: false,
+            hunk_target: None,
             phase: Phase::Link,
             loaded: None,
             connection: None,
@@ -549,6 +583,7 @@ impl Review {
             selected_session: SelectedSession::Unselected,
             pending_session: None,
             notes: Vec::new(),
+            answer_id: None,
             notes_generation: 0,
             notes_task: None,
             notes_error: None,
@@ -647,7 +682,8 @@ impl Review {
                         let tree = stored.selected_worktree().unwrap_or(&bootstrap.repo.path);
                         let key = reviewed_key(&diff, tree);
                         let review_id = diff.id.clone();
-                        let worktree_base = stored.requested_base().map(str::to_string);
+                        let (worktree_base, comparison_turn) =
+                            stored.initial_comparison(&bootstrap);
                         view.connection = Some(stored);
                         let selected_file = 0;
                         let matches_layout = preindexed.split == view.split
@@ -670,7 +706,7 @@ impl Review {
                             diff: Arc::new(diff),
                             rows: Rc::new(indexed),
                             rows_split,
-                            list: ListState::new(count, ListAlignment::Top, px(240.)),
+                            list: code_list(count),
                             file_list: ListState::new(files, ListAlignment::Top, px(30.)),
                             file_map,
                             selected_file,
@@ -678,6 +714,7 @@ impl Review {
                             highlights: Rc::new(highlights),
                             anchor_side: None,
                             worktree_base,
+                            comparison_turn,
                         });
                         view.phase = Phase::Loaded;
                         if !matches_layout {
@@ -729,16 +766,61 @@ impl Review {
         dark: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(connection) = self.connection.clone() else {
+        self.load_comparison(source, target, base, turn_id, dark, false, cx);
+    }
+
+    fn toggle_context(&mut self, cx: &mut Context<Self>) {
+        if self.composer_is_busy(cx) || self.note_action_busy.is_some() {
+            self.switch_error = Some("Wait for the note operation before changing context.".into());
+            cx.notify();
+            return;
+        }
+        let Some(loaded) = &self.loaded else { return };
+        let source = loaded.diff.source;
+        let target = matches!(source, DiffSource::Commit | DiffSource::Branch)
+            .then(|| loaded.diff.target.clone());
+        let base = match source {
+            DiffSource::Branch => Some(loaded.diff.base.clone()),
+            DiffSource::Commit if loaded.worktree_base.is_some() => Some(loaded.diff.base.clone()),
+            _ => loaded.worktree_base.clone(),
+        };
+        self.load_comparison(
+            source,
+            target,
+            base,
+            loaded.comparison_turn.clone(),
+            self.last_dark,
+            true,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_comparison(
+        &mut self,
+        source: DiffSource,
+        target: Option<String>,
+        base: Option<String>,
+        turn_id: Option<String>,
+        dark: bool,
+        toggle_context: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut connection) = self.connection.clone() else {
             return;
         };
         if self.switching {
             return;
         }
-        self.generation += 1;
+        connection.expanded_context ^= toggle_context;
+        let expanded = connection.expanded_context;
+        let comparison_turn = turn_id.clone();
+        if !toggle_context {
+            self.generation += 1;
+            self.notes_generation += 1;
+            self.notes_task = None;
+        }
         let generation = self.generation;
-        self.notes_generation += 1;
-        self.notes_task = None;
         self.switching = true;
         self.switch_error = None;
         self.last_dark = dark;
@@ -787,12 +869,28 @@ impl Review {
                 }
                 view.switching = false;
                 match result {
+                    Ok((mut diff, highlights, preindexed)) if toggle_context => {
+                        if let Some(loaded) = &view.loaded
+                            && loaded.diff.id == diff.id
+                        {
+                            diff.label = loaded.diff.label.clone();
+                            if let Some(conn) = &mut view.connection {
+                                conn.expanded_context = expanded;
+                            }
+                            view.apply_refreshed_worktree_diff(diff, highlights, preindexed, cx);
+                        } else {
+                            view.switch_error =
+                                Some("Comparison changed. Context was not updated.".into());
+                            view.sync_poll_scope(false, cx);
+                        }
+                    }
                     Ok((diff, highlights, preindexed)) => {
                         if let Some(session) = view.pending_session.take() {
                             view.selected_session = session;
                         }
                         if let Some(loaded) = &mut view.loaded {
                             loaded.worktree_base = worktree_base;
+                            loaded.comparison_turn = comparison_turn;
                         }
                         view.apply_loaded_diff_with_rows(diff, highlights, Some(preindexed), cx);
                     }
@@ -834,6 +932,7 @@ impl Review {
         self.layout_task = None;
         self.selection = None;
         self.keyboard_cursor = None;
+        self.hunk_target = None;
         self.reset_notes_and_draft();
         let previous_id = self
             .loaded
@@ -868,7 +967,7 @@ impl Review {
                 .get(&reviewed_key(&diff, tree))
                 .cloned()
                 .unwrap_or_default();
-            loaded.list = ListState::new(count, ListAlignment::Top, px(240.));
+            loaded.list = code_list(count);
             loaded.file_list = ListState::new(files, ListAlignment::Top, px(30.));
             loaded.file_map = file_map;
             loaded.selected_file = selected_file;
@@ -1008,6 +1107,7 @@ impl Review {
                         view.connection = Some(candidate);
                         if let Some(loaded) = &mut view.loaded {
                             loaded.worktree_base = None;
+                            loaded.comparison_turn = None;
                         }
                         view.apply_loaded_diff_with_rows(diff, highlights, Some(preindexed), cx);
                     }
@@ -1216,6 +1316,7 @@ impl Review {
         self.connection = None;
         self.selection = None;
         self.keyboard_cursor = None;
+        self.setup_open = false;
         self.switching = false;
         self.switch_error = None;
         self.pause_polling();
@@ -1287,7 +1388,9 @@ impl Review {
                 let layout = notes_ui::place_notes(&view.notes, &loaded.diff.files, &new_rows);
                 let has_detached = !layout.detached.is_empty() || has_detached_composer;
                 let count = new_rows.len() + usize::from(has_detached);
-                loaded.list.reset(count);
+                loaded
+                    .list
+                    .reset_with_uniform_height(count, paint::line_height());
                 match scroll {
                     ScrollAfterIndex::PreserveAnchor {
                         anchor,
@@ -1323,6 +1426,25 @@ impl Review {
                         if let Some(ix) = rows::file_row(&new_rows, file) {
                             loaded.list.scroll_to(ListOffset {
                                 item_ix: ix,
+                                offset_in_item: px(0.),
+                            });
+                        }
+                    }
+                    ScrollAfterIndex::Hunk(file, hunk) => {
+                        if let Some(item_ix) = new_rows
+                            .iter()
+                            .position(|row| *row == Row::Hunk { file, hunk })
+                        {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix,
+                                offset_in_item: px(0.),
+                            });
+                        }
+                    }
+                    ScrollAfterIndex::Answer(pos) => {
+                        if let Some(item_ix) = row_for_position(&new_rows, pos) {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix,
                                 offset_in_item: px(0.),
                             });
                         }
@@ -1628,6 +1750,8 @@ impl Review {
         self.notes_generation += 1;
         self.notes_task = None;
         self.notes.clear();
+        self.hunk_target = None;
+        self.answer_id = None;
         self.notes_error = None;
         self.delivery = None;
         self.scroll_x = 0.;
@@ -1926,9 +2050,13 @@ impl Review {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let diff =
-                        connection.load_diff(DiffSource::Worktree, None, base.as_deref(), None)?;
+                    let Some(diff) =
+                        connection.poll_worktree_diff(base.as_deref(), &current_diff.revision)?
+                    else {
+                        return Ok::<_, String>(None);
+                    };
                     let changed = diff.revision != current_diff.revision
+                        || diff.previews != current_diff.previews
                         || diff.files != current_diff.files
                         || diff.summary != current_diff.summary;
                     if !changed {
@@ -2025,6 +2153,7 @@ impl Review {
             }
         }
 
+        self.hunk_target = None;
         // Clear raw index-based cursor/selection so stale indices cannot point
         // into wrong lines of the updated diff; the draft's Anchor stays intact.
         self.selection = None;
@@ -2066,7 +2195,9 @@ impl Review {
                 let layout = notes_ui::place_notes(&self.notes, &diff.files, &new_rows);
                 let has_detached = !layout.detached.is_empty() || has_detached_composer;
                 let count = new_rows.len() + usize::from(has_detached);
-                loaded.list.reset(count);
+                loaded
+                    .list
+                    .reset_with_uniform_height(count, paint::line_height());
                 if let Some(ix) = target_ix
                     && !new_rows.is_empty()
                 {
@@ -2965,6 +3096,7 @@ impl Review {
 
     fn goto_file(&mut self, file: usize, cx: &mut Context<Self>) {
         self.docs.clear();
+        self.hunk_target = None;
         let changes_file = self
             .loaded
             .as_ref()
@@ -3056,8 +3188,17 @@ impl Review {
         self.step_file(1, cx);
     }
 
+    fn composer_on_other_file(&self, file: usize) -> bool {
+        self.composer.as_ref().is_some_and(|composer| {
+            matches!(composer.target, ComposerAnchorTarget::Position(pos) if pos.file != file)
+        })
+    }
+
     fn step_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.docs.clear();
+        if self.layout_task.is_some() {
+            return;
+        }
         let diff = self.loaded.as_ref().map(|loaded| loaded.diff.clone());
         let mut file_changed = false;
         let mut landed_hunk = None;
@@ -3068,7 +3209,18 @@ impl Review {
             if loaded.rows.is_empty() {
                 return;
             }
-            let anchor = loaded.list.logical_scroll_top().item_ix;
+            let mut anchor = loaded.list.logical_scroll_top().item_ix;
+            // On the last screenful, including files too short to scroll,
+            // the last navigation target can be below the viewport's top row.
+            if loaded.list.is_scrolled_to_end() != Some(false)
+                && let Some((file, hunk)) = self.hunk_target
+                && let Some(ix) = loaded
+                    .rows
+                    .iter()
+                    .position(|row| *row == Row::Hunk { file, hunk })
+            {
+                anchor = anchor.max(ix);
+            }
             let target = if delta < 0 {
                 rows::previous_hunk_row(&loaded.rows, anchor)
             } else {
@@ -3088,15 +3240,100 @@ impl Review {
                 });
             }
         }
+        if landed_hunk.is_none() && self.single_file {
+            let loaded = self.loaded.as_ref().unwrap();
+            let current = loaded.selected_file;
+            let target = if delta < 0 {
+                loaded
+                    .file_map
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&i| i < current && !loaded.diff.files[i].hunks.is_empty())
+            } else {
+                loaded
+                    .file_map
+                    .iter()
+                    .copied()
+                    .find(|&i| i > current && !loaded.diff.files[i].hunks.is_empty())
+            };
+            if let Some(file) = target.filter(|file| !self.composer_on_other_file(*file)) {
+                let hunk = if delta < 0 {
+                    loaded.diff.files[file].hunks.len() - 1
+                } else {
+                    0
+                };
+                self.loaded.as_mut().unwrap().selected_file = file;
+                self.scroll_x = 0.;
+                file_changed = true;
+                landed_hunk = Some((file, hunk));
+                self.schedule_rows_index(ScrollAfterIndex::Hunk(file, hunk), cx);
+            }
+        }
         if file_changed {
             self.selection = None;
             self.keyboard_cursor = None;
         }
         if let (Some(diff), Some((file, hunk))) = (&diff, landed_hunk) {
+            self.hunk_target = Some((file, hunk));
             self.keyboard_cursor = selection::first_line_of_hunk(diff, file, hunk);
         }
         if self.loaded.is_some() {
             cx.notify();
+        }
+    }
+
+    fn step_answer(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let answers: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|note| note.answer.is_some() || note.reply.is_some())
+            .collect();
+        if answers.is_empty() {
+            return;
+        }
+        let current = answers
+            .iter()
+            .position(|n| self.answer_id.as_ref() == Some(&n.id));
+        let index = if previous {
+            (current.unwrap_or(0) + answers.len() - 1) % answers.len()
+        } else {
+            current.map_or(0, |i| (i + 1) % answers.len())
+        };
+        let note = answers[index];
+        self.answer_id = Some(note.id.clone());
+        cx.notify();
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let Some(marker) = resolve_marker(&note.anchor, &loaded.diff.files) else {
+            return;
+        };
+        let pos = Position {
+            file: marker.file,
+            hunk: marker.hunk,
+            line: marker.end_row,
+            side: marker.side,
+        };
+        // Keep an inline composer visible on its page. The Answers panel can
+        // still show the selected response without jumping to its anchor.
+        if self.single_file && self.composer_on_other_file(pos.file) {
+            return;
+        }
+        let loaded = self.loaded.as_mut().unwrap();
+        self.hunk_target = None;
+        self.selection = None;
+        self.keyboard_cursor = Some(pos);
+        self.scroll_x = 0.;
+        let change_page = self.single_file && loaded.selected_file != pos.file;
+        loaded.selected_file = pos.file;
+        if change_page || self.layout_task.is_some() {
+            self.schedule_rows_index(ScrollAfterIndex::Answer(pos), cx);
+        } else if let Some(item_ix) = row_for_position(&loaded.rows, pos) {
+            loaded.list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -3145,7 +3382,8 @@ impl Review {
                     )
                     .children(failed.map(|message| {
                         div().text_color(theme.danger).child(message)
-                    })),
+                    }))
+                    .child(self.setup.clone()),
             )
     }
 
@@ -3599,6 +3837,14 @@ impl Review {
             .iter()
             .filter(|n| n.status == NoteStatus::Draft)
             .count();
+        let answers: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|note| note.answer.is_some() || note.reply.is_some())
+            .collect();
+        let active_answer = answers
+            .iter()
+            .position(|n| self.answer_id.as_ref() == Some(&n.id));
         let nav_bar = div()
             .flex_none()
             .flex()
@@ -3640,6 +3886,15 @@ impl Review {
                 )
             })
             .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+            .when(!answers.is_empty(), |bar| {
+                bar.child(
+                    Button::new("answers")
+                        .small()
+                        .label(format!("Answers ({})", answers.len()))
+                        .debug_selector(|| "answers".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.step_answer(false, cx))),
+                )
+            })
             .child(crate::menus::pulse(
                 "batch",
                 Button::new("batch")
@@ -3912,7 +4167,11 @@ impl Review {
                 }))
                 .debug_selector(|| "code-pane".into())
                 .track_focus(&self.diff_focus)
-                .key_context(DIFF_CONTEXT)
+                // Inline inputs are descendants of this pane. Do not expose
+                // diff shortcuts to them while they own keyboard focus.
+                .when(self.diff_focus.is_focused(window), |pane| {
+                    pane.key_context(DIFF_CONTEXT)
+                })
                 .on_action(
                     cx.listener(|view, _: &keys::NextSymbol, _, cx| {
                         view.keyboard_symbol(false, cx)
@@ -4132,6 +4391,11 @@ impl Review {
                             })
                             .flex_1()
                             .min_h_0(),
+                        )
+                        .child(keep_scrollbar_height_hints(&loaded.list))
+                        .child(
+                            gpui_kit::base::Scrollbar::vertical(&loaded.list)
+                                .mode(gpui_kit::base::ScrollbarMode::Always),
                         ),
                 )
                 .children(self.docs.panel(cx))
@@ -4274,6 +4538,69 @@ impl Review {
                     })
                     .child(main),
             )
+            .when_some(active_answer, |body, i| {
+                let note = answers[i];
+                body.child(
+                    div()
+                        .flex_none()
+                        .px_3()
+                        .py_1()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(div().flex_1().truncate().child(format!(
+                                    "{} / {} · {}",
+                                    i + 1,
+                                    answers.len(),
+                                    notes_ui::format_anchor_label(&note.anchor)
+                                )))
+                                .child(
+                                    Button::new("prev-answer")
+                                        .small()
+                                        .label("Previous")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.step_answer(true, cx)
+                                            }),
+                                        ),
+                                )
+                                .child(Button::new("next-answer").small().label("Next").on_click(
+                                    cx.listener(|this, _, _, cx| this.step_answer(false, cx)),
+                                ))
+                                .child(
+                                    Button::new("close-answers")
+                                        .small()
+                                        .label("Close")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.answer_id = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("answer-body", i))
+                                .max_h(px(142.))
+                                .overflow_y_scroll()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .text_color(theme.muted_foreground)
+                                        .child(note.body.clone()),
+                                )
+                                .child(
+                                    note.answer
+                                        .clone()
+                                        .or_else(|| note.reply.clone())
+                                        .unwrap_or_default(),
+                                ),
+                        ),
+                )
+            })
             .child(nav_bar)
     }
 }
@@ -4721,7 +5048,39 @@ impl Render for Review {
                 self.pending_focus_diff = false;
                 self.diff_focus.focus(window, cx);
             }
-            self.render_loaded(window, cx).into_any_element()
+            let review = self.render_loaded(window, cx).into_any_element();
+            if !self.setup_open {
+                return review;
+            }
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .p_3()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(self.setup.clone())
+                        .child(
+                            Button::new("close-server-setup")
+                                .small()
+                                .label("Close setup")
+                                .debug_selector(|| "close-server-setup".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.setup_open = false;
+                                    if this.composer.is_some() {
+                                        this.pending_focus_composer = true;
+                                    } else {
+                                        this.pending_focus_diff = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(review))
+                .into_any_element()
         } else {
             self.render_link(cx).into_any_element()
         }
@@ -5035,6 +5394,7 @@ mod tests {
             id: format!("d-{source:?}"),
             revision: "r1".into(),
             source,
+            previews: Default::default(),
             label: "Selection".into(),
             base: "HEAD".into(),
             target: "worktree".into(),
@@ -5097,6 +5457,7 @@ mod tests {
             id: format!("d-{source:?}"),
             revision: "r1".into(),
             source,
+            previews: Default::default(),
             label: "Anchors".into(),
             base: "HEAD".into(),
             target: "worktree".into(),
@@ -5233,6 +5594,13 @@ mod tests {
         diff_for_source: impl Fn(&str) -> String + Send + 'static,
         gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> String {
+        service_with_diff_request(move |source, _| diff_for_source(source), gate)
+    }
+
+    fn service_with_diff_request(
+        diff_for_request: impl Fn(&str, &str) -> String + Send + 'static,
+        gate: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -5269,7 +5637,7 @@ mod tests {
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                     }
-                    diff_for_source(source)
+                    diff_for_request(source, &request)
                 };
                 let _ = write!(
                     stream,
@@ -5832,6 +6200,201 @@ mod tests {
     }
 
     #[gpui::test]
+    fn setup_and_context_keep_the_commit_review_and_dirty_draft(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_diff_request(
+            |source, request| {
+                let mut diff: DiffResponse = serde_json::from_str(&multi_diff(source)).unwrap();
+                diff.target = "resolved-commit".into();
+                if request.contains("context=20") && !request.contains("target=resolved-commit") {
+                    diff.id = "wrong-comparison".into();
+                }
+                serde_json::to_string(&diff).unwrap()
+            },
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-context-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(
+            cx,
+            view.clone(),
+            &format!("{url}?source=commit&target=older"),
+            &state_path,
+        );
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("keep this draft");
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                review.notes.push(serde_json::from_value(serde_json::json!({
+                "id": "other-file-answer", "reviewId": "d2", "mode": "ask", "status": "sent",
+                "body": "Why?", "answer": "Because.", "createdAt": "", "updatedAt": "",
+                "anchor": {"path": "b.ts", "newLine": 2, "side": "new"}
+            })).unwrap());
+                review.step_answer(false, cx);
+                assert_eq!(review.answer_id.as_deref(), Some("other-file-answer"));
+                assert_eq!(review.loaded.as_ref().unwrap().selected_file, 0);
+                assert!(review.composer_row_index().is_some());
+                review.answer_id = None;
+            })
+        });
+        click_selector(cx, "view-picker", gpui::Modifiers::none());
+        click_selector(cx, "server-setup", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert!(review.setup_open);
+            assert_eq!(review.phase, Phase::Loaded);
+            assert!(review.composer.is_some());
+        });
+        click_selector(cx, "close-server-setup", gpui::Modifiers::none());
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| {
+                let composer = review.composer.as_ref().unwrap().entity.clone();
+                composer.update(cx, |composer, cx| composer.set_saving(true, cx));
+                let generation = review.generation;
+                review.toggle_context(cx);
+                assert!(!review.switching);
+                assert_eq!(review.generation, generation);
+                composer.update(cx, |composer, cx| composer.set_saving(false, cx));
+                review.toggle_context(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |review, _| {
+                assert!(review.switch_error.is_none());
+                assert!(review.connection.as_ref().unwrap().expanded_context);
+                let diff = &review.loaded.as_ref().unwrap().diff;
+                assert_eq!(diff.id, "d2");
+                assert_eq!(diff.target, "resolved-commit");
+                let save = review
+                    .draft_model
+                    .begin_save(&diff.id, &diff.revision)
+                    .unwrap();
+                assert_eq!(save.content.body, "keep this draft");
+            })
+        });
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    #[gpui::test]
+    fn scrollbar_reaches_unmeasured_rows_after_indexing(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(
+            |source| {
+                let mut diff: DiffResponse = serde_json::from_str(&multi_diff(source)).unwrap();
+                let hunk = &mut diff.files[0].hunks[0];
+                hunk.lines = (1..=2_000)
+                    .map(|n| {
+                        let mut line = hunk.lines[1].clone();
+                        line.new_line = Some(n);
+                        line
+                    })
+                    .collect();
+                serde_json::to_string(&diff).unwrap()
+            },
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-scrollbar-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.simulate_resize(size(px(1200.), px(700.)));
+        for reindex in [false, true] {
+            if reindex {
+                cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+                cx.run_until_parked();
+                cx.simulate_resize(size(px(1000.), px(700.)));
+            }
+            draw_window(cx);
+            cx.update(|_, cx| {
+                let list = &view.read(cx).loaded.as_ref().unwrap().list;
+                list.scrollbar_drag_started();
+                let end = list.max_offset_for_scrollbar().y;
+                list.set_offset_from_scrollbar(gpui::point(px(0.), -end));
+                let top = list.logical_scroll_top().item_ix;
+                assert!(
+                    top > 1_900,
+                    "drag landed on row {top}, out of {} (range {end:?}, reindex {reindex})",
+                    list.item_count()
+                );
+                list.scrollbar_drag_ended();
+                list.scroll_to(ListOffset::default());
+            });
+            draw_window(cx);
+        }
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    #[gpui::test]
+    fn hunk_navigation_crosses_short_pages_that_fit_the_viewport(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(
+            |source| {
+                let mut diff: DiffResponse = serde_json::from_str(&multi_diff(source)).unwrap();
+                diff.files[0].hunks.truncate(1);
+                serde_json::to_string(&diff).unwrap()
+            },
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-short-pages-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        cx.simulate_resize(size(px(1200.), px(800.)));
+        cx.update(|_, cx| view.update(cx, |view, cx| view.set_single_file(true, cx)));
+        cx.run_until_parked();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        draw_window(cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                let loaded = view.loaded.as_ref().unwrap();
+                assert_eq!(loaded.selected_file, 0);
+                assert_eq!(loaded.list.is_scrolled_to_end(), None);
+                assert_eq!(loaded.list.logical_scroll_top().item_ix, 0);
+                view.next_hunk(cx);
+            })
+        });
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                assert_eq!(view.loaded.as_ref().unwrap().selected_file, 1);
+                view.previous_hunk(cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).loaded.as_ref().unwrap().selected_file, 0));
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    #[gpui::test]
     fn previous_next_file_and_hunk_navigation(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let url = service_with_gate(multi_diff, None);
@@ -5901,6 +6464,11 @@ mod tests {
         cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
         assert_eq!(anchor(cx).0.item_ix, 4);
         cx.update(|_, cx| view.update(cx, |view, cx| view.next_hunk(cx)));
+        cx.run_until_parked();
+        assert_eq!(anchor(cx).1, 1);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.previous_hunk(cx)));
+        cx.run_until_parked();
+        assert_eq!(anchor(cx).1, 0);
         assert_eq!(anchor(cx).0.item_ix, 4);
         cx.update(|_, cx| view.update(cx, |view, cx| view.next_file(cx)));
         cx.run_until_parked();
@@ -8654,6 +9222,7 @@ mod tests {
 
         // Open via `+` button on row 2, type text, Escape prompts instead of losing text.
         click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_keystrokes("c");
         cx.simulate_input("Keep this draft");
         draw_window(cx);
         cx.simulate_keystrokes("escape");
@@ -8662,7 +9231,7 @@ mod tests {
             let r = view.read(cx);
             let session = r.composer.as_ref().expect("composer stayed open");
             assert!(session.entity.read(cx).confirm_discard());
-            assert_eq!(session.entity.read(cx).text(cx), "Keep this draft");
+            assert_eq!(session.entity.read(cx).text(cx), "cKeep this draft");
         });
 
         // Keep editing preserves text; Confirm Discard closes and restores diff focus.
@@ -8671,7 +9240,7 @@ mod tests {
             let r = view.read(cx);
             let session = r.composer.as_ref().unwrap();
             assert!(!session.entity.read(cx).confirm_discard());
-            assert_eq!(session.entity.read(cx).text(cx), "Keep this draft");
+            assert_eq!(session.entity.read(cx).text(cx), "cKeep this draft");
         });
         cx.simulate_keystrokes("escape");
         draw_window(cx);
@@ -9308,6 +9877,7 @@ mod tests {
         (format!("http://127.0.0.1:{port}/"), state)
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn stage_c_service() -> String {
         use diff_tool_native::wire::{
             Anchor, DiffFile, DiffHunk, DiffLine, DiffLineType, DiffSummary, FileStatus,
@@ -9375,6 +9945,7 @@ mod tests {
             line(DiffLineType::Context, "}", Some(3), Some(4)),
         ];
         let diff = DiffResponse {
+            previews: Default::default(),
             id: "rev-stage-c".into(),
             revision: "r2".into(),
             source: DiffSource::Worktree,
@@ -9523,6 +10094,7 @@ mod tests {
             })
             .collect();
         let worktree_diff = DiffResponse {
+            previews: Default::default(),
             id: "rev-live".into(),
             revision: "r1".into(),
             source: DiffSource::Worktree,
@@ -9679,6 +10251,19 @@ mod tests {
             assert!(session.entity.read(cx).has_focus(window, cx));
         });
 
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.step_answer(false, cx);
+                assert_eq!(view.answer_id.as_deref(), Some("ask-top"));
+                assert_eq!(view.keyboard_cursor.unwrap().line, 1);
+                view.step_answer(true, cx);
+                assert_eq!(view.answer_id.as_deref(), Some("chg-top"));
+                assert_eq!(view.keyboard_cursor.unwrap().line, 2);
+                view.step_answer(false, cx);
+                assert_eq!(view.answer_id.as_deref(), Some("ask-top"));
+            })
+        });
+
         // Failed poll shows quiet status banner while keeping diff, notes, and dirty composer intact;
         // exponential backoff prevents retry at +4s and succeeds at +8s.
         {
@@ -9779,6 +10364,7 @@ mod tests {
             new_line,
         };
         let diff_r1 = DiffResponse {
+            previews: Default::default(),
             id: "rev-wt".into(),
             revision: "r1".into(),
             source: DiffSource::Worktree,

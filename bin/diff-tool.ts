@@ -13,6 +13,7 @@ Usage:
   diff-tool [open] [all | branch | last | REF] [--no-open]
   diff-tool ssh SSH_ALIAS REPO [all | branch | last | REF]
   diff-tool setup ssh SSH_ALIAS    Install the remote server and start watching
+  diff-tool wsl /PATH/TO/REPO [DISTRO]   Open a WSL review from Windows
   diff-tool watch SSH_ALIAS        Reconnect to a configured host
   diff-tool health
   diff-tool turn start [--session ID] [--label TEXT]
@@ -98,11 +99,22 @@ async function main(args: string[]): Promise<void> {
     await setupSsh(args[1], true);
     return watchHost(args[1], openBrowser, remoteReview(args[1], args[2], args[3]));
   }
+  if (command === 'wsl') {
+    if (!args[1] || args.length > 3) throw new Error('Usage: diff-tool wsl /PATH/TO/REPO [DISTRO]');
+    const { wslReview } = await import('./ssh-setup.ts');
+    return wslReview(args[1], args[2] ?? '', openBrowser);
+  }
   if (command === 'watch') return watchHost(args[1] || '', openBrowser);
   if (command === 'listen') return listenForReviews();
   if (command === 'mcp') {
     const { runMcpServer } = await import('./mcp.ts');
     return runMcpServer();
+  }
+  if (command === 'install-server') {
+    const { setupSsh, setupWsl } = await import('./ssh-setup.ts');
+    if (args[1] === 'ssh' && args.length === 3) return setupSsh(args[2]);
+    if (args[1] === 'wsl' && args.length <= 3) return setupWsl(args[2]);
+    throw new Error('Usage: diff-tool install-server ssh HOST | wsl [DISTRO]');
   }
   if (command === 'setup') {
     if (args[1] === 'ssh') {

@@ -3,12 +3,15 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { assertHost, remotePath } from './remote.ts';
 
+type RunCommand = (program: string, args: string[], input?: Buffer) => string;
+const runCommand: RunCommand = (program, args, input) => execFileSync(program, args, {
+  input, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'], encoding: 'utf8',
+}).trim();
+
 // SSH passes commands to the login shell. Keep host names out of the script.
-function ssh(host: string, script: string, input?: Buffer) {
+function ssh(host: string, script: string, input?: Buffer, run = runCommand) {
   try {
-    return execFileSync('ssh', ['-T', '-o', 'BatchMode=yes', host, `sh -c '${script.replaceAll("'", "'\\''")}'`], {
-      input, windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'], encoding: 'utf8',
-    }).trim();
+    return run('ssh', ['-T', '-o', 'BatchMode=yes', host, `sh -c '${script.replaceAll("'", "'\\''")}'`], input);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('Install the OpenSSH client first.');
     throw new Error(`SSH command failed on ${host}. Check the error above and verify key login with ssh ${host}.`);
@@ -26,7 +29,7 @@ cd "$base"
 
 const probe = `${prelude}
 for cmd in git tar; do
-  command -v "$cmd" >/dev/null || { echo "Install $cmd on the SSH host first." >&2; exit 1; }
+  command -v "$cmd" >/dev/null || { echo "Install $cmd on the destination first." >&2; exit 1; }
 done
 if node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 24 ? 1 : 0)' 2>/dev/null && npm --version >/dev/null 2>&1; then
   echo ready
@@ -34,7 +37,7 @@ else
   echo "$(uname -s) $(uname -m)"
 fi`;
 
-async function installNode(host: string, platform: string) {
+async function installNode(host: string, platform: string, run: RunCommand) {
   const targets: Record<string, string> = {
     'Linux x86_64': 'linux-x64', 'Linux aarch64': 'linux-arm64',
     'Darwin x86_64': 'darwin-x64', 'Darwin arm64': 'darwin-arm64',
@@ -60,7 +63,7 @@ grep "  $file\$" sums > check
 if command -v sha256sum >/dev/null; then sha256sum -c check; else shasum -a 256 -c check; fi
 mkdir -p "$base/runtime"
 tar -xzf "$file" -C "$base/runtime" --strip-components=1
-node -v && npm -v`);
+node -v && npm -v`, undefined, run);
 }
 
 const installRemote = `${prelude}
@@ -86,6 +89,7 @@ cp dist/ssh-lock.json package-lock.json
 npm ci --omit=dev --ignore-scripts --no-audit --no-fund >&2
 node dist/bin/diff-tool.js --help >/dev/null
 touch .ssh-proof-v1
+node -e 'require("node:fs").writeFileSync(".authenticated", require("node:crypto").randomUUID())'
 node --input-type=module -e 'import "fastify"'
 cd "$base"
 if [ -d "$app" ]; then mv "$app" "$work/old"; fi
@@ -100,17 +104,52 @@ mv "$work/run" "$base/run"
 if [ ! -L "$link" ]; then ln -s "$base/run" "$link"; fi
 "$link" --help >/dev/null`;
 
-export async function setupSsh(host: string, onlyMissing = false) {
+export async function setupSsh(host: string, onlyMissing = false, run = runCommand, archive = serverArchive) {
   assertHost(host);
-  if (onlyMissing && ssh(host, 'if [ -x "$HOME/.local/share/diff-tool/run" ] && [ -f "$HOME/.local/share/diff-tool/node_modules/diff-tool/.ssh-proof-v1" ]; then echo installed; fi') === 'installed') return;
-  const root = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../' : '../../', import.meta.url));
-  const archive = execFileSync('tar', ['-czf', '-', 'package.json', 'dist/ssh-lock.json', 'dist/bin', 'dist/server', 'dist/shared', 'dist/integrations'], { cwd: root, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+  if (onlyMissing && ssh(host, 'if [ -x "$HOME/.local/share/diff-tool/run" ] && [ -f "$HOME/.local/share/diff-tool/node_modules/diff-tool/.ssh-proof-v1" ]; then echo installed; fi', undefined, run) === 'installed') return;
+  const bytes = archive();
   console.log(`Checking ${host} over SSH (requires key or agent login)…`);
-  const platform = ssh(host, probe);
-  if (platform !== 'ready') await installNode(host, platform);
+  const platform = ssh(host, probe, undefined, run);
+  if (platform !== 'ready') await installNode(host, platform, run);
   console.log(`Installing the Diff Tool server on ${host}…`);
-  ssh(host, installRemote, archive);
+  ssh(host, installRemote, bytes, run);
   if (!onlyMissing) console.log(`Run ~/.local/bin/diff-tool in a Git repository on ${host}. Next time, run diff-tool watch ${host} locally.`);
+}
+
+function serverArchive() {
+  const root = fileURLToPath(new URL(import.meta.url.endsWith('.ts') ? '../' : '../../', import.meta.url));
+  return execFileSync('tar', ['-czf', '-', 'package.json', 'dist/ssh-lock.json', 'dist/bin', 'dist/server', 'dist/shared', 'dist/integrations'], { cwd: root, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+}
+
+export function wslArgs(distro: string, script: string, repo?: string) {
+  if (distro && !/^[a-zA-Z0-9_][a-zA-Z0-9_. -]*$/.test(distro)) throw new Error('Enter a WSL distribution name.');
+  if (repo !== undefined && (!repo.startsWith('/') || Array.from(repo).some(char => char.charCodeAt(0) < 32))) throw new Error('Enter an absolute Linux repository path.');
+  return [...(distro ? ['--distribution', distro] : []), ...(repo ? ['--cd', repo] : []), '--exec', 'sh', '-c', script];
+}
+
+export function setupWsl(distro = '', run = runCommand, archive = serverArchive) {
+  if (process.platform !== 'win32') throw new Error('WSL setup requires Windows.');
+  if (run('wsl.exe', wslArgs(distro, probe)) !== 'ready') throw new Error('Install Linux Node.js 24+ and npm in WSL first.');
+  run('wsl.exe', wslArgs(distro, installRemote), archive());
+}
+
+export function wslReview(repo: string, distro: string, open: (url: URL) => void, run = runCommand) {
+  if (process.platform !== 'win32') throw new Error('Run this command on Windows.');
+  // Reuse the private link handoff used for direct SSH reviews. Windows opens
+  // its own app over WSL's localhost forwarding; Linux needs no native app.
+  const args = wslArgs(distro, `export DIFF_TOOL_SSH_DIRECT=1
+exec "$HOME/.local/share/diff-tool/run" open all --no-open`, repo);
+  let output: string;
+  try {
+    output = run('wsl.exe', args);
+  } catch {
+    throw new Error('Could not open the WSL review. Check the distribution, repository path, and server install.');
+  }
+  const url = URL.parse(output);
+  if (!url || url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || !url.port || url.username || url.password || !url.searchParams.has('token')) {
+    throw new Error('The WSL server did not return a managed loopback review link.');
+  }
+  open(url);
 }
 
 export function remoteReview(host: string, repo: string, mode = 'all') {

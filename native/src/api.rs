@@ -67,6 +67,7 @@ pub struct Connection {
     session: Option<String>,
     worktree: Option<String>,
     requested_source: Option<DiffSource>,
+    pub expanded_context: bool,
     turn_id: Option<String>,
     base: Option<String>,
     target: Option<String>,
@@ -234,6 +235,7 @@ impl Connection {
             session,
             worktree,
             requested_source,
+            expanded_context: false,
             turn_id,
             base,
             target,
@@ -260,11 +262,6 @@ impl Connection {
         self.session.as_deref()
     }
 
-    /// The base ref requested in the review link, if any.
-    pub fn requested_base(&self) -> Option<&str> {
-        self.base.as_deref()
-    }
-
     /// A copy of this connection pointed at another review worktree.
     ///
     /// Mirrors the browser's worktree switch: authentication (token and Pi
@@ -282,6 +279,7 @@ impl Connection {
             session: self.session.clone(),
             worktree: worktree.filter(|path| !path.is_empty()).map(str::to_string),
             requested_source: Some(DiffSource::Worktree),
+            expanded_context: self.expanded_context,
             turn_id: None,
             base: None,
             target: None,
@@ -305,7 +303,9 @@ impl Connection {
     ) -> Result<(BootstrapResponse, DiffResponse), String> {
         let bootstrap = self.load_json("/api/bootstrap", None, timings.as_deref_mut())?;
         let selection = self.select(&bootstrap)?;
-        let diff = self.load_selection(selection, timings)?;
+        let diff = self
+            .load_selection(selection, None, timings)?
+            .ok_or_else(|| "Review service returned no comparison".to_string())?;
         Ok((bootstrap, diff))
     }
 
@@ -328,6 +328,26 @@ impl Connection {
         base: Option<&str>,
         turn_id: Option<&str>,
     ) -> Result<DiffResponse, String> {
+        self.read_diff(source, target, base, turn_id, None)?
+            .ok_or_else(|| "Review service returned no comparison".to_string())
+    }
+
+    pub fn poll_worktree_diff(
+        &self,
+        base: Option<&str>,
+        revision: &str,
+    ) -> Result<Option<DiffResponse>, String> {
+        self.read_diff(DiffSource::Worktree, None, base, None, Some(revision))
+    }
+
+    fn read_diff(
+        &self,
+        source: DiffSource,
+        target: Option<&str>,
+        base: Option<&str>,
+        turn_id: Option<&str>,
+        known_revision: Option<&str>,
+    ) -> Result<Option<DiffResponse>, String> {
         if source == DiffSource::Turn && turn_id.is_none() {
             return Err("Choose a turn to view".to_string());
         }
@@ -338,16 +358,32 @@ impl Connection {
             target: target.map(str::to_string),
             base: base.map(str::to_string),
         };
-        self.load_selection(selection, None)
+        self.load_selection(selection, known_revision, None)
     }
 
     fn load_selection(
         &self,
         selection: Selection,
+        known_revision: Option<&str>,
         timings: Option<&mut LoadTimings>,
-    ) -> Result<DiffResponse, String> {
-        let diff: DiffResponse = self.load_json("/api/diff", Some(selection.query()), timings)?;
-        if diff.source != selection.source {
+    ) -> Result<Option<DiffResponse>, String> {
+        let mut query = selection.query();
+        if self.expanded_context {
+            query.push_str("&context=20");
+        }
+        if let Some(revision) = known_revision {
+            query.push('&');
+            query.push_str(
+                &url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("knownRevision", revision)
+                    .finish(),
+            );
+        }
+        let diff: Option<DiffResponse> = self.load_json("/api/diff", Some(query), timings)?;
+        if diff
+            .as_ref()
+            .is_some_and(|diff| diff.source != selection.source)
+        {
             return Err("Review service returned an unexpected comparison".to_string());
         }
         Ok(diff)
@@ -776,6 +812,15 @@ impl Connection {
             .filter(|session| session.starts_with("pi:"))
             .filter(|session| bootstrap.sessions.iter().any(|s| s.id == *session));
         self.timeline(bootstrap, pinned.or(Some("local")))
+    }
+
+    pub fn initial_comparison(
+        &self,
+        bootstrap: &BootstrapResponse,
+    ) -> (Option<String>, Option<String>) {
+        self.select(bootstrap)
+            .map(|selection| (selection.base, selection.turn_id))
+            .unwrap_or_default()
     }
 
     fn select(&self, bootstrap: &BootstrapResponse) -> Result<Selection, String> {
@@ -1290,6 +1335,17 @@ mod tests {
         let requests = server.finish();
         assert_eq!(requests[0].target, "/api/refs?q=feat");
         assert_eq!(requests[1].target, "/api/diff?source=commit&target=abc1234");
+    }
+
+    #[test]
+    fn worktree_poll_sends_revision_and_accepts_an_unchanged_response() {
+        let server = FakeServer::start(vec![json_response(200, "null")]);
+        let conn = Connection::parse(&server.url).unwrap();
+        assert!(conn.poll_worktree_diff(None, "previous").unwrap().is_none());
+        assert_eq!(
+            server.finish()[0].target,
+            "/api/diff?source=worktree&knownRevision=previous"
+        );
     }
 
     #[test]
@@ -2580,6 +2636,7 @@ mod tests {
 
     fn diff_for(source: DiffSource, turn_id: &str) -> String {
         serde_json::to_string(&DiffResponse {
+            previews: Default::default(),
             id: format!("diff-{turn_id}"),
             revision: "revision".to_string(),
             source,

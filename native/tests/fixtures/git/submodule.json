@@ -1,6 +1,6 @@
 {
   "id": "submodule",
-  "revision": "e6dcf1d5021901cec48db8efa714d07b83184f958d8bbca36378df551e422763",
+  "revision": "269d571ab5486907dd6da78e2b92160e53f3596773b41c8183008f81cd7f6b76",
   "source": "worktree",
   "label": "Current worktree",
   "base": "9588174acad2b05463e309b2cfc4f305d809f8ed",

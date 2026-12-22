@@ -1,11 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { PreviousInstall, probeManagedServer } from '../bin/launch.ts';
+import { repoId, serviceProof } from '../shared/ssh-proof.ts';
+import { installGeneration } from '../shared/install-generation.ts';
 
 const run = promisify(execFile);
 const cli = fileURLToPath(new URL('../bin/diff-tool.ts', import.meta.url));
@@ -15,7 +20,7 @@ test('native opt-in sends the private review only through stdin', { skip: proces
   t.after(() => rm(dir, { recursive: true, force: true }));
   const executable = join(dir, 'fake-native');
   const output = join(dir, 'received');
-  await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > "$OUTPUT"\nif env | grep -qi '^DIFF_TOOL_'; then echo leaked >> "$OUTPUT"; fi\ncat >> "$OUTPUT"\n`, { mode: 0o700 });
+  await writeFile(executable, `#!/bin/sh\nprintf '%s\\n' "$@" > "$OUTPUT"\nif env | grep -i '^DIFF_TOOL_' | grep -qviE '^DIFF_TOOL_SETUP_(NODE|CLI)='; then echo leaked >> "$OUTPUT"; fi\ncat >> "$OUTPUT"\n`, { mode: 0o700 });
   const launcher = new URL('../bin/launch.ts', import.meta.url).href;
   const script = `import {openBrowser} from ${JSON.stringify(launcher)}; openBrowser(new URL('http://127.0.0.1:3000/?session=pi:a#review=' + 'private'));`;
   const env = { PATH: process.env.PATH, DIFF_TOOL_TOKEN: 'test-only', DIFF_TOOL_BROWSER_URL: 'http://localhost/#review=test-only', OUTPUT: output };
@@ -32,6 +37,40 @@ test('native opt-in sends the private review only through stdin', { skip: proces
   const missing = await invoke(join(dir, 'missing'));
   assert.match(missing.stderr, /Native app unavailable/);
   assert.doesNotMatch(missing.stdout + missing.stderr, /private/);
+});
+
+test('a replaced package rejects the old managed listener and accepts the new one', async t => {
+  const temp = await mkdtemp(join(tmpdir(), 'diff-tool-managed-generation-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const marker = join(temp, '.authenticated');
+  const old = '11111111-1111-4111-8111-111111111111';
+  const next = '22222222-2222-4222-8222-222222222222';
+  await writeFile(marker, ''); // Legacy packages created an empty marker.
+  assert.equal(installGeneration(marker), undefined);
+  await writeFile(marker, old);
+  let runningGeneration: string | undefined = old;
+  const token = 'synthetic-test-token';
+  const service = createServer((req, res) => {
+    const challenge = req.headers['x-diff-tool-challenge'];
+    if (req.method !== 'HEAD' || req.url !== '/api/health' || req.headers['x-diff-tool-token'] || typeof challenge !== 'string') {
+      res.writeHead(403).end();
+      return;
+    }
+    if (runningGeneration) res.setHeader('x-diff-tool-generation', runningGeneration);
+    res.setHeader('x-diff-tool-proof', serviceProof(token, repoId(temp), challenge));
+    res.writeHead(204).end();
+  }).listen(0, '127.0.0.1');
+  t.after(() => { service.close(); });
+  await once(service, 'listening');
+  const origin = `http://127.0.0.1:${(service.address() as { port: number }).port}`;
+  const probe = () => probeManagedServer(origin, temp, token, installGeneration(marker));
+  assert.equal(await probe(), true);
+  await writeFile(marker, next);
+  await assert.rejects(probe, e => e instanceof PreviousInstall && e.retiresAutomatically);
+  runningGeneration = undefined;
+  await assert.rejects(probe, e => e instanceof PreviousInstall && !e.retiresAutomatically);
+  runningGeneration = next;
+  assert.equal(await probe(), true);
 });
 
 test('launcher isolates worktrees, reuses concurrent launches and routes agent hooks', async t => {

@@ -14,6 +14,7 @@ fn diff_hunks(
     hunks: Vec<Vec<(DiffLineType, String)>>,
 ) -> DiffResponse {
     DiffResponse {
+        previews: Default::default(),
         id: "parity".to_string(),
         revision: String::new(),
         source: DiffSource::Worktree,

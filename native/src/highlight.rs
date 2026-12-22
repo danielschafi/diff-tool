@@ -72,6 +72,8 @@ pub struct Highlights {
     files: Vec<Vec<HunkHighlights>>,
     pub dark: bool,
     pub longest_line: usize,
+    pub previews:
+        std::collections::BTreeMap<String, Vec<(&'static str, std::sync::Arc<gpui::RenderImage>)>>,
 }
 
 impl Highlights {
@@ -142,11 +144,56 @@ pub fn compute(diff: &DiffResponse, dark: bool) -> Highlights {
         .map(|line| line.text.chars().count())
         .max()
         .unwrap_or_default();
+    let mut pixels_left = 16_000_000;
+    let mut previews = std::collections::BTreeMap::new();
+    for (id, pair) in &diff.previews {
+        let mut images = Vec::new();
+        for (label, encoded) in [("Before", &pair.before), ("After", &pair.after)] {
+            if let Some(data) = encoded
+                && let Some(image) = decode_preview(data, &mut pixels_left)
+            {
+                images.push((label, image));
+            }
+        }
+        if !images.is_empty() {
+            previews.insert(id.clone(), images);
+        }
+    }
     Highlights {
         files,
         dark,
         longest_line,
+        previews,
     }
+}
+
+// Decode only the first frame, on the existing background indexing thread.
+fn decode_preview(encoded: &str, budget: &mut u64) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use base64::Engine as _;
+    if encoded.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+        return None;
+    }
+    let reader = || image::ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    let (w, h) = reader().into_dimensions().ok()?;
+    let pixels = u64::from(w) * u64::from(h);
+    if pixels == 0 || pixels > (*budget).min(8_000_000) || w.max(h) > 8192 {
+        return None;
+    }
+    let mut rgba = reader().decode().ok()?.into_rgba8();
+    *budget -= pixels;
+    for pixel in rgba.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(std::sync::Arc::new(gpui::RenderImage::new([
+        image::Frame::new(rgba),
+    ])))
 }
 
 fn language_for_path(path: &str) -> String {
@@ -263,8 +310,30 @@ mod tests {
     use super::*;
     use crate::wire::{DiffFile, DiffHunk, DiffSource, DiffSummary, FileStatus};
 
+    #[test]
+    fn previews_decode_real_images_with_transparency_and_a_shared_pixel_budget() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let png = STANDARD.encode(include_bytes!("../../fixtures/images/sample.png"));
+        let jpeg = STANDARD.encode(include_bytes!("../../fixtures/images/sample.jpg"));
+        let mut budget = 11;
+        assert!(decode_preview("not base64", &mut budget).is_none());
+        assert!(decode_preview("iVBORw0KGgo=", &mut budget).is_none());
+        assert_eq!(budget, 11);
+        let image = decode_preview(&png, &mut budget).unwrap();
+        assert_eq!(image.size(0), gpui::size(3.into(), 2.into()));
+        assert_eq!(&image.as_bytes(0).unwrap()[..4], &[20, 42, 230, 128]);
+        assert_eq!(budget, 5);
+        assert!(decode_preview(&jpeg, &mut budget).is_none());
+        budget = 6;
+        let image = decode_preview(&jpeg, &mut budget).unwrap();
+        assert_eq!(image.size(0), gpui::size(3.into(), 2.into()));
+        assert_eq!(image.as_bytes(0).unwrap()[3], 255);
+        assert_eq!(budget, 0);
+    }
+
     fn diff(old_path: &str, new_path: &str, entries: &[(DiffLineType, &str)]) -> DiffResponse {
         DiffResponse {
+            previews: Default::default(),
             id: "test".to_string(),
             revision: String::new(),
             source: DiffSource::Worktree,

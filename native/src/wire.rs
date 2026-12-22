@@ -124,8 +124,17 @@ pub struct DiffResponse {
     pub label: String,
     pub base: String,
     pub target: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previews: BTreeMap<String, ImagePreview>,
     pub files: Vec<DiffFile>,
     pub summary: DiffSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImagePreview {
+    pub before: Option<String>,
+    pub after: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -458,7 +467,7 @@ mod tests {
         assert_eq!(diff.id, "$DIFF_ID");
         assert_eq!(
             diff.revision,
-            "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78"
+            "793819a1aa20b6b869909da7981b5da57d4f8da191f8805630a55e0d2f11eb34"
         );
         assert_eq!(diff.source, DiffSource::Worktree);
         assert_eq!(diff.label, "Current worktree");

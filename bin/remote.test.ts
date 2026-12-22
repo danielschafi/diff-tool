@@ -11,9 +11,76 @@ import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { assertHost, watchHost } from './remote.ts';
 import { launch, runningServer } from './launch.ts';
-import { remoteReview } from './ssh-setup.ts';
+import { remoteReview, setupSsh, setupWsl, wslArgs, wslReview } from './ssh-setup.ts';
 
 const unix = { skip: process.platform === 'win32' };
+
+test('WSL installer keeps distro names separate from its fixed script', () => {
+  assert.deepEqual(wslArgs('', 'probe'), ['--exec', 'sh', '-c', 'probe']);
+  assert.deepEqual(wslArgs('Ubuntu 24.04', 'probe'), ['--distribution', 'Ubuntu 24.04', '--exec', 'sh', '-c', 'probe']);
+  for (const invalid of ['--help', 'a;echo', 'a\nb']) assert.throws(() => wslArgs(invalid, 'probe'));
+});
+
+test('SSH install probes in batch mode and sends the package only to the installer', async () => {
+  const bytes = Buffer.from('local archive fixture');
+  const calls: { program: string; args: string[]; input?: Buffer }[] = [];
+  await setupSsh('fixture-host', false, (program, args, input) => {
+    calls.push({ program, args, input });
+    return calls.length === 1 ? 'ready' : '';
+  }, () => bytes);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.equal(call.program, 'ssh');
+    assert.deepEqual(call.args.slice(0, 4), ['-T', '-o', 'BatchMode=yes', 'fixture-host']);
+  }
+  assert.match(calls[0].args[4], /npm --version/);
+  assert.equal(calls[0].input, undefined);
+  assert.match(calls[1].args[4], /tar -xzf -/);
+  assert.equal(calls[1].input, bytes);
+});
+
+const windows = { skip: process.platform !== 'win32' };
+
+test('WSL setup stops before installation on probe failure and can retry', windows, () => {
+  const bytes = Buffer.from('local archive fixture');
+  let ready = false;
+  const scripts: string[] = [];
+  const run = (program: string, args: string[], input?: Buffer) => {
+    assert.equal(program, 'wsl.exe');
+    assert.deepEqual(args.slice(0, 5), ['--distribution', 'Test Distro', '--exec', 'sh', '-c']);
+    scripts.push(args[5]);
+    if (args[5].includes('npm --version')) {
+      assert.equal(input, undefined);
+      return ready ? 'ready' : 'Linux x86_64';
+    }
+    assert.equal(input, bytes);
+    return '';
+  };
+  assert.throws(() => setupWsl('Test Distro', run, () => assert.fail('packaged before probe succeeded')), /Node.js/);
+  assert.equal(scripts.length, 1);
+  ready = true;
+  setupWsl('Test Distro', run, () => bytes);
+  assert.equal(scripts.length, 3);
+  assert.match(scripts[2], /tar -xzf -/);
+  assert.match(scripts[2], /writeFileSync\("\.authenticated",.*randomUUID\(\)/);
+});
+
+test('WSL review passes the Linux path separately and hands a private loopback link to Windows', windows, () => {
+  const testUrl = 'http://127.0.0.1:40000/?source=worktree&token=synthetic';
+  let opened = false;
+  wslReview('/home/test/repo space;literal', 'Test Distro', url => {
+    assert.equal(url.href, testUrl);
+    opened = true;
+  }, (program, args) => {
+    assert.equal(program, 'wsl.exe');
+    assert.deepEqual(args.slice(0, 7), ['--distribution', 'Test Distro', '--cd', '/home/test/repo space;literal', '--exec', 'sh', '-c']);
+    assert.match(args[7], /DIFF_TOOL_SSH_DIRECT=1/);
+    assert.match(args[7], /open all --no-open/);
+    return testUrl;
+  });
+  assert.ok(opened);
+  assert.throws(() => wslReview('/repo', '', () => assert.fail('opened non-loopback link'), () => 'http://example.invalid/?token=synthetic'), /loopback/);
+});
 
 test('SSH rejects options, shell commands and missing hosts', () => {
   for (const host of ['', '-oProxyCommand=foo', 'alias;echo', 'alias\n', 'a b']) assert.throws(() => assertHost(host));

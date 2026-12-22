@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, renameSync, readFileSync, realpathSyn
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { installGeneration } from '../shared/install-generation.ts';
 import { notifyDesktop } from './remote.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -58,6 +59,30 @@ function registeredPort(state: string) {
   } catch { /* The worktree has no launcher state yet. */ }
 }
 
+export class PreviousInstall extends Error {
+  readonly retiresAutomatically: boolean;
+
+  constructor(retiresAutomatically: boolean) {
+    super(retiresAutomatically
+      ? 'Diff Tool was updated. The old server is still closing; retry shortly.'
+      : 'Diff Tool was updated. Close reviews using the old server and stop it or wait for it to exit, then reopen the review.');
+    this.retiresAutomatically = retiresAutomatically;
+  }
+}
+
+/** Check the authenticated loopback service before attaching the next review. */
+export async function probeManagedServer(origin: string, repo: string, token: string, generation?: string) {
+  const { challenge, expected } = challengeFor(token, repoId(repo));
+  const res = await fetch(`${origin}/api/health`, { method: 'HEAD', headers: { 'x-diff-tool-challenge': challenge }, signal: AbortSignal.timeout(1000), redirect: 'error' });
+  if (res.status !== 204 || res.headers.get('x-diff-tool-proof') !== expected) return false;
+  const running = res.headers.get('x-diff-tool-generation');
+  if (generation && running !== generation) throw new PreviousInstall(!!running);
+  return true;
+}
+
+const installedGeneration = () => !import.meta.url.endsWith('.ts')
+  ? installGeneration(join(root, '..', '.authenticated')) : undefined;
+
 export async function runningServer({ repo, state }: Worktree) {
   const session = remoteSession(repo);
   if (session) {
@@ -65,12 +90,13 @@ export async function runningServer({ repo, state }: Worktree) {
       const { port, token } = JSON.parse(readFileSync(session, 'utf8'));
       if (!Number.isInteger(port) || port < 1024 || port > 65535 || typeof token !== 'string' || !/^[a-f0-9]{64}$/.test(token)) return;
       const origin = `http://127.0.0.1:${port}`;
-      const { challenge, expected } = challengeFor(token, repoId(repo));
-      const res = await fetch(`${origin}/api/health`, { method: 'HEAD', headers: { 'x-diff-tool-challenge': challenge }, signal: AbortSignal.timeout(1000), redirect: 'error' });
-      if (res.status !== 204 || res.headers.get('x-diff-tool-proof') !== expected) return;
+      if (!(await probeManagedServer(origin, repo, token, installedGeneration()))) return;
       credentials.set(origin, { token, repo });
       return origin;
-    } catch { return; }
+    } catch (error) {
+      if (error instanceof PreviousInstall) throw error;
+      return;
+    }
   }
   for (const port of new Set([registeredPort(state), 3000])) {
     if (!port) continue;
@@ -84,13 +110,13 @@ export async function runningServer({ repo, state }: Worktree) {
   }
 }
 
-function start(repo: string, token?: string): Promise<{ port: number; stop: () => void }> {
+function start(repo: string, token?: string, generation?: string): Promise<{ port: number; stop: () => void }> {
   return new Promise((resolvePort, reject) => {
     const compiled = existsSync(join(root, 'server/index.js'));
     const child = fork(join(root, compiled ? 'server/index.js' : 'server/index.ts'), [], {
       cwd: root, detached: true, windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       execArgv: compiled ? [] : ['--import', 'tsx'],
-      env: { ...process.env, ...(token && { DIFF_TOOL_REMOTE_TOKEN: token }), DIFF_TOOL_REPO: repo, HOST: '127.0.0.1', PORT: '0', DIFF_TOOL_MANAGED: '1' },
+      env: { ...process.env, ...(token && { DIFF_TOOL_REMOTE_TOKEN: token, DIFF_TOOL_INSTALL_GENERATION: generation }), DIFF_TOOL_REPO: repo, HOST: '127.0.0.1', PORT: '0', DIFF_TOOL_MANAGED: '1' },
     });
     let errors = '';
     child.stderr?.on('data', chunk => { errors = (errors + chunk).slice(-2000); });
@@ -154,6 +180,8 @@ export function openBrowser(url: URL) {
     return;
   }
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^DIFF_TOOL_/i.test(key)));
+  env.DIFF_TOOL_SETUP_NODE = process.execPath;
+  env.DIFF_TOOL_SETUP_CLI = join(root, ...(import.meta.url.endsWith('.ts') ? ['dist'] : []), 'bin', 'diff-tool.js');
   const app = spawn(native, ['--review-stdin'], { env, detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
   app.once('error', () => { process.stderr.write(NATIVE_UNAVAILABLE_MESSAGE); });
   app.stdin.on('error', () => { /* The app may close before reading. */ });
@@ -161,8 +189,19 @@ export function openBrowser(url: URL) {
   app.unref();
 }
 
+async function waitForRunningServer(tree: Worktree) {
+  const deadline = Date.now() + 8000;
+  for (;;) {
+    try { return await runningServer(tree); }
+    catch (error) {
+      if (!(error instanceof PreviousInstall) || !error.retiresAutomatically || Date.now() >= deadline) throw error;
+      await delay(250);
+    }
+  }
+}
+
 export async function launch(tree: Worktree): Promise<string> {
-  const running = await runningServer(tree);
+  const running = await waitForRunningServer(tree);
   if (running) return running;
   mkdirSync(tree.state, { recursive: true });
   // Serialize simultaneous launches before either process opens the dispatch database.
@@ -181,11 +220,11 @@ export async function launch(tree: Worktree): Promise<string> {
     }
   }
   try {
-    const existing = await runningServer(tree);
+    const existing = await waitForRunningServer(tree);
     if (existing) return existing;
     const session = remoteSession(tree.repo);
     const token = session && randomBytes(32).toString('hex');
-    const { port, stop } = await start(tree.repo, token);
+    const { port, stop } = await start(tree.repo, token, session ? installedGeneration() : undefined);
     const origin = `http://127.0.0.1:${port}`;
     try {
       if (session && token) {

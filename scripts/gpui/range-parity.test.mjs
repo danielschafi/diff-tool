@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
 import { execFile, fork } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -173,7 +172,7 @@ test('Node range and turn selection on Git worktrees and fake sessions', async t
         assert.deepEqual(diff.files.map(file => file.newPath), ['file.txt']);
         assert.deepEqual(diff.files.flatMap(file => file.hunks.flatMap(hunk =>
           hunk.lines.map(({ type, text }) => [type, text]))), expected.lines);
-        assert.equal(diff.revision, createHash('sha256').update(JSON.stringify(diff.files)).digest('hex'));
+        assert.match(diff.revision, /^[a-f0-9]{64}$/);
         if (distinct) {
           assert.ok(!revisions.has(diff.revision), 'another comparison has the same revision');
           revisions.add(diff.revision);

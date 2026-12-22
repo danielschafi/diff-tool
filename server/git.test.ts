@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -17,6 +17,92 @@ async function fixture() {
   git(dir, 'config', 'user.email', 'test@example.invalid');
   return dir;
 }
+
+test('expanded context preserves review ID and previews come from the selected Git trees', async () => {
+  const dir = await fixture();
+  try {
+    const lines = Array.from({ length: 60 }, (_, i) => `line ${i}`);
+    const before = await readFile(new URL('../fixtures/images/sample.png', import.meta.url));
+    const after = await readFile(new URL('../fixtures/images/sample.jpg', import.meta.url));
+    await mkdir(join(dir, 'folder b'));
+    await writeFile(join(dir, 'lines.txt'), lines.join('\n'));
+    await writeFile(join(dir, 'folder b/path.png'), before);
+    const renamed = Buffer.concat([after, Buffer.from([0])]);
+    await writeFile(join(dir, 'rename.jpg'), renamed);
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-m', 'before');
+    lines[30] = 'changed';
+    await writeFile(join(dir, 'lines.txt'), lines.join('\n'));
+    await writeFile(join(dir, 'folder b/path.jpg'), after);
+    git(dir, 'rm', 'folder b/path.png');
+    git(dir, 'mv', 'rename.jpg', 'moved.jpg');
+    git(dir, 'add', '.');
+    git(dir, 'commit', '-m', 'after');
+    await writeFile(join(dir, 'folder b/path.jpg'), 'not the committed image');
+    const normal = await getDiff(dir, { source: 'commit' });
+    const expanded = await getDiff(dir, { source: 'commit', context: 20, previews: true });
+    assert.equal(expanded.id, normal.id);
+    assert.equal(expanded.revision, normal.revision);
+    assert.equal(normal.files.find(f => f.newPath === 'lines.txt')?.hunks[0].lines.length, 8);
+    assert.equal(expanded.files.find(f => f.newPath === 'lines.txt')?.hunks[0].lines.length, 42);
+    const image = (path: string) => {
+      const file = expanded.files.find(f => f.newPath === path);
+      assert.ok(file, path);
+      return expanded.previews?.[file.id];
+    };
+    assert.deepEqual(image('folder b/path.png'), { before: before.toString('base64') });
+    assert.deepEqual(image('folder b/path.jpg'), { after: after.toString('base64') });
+    assert.deepEqual(image('moved.jpg'), { before: renamed.toString('base64'), after: renamed.toString('base64') });
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('a live image poll returns only the changed snapshot', async () => {
+  const dir = await fixture();
+  const { createApp } = await import('./index.js');
+  const { openStore } = await import('./store.js');
+  const store = await openStore(dir);
+  const app = await createApp(dir, store);
+  try {
+    const png = await readFile(new URL('../fixtures/images/sample.png', import.meta.url));
+    await writeFile(join(dir, 'live.png'), png);
+    const path = '/api/diff?source=worktree';
+    const initial = (await app.inject(path)).json();
+    assert.deepEqual(initial.previews[initial.files[0].id], { after: png.toString('base64') });
+    const unchanged = await app.inject(`${path}&knownRevision=${initial.revision}`);
+    assert.equal(unchanged.statusCode, 200);
+    assert.equal(unchanged.body, 'null');
+    const jpeg = await readFile(new URL('../fixtures/images/sample.jpg', import.meta.url));
+    await writeFile(join(dir, 'next.jpg'), jpeg);
+    const changed = (await app.inject(`${path}&knownRevision=${initial.revision}`)).json();
+    assert.notEqual(changed.revision, initial.revision);
+    const next = changed.files.find((f: {newPath: string}) => f.newPath === 'next.jpg');
+    assert.deepEqual(changed.previews[next.id], { after: jpeg.toString('base64') });
+  } finally {
+    await app.close();
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('preview byte limits keep the diff when optional images would exceed the response cap', async () => {
+  const dir = await fixture();
+  try {
+    const png = await readFile(new URL('../fixtures/images/sample.png', import.meta.url));
+    const mib = 1024 * 1024;
+    for (const [name, size] of [['a.png', 3 * mib + 1], ['b.png', 3 * mib], ['c.png', 3 * mib], ['d.png', 1]] as const) {
+      await writeFile(join(dir, name), Buffer.concat([png, Buffer.alloc(size - Math.min(size, png.length))]));
+    }
+    const diff = await getDiff(dir, { source: 'worktree', previews: true });
+    const images = diff.files.filter(f => diff.previews?.[f.id]);
+    assert.deepEqual(images.map(f => f.newPath), ['b.png', 'c.png']);
+    // Three ASCII lines produce a JSON response just under 32 MiB without previews.
+    await writeFile(join(dir, 'text.txt'), `${'x'.repeat(11 * mib)}\n${'x'.repeat(11 * mib)}\n${'x'.repeat(10 * mib - 256 * 1024)}\n`);
+    const large = await getDiff(dir, { source: 'worktree', previews: true });
+    assert.ok(large.files.some(f => f.newPath === 'text.txt'));
+    assert.ok(Buffer.byteLength(JSON.stringify(large)) <= 32 * mib);
+    assert.deepEqual(large.files.filter(f => large.previews?.[f.id]).map(f => f.newPath), ['d.png']);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
 
 test('worktree diff includes staged, unstaged, and untracked content without changing the index', async () => {
   const dir = await fixture();
@@ -119,14 +205,18 @@ test('submodule files use reviewable root-relative paths and respect comparison 
     git(parent, 'commit', '-am', 'add module');
     const checkout = join(parent, 'lib');
     await writeFile(join(checkout, 'file.txt'), 'two\n');
+    const png = await readFile(new URL('../fixtures/images/sample.png', import.meta.url));
+    await writeFile(join(checkout, 'image.png'), png);
     const dirty = await getDiff(parent, { source: 'worktree' });
     assert.equal(dirty.files[0]?.submodulePath, 'lib');
     assert.equal(dirty.files[0]?.newPath, 'lib/file.txt');
+    git(checkout, 'add', 'image.png');
     git(checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-am', 'two');
     git(parent, 'commit', '-am', 'bump');
     await writeFile(join(checkout, 'file.txt'), 'three\n');
-    const pinned = await getDiff(parent, { source: 'commit' });
-    assert.deepEqual(pinned.files.map(f => f.newPath), ['lib', 'lib/file.txt']);
+    const pinned = await getDiff(parent, { source: 'commit', previews: true });
+    assert.deepEqual(pinned.files.map(f => f.newPath), ['lib', 'lib/file.txt', 'lib/image.png']);
+    assert.deepEqual(pinned.previews?.[pinned.files[2].id], { after: png.toString('base64') });
     assert.equal(pinned.files[1].hunks[0].lines.find(l => l.type === 'add')?.text, 'two');
     git(parent, 'submodule', 'deinit', '-f', '--', 'lib');
     assert.deepEqual((await getDiff(parent, { source: 'commit' })).files.map(f => f.newPath), ['lib']);

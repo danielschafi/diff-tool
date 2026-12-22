@@ -18,7 +18,7 @@
         },
         "body": {
           "id": "$DIFF_ID",
-          "revision": "adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78",
+          "revision": "793819a1aa20b6b869909da7981b5da57d4f8da191f8805630a55e0d2f11eb34",
           "source": "worktree",
           "label": "Current worktree",
           "base": "6033540b97d185862295d492be012a2b07e713e3",

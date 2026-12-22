@@ -7,6 +7,7 @@ import { findRepo, getDiff, listRefSuggestions, listWorktrees, reviewTree, repoI
 import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches } from './herdr.js';
 import { openStore, type Store } from './store.js';
 import { registerPi } from './pi.js';
+import { installGeneration } from '../shared/install-generation.js';
 import type { Anchor, DiffSource, Note } from '../shared/types.js';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -59,7 +60,7 @@ function parseExpectations(
   };
 }
 
-export async function createApp(repo: string, store: Store) {
+export async function createApp(repo: string, store: Store, generation?: string) {
 const remoteToken = process.env.DIFF_TOOL_REMOTE_TOKEN;
 delete process.env.DIFF_TOOL_REMOTE_TOKEN;
 const app = Fastify({ logger: process.env.DIFF_TOOL_LOG === '1', bodyLimit: 2 * 1024 * 1024 });
@@ -68,6 +69,7 @@ app.addHook('onRequest', async (request, reply) => {
   const challenge = request.headers['x-diff-tool-challenge'];
   if (remoteToken && request.method === 'HEAD' && request.url === '/api/health' &&
       typeof challenge === 'string' && /^[a-f0-9]{64}$/.test(challenge)) {
+    if (generation) reply.header('x-diff-tool-generation', generation);
     return reply.code(204).header('x-diff-tool-proof', serviceProof(remoteToken, repoId(repo), challenge)).send();
   }
   if (remoteToken && request.headers['x-diff-tool-token'] !== remoteToken) {
@@ -86,7 +88,7 @@ app.addHook('onRequest', async (request, reply) => {
 });
 
 const pi = registerPi(app, repo, store);
-app.get('/api/health', async () => ({ ok: true, repo, pid: process.pid, pi: 1 }));
+app.get('/api/health', async () => ({ ok: true, repo, pid: process.pid, pi: 1, ...(generation && { installGeneration: generation }) }));
 
 app.get('/api/bootstrap', async request => {
   const direct = pi.sessions(request);
@@ -127,10 +129,16 @@ app.get('/api/diff', async (request, reply) => {
     if (turn && !pi.canAccess(request, turn)) return reply.code(404).send({ error: 'Turn not found' });
     const selected = await reviewTree(repo, q.worktree);
     if (source === 'turn' && selected !== repo) return reply.code(400).send({ error: 'Agent turns belong to the original worktree' });
-    return await getDiff(selected, {
+    const comparison = {
       source, target: q.target, base: q.base, turnId: q.turnId,
+      context: q.context === '20' ? 20 as const : 3 as const, previews: true,
       beforeTree: turn?.beforeTree, afterTree: turn?.afterTree ?? undefined,
-    });
+    };
+    if (source === 'worktree' && typeof q.knownRevision === 'string') {
+      const diff = await getDiff(selected, comparison, q.knownRevision);
+      return diff ?? reply.type('application/json').send('null');
+    }
+    return await getDiff(selected, comparison);
   } catch (error) {
     return reply.code(400).send({ error: error instanceof Error ? error.message : String(error) });
   }
@@ -291,7 +299,10 @@ const isEntry = !!process.argv[1] && realpathSync(fileURLToPath(import.meta.url)
 if (isEntry) {
   const repo = await findRepo(process.env.DIFF_TOOL_REPO || process.cwd());
   const store = await openStore(repo);
-  const app = await createApp(repo, store);
+  const generation = !import.meta.url.endsWith('.ts') && process.env.DIFF_TOOL_MANAGED === '1' && process.env.DIFF_TOOL_REMOTE_TOKEN
+    ? process.env.DIFF_TOOL_INSTALL_GENERATION : undefined;
+  const installMarker = new URL('../../.authenticated', import.meta.url);
+  const app = await createApp(repo, store, generation);
   const port = Number(process.env.PORT || 3000);
   const host = process.env.HOST || '127.0.0.1';
   let lastActivity = Date.now();
@@ -303,6 +314,11 @@ if (isEntry) {
   let retryInProgress = false;
   const retryTimer = setInterval(async () => {
     if (retryInProgress) return;
+    const installed = generation && installGeneration(installMarker);
+    if (installed && installed !== generation) {
+      await shutdown();
+      return;
+    }
     if (managed && Date.now() - lastActivity > 30 * 60_000 && !store.listQueuedDispatches().length) {
       await shutdown();
       return;

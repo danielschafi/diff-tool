@@ -610,6 +610,7 @@ fn bootstrap_json(turns: Vec<Turn>, sessions: Vec<Session>) -> String {
 
 fn diff_json(source: DiffSource, turn_id: &str) -> String {
     serde_json::to_string(&DiffResponse {
+        previews: Default::default(),
         id: format!("diff-{turn_id}"),
         revision: "revision".to_string(),
         source,

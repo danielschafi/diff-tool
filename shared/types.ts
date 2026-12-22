@@ -34,6 +34,8 @@ export interface DiffResponse {
   base: string;
   target: string;
   files: DiffFile[];
+  /** Snapshot image blobs, keyed by file ID, in base64. */
+  previews?: Record<string, { before?: string; after?: string }>;
   summary: { files: number; additions: number; deletions: number };
 }
 

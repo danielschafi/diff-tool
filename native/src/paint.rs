@@ -10,6 +10,10 @@ use gpui::{
 use gpui_kit::component::ActiveTheme;
 use std::rc::Rc;
 const LINE_HEIGHT: f32 = 21.;
+
+pub fn line_height() -> gpui::Pixels {
+    px(LINE_HEIGHT)
+}
 const FONT_SIZE: f32 = 13.;
 const GUTTER_WIDTH: f32 = 40.;
 const ACTION_WIDTH: f32 = 20.;
@@ -45,7 +49,7 @@ pub struct RowView<'a> {
 /// Render a file, hunk or unified/split line row from the real wire diff.
 pub fn row(diff: &DiffResponse, row: Row, view: RowView<'_>, cx: &App) -> AnyElement {
     match (row, view.split) {
-        (Row::File { file }, _) => file_row(diff.files.get(file), cx),
+        (Row::File { file }, _) => file_row(diff.files.get(file), view.highlights, cx),
         (Row::Hunk { file, hunk }, _) => hunk_row(diff, file, hunk, cx),
         (
             Row::Line {
@@ -98,7 +102,7 @@ fn no_text_diff(file: &DiffFile) -> bool {
     file.hunks.is_empty()
 }
 
-fn file_row(file: Option<&DiffFile>, cx: &App) -> AnyElement {
+fn file_row(file: Option<&DiffFile>, highlights: Option<&Highlights>, cx: &App) -> AnyElement {
     let Some(file) = file else {
         return div().into_any_element();
     };
@@ -128,7 +132,23 @@ fn file_row(file: Option<&DiffFile>, cx: &App) -> AnyElement {
     let removed = div().flex_none().text_color(theme.danger);
     header = header.child(removed.child(format!("-{}", file.deletions)));
     el = el.child(header);
-    if no_text_diff(file) {
+    if let Some(images) = highlights.and_then(|h| h.previews.get(&file.id)) {
+        el = el.child(
+            div()
+                .flex()
+                .w_full()
+                .gap_2()
+                .p_2()
+                .children(images.iter().map(|(label, image)| {
+                    div().flex_1().min_w_0().text_sm().child(*label).child(
+                        gpui::img(image.clone())
+                            .w_full()
+                            .h(px(260.))
+                            .object_fit(gpui::ObjectFit::Contain),
+                    )
+                })),
+        );
+    } else if no_text_diff(file) {
         let message = div().w_full().min_w_0().px_3().py_2().text_sm();
         el = el.child(
             message
@@ -690,6 +710,7 @@ mod tests {
         use crate::wire::AnchorSide::{New, Old};
 
         let diff = DiffResponse {
+            previews: Default::default(),
             id: "d".into(),
             revision: "r".into(),
             source: DiffSource::Worktree,
@@ -815,6 +836,7 @@ mod tests {
     #[test]
     fn meta_lines_are_painted_once_full_width() {
         let diff = DiffResponse {
+            previews: Default::default(),
             id: "d".into(),
             revision: "r".into(),
             source: DiffSource::Worktree,
@@ -911,6 +933,7 @@ mod tests {
 
     fn single_line_diff(text: &str) -> DiffResponse {
         DiffResponse {
+            previews: Default::default(),
             id: "d".into(),
             revision: "r".into(),
             source: DiffSource::Worktree,
