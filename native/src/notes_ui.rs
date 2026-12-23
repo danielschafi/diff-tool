@@ -93,8 +93,20 @@ fn relocated_hint_for(
 /// Resolve each note's marker against the diff files and map it to its rendered
 /// row index in `rows`. Notes whose marker returns `None` go into `detached`.
 pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayout {
+    place_visible_notes(notes, files, rows, None)
+}
+
+pub fn place_visible_notes(
+    notes: &[Note],
+    files: &[DiffFile],
+    rows: &[Row],
+    hidden: Option<&std::collections::HashSet<String>>,
+) -> NoteLayout {
     let mut layout = NoteLayout::default();
     for (note_ix, note) in notes.iter().enumerate() {
+        if is_hidden(note, hidden) {
+            continue;
+        }
         let Some(marker) = resolve_marker(&note.anchor, files) else {
             layout.detached.push(note_ix);
             continue;
@@ -132,12 +144,17 @@ pub fn mode_badge_label(mode: NoteMode) -> &'static str {
     }
 }
 
-fn has_agent_response(note: &Note) -> bool {
-    note.answer.is_some() || note.reply.is_some()
+pub fn is_hidden(note: &Note, hidden: Option<&std::collections::HashSet<String>>) -> bool {
+    is_resolved(note) && hidden.is_some_and(|ids| ids.contains(&note.id))
+}
+
+pub fn is_resolved(note: &Note) -> bool {
+    note.status == NoteStatus::Answered
+        || (note.status == NoteStatus::Sent && (note.answer.is_some() || note.reply.is_some()))
 }
 
 pub fn status_badge_label(note: &Note) -> &'static str {
-    if note.status == NoteStatus::Answered || has_agent_response(note) {
+    if is_resolved(note) {
         return "Answered";
     }
     match note.status {
@@ -193,6 +210,7 @@ pub struct NoteCardProps<'a> {
     pub target_label: Option<String>,
     pub relocated_hint: Option<String>,
     pub busy: bool,
+    pub active: bool,
     pub show_anchor_snippet: bool,
     pub on_edit: Option<NoteCallback>,
     pub on_delete: Option<NoteCallback>,
@@ -216,9 +234,8 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
             .child(mode_badge_label(note.mode)),
     };
     let status_label = status_badge_label(note);
-    let answered = note.status == NoteStatus::Answered || has_agent_response(note);
-    let status_tag = if answered {
-        Tag::success().small().child(status_label)
+    let status_tag = if is_resolved(note) {
+        Tag::success().outline().small().child(status_label)
     } else {
         match note.status {
             NoteStatus::Draft => Tag::secondary().small().child(status_label),
@@ -311,7 +328,11 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         .p_3()
         .rounded(theme.radius)
         .border_1()
-        .border_color(theme.border)
+        .border_color(if props.active {
+            theme.success
+        } else {
+            theme.border
+        })
         .bg(theme.muted.opacity(0.3))
         .text_color(theme.foreground)
         .child(header);
@@ -355,11 +376,7 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         NoteMode::Change => note.reply.as_deref().or(note.answer.as_deref()),
     };
     if let Some(reply) = agent_reply {
-        let reply_label = if note.mode == NoteMode::Ask {
-            "Agent answer"
-        } else {
-            "Agent reply"
-        };
+        let reply_label = "Agent response";
         let note_id = note.id.clone();
         card = card.child(
             v_flex()

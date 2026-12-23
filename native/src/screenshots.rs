@@ -116,7 +116,7 @@ fn capture_baseline() {
         .expect("open headless window");
     let any_window: AnyWindowHandle = window.into();
     let review = review_entity.expect("review entity");
-
+    capture_window(&mut cx, any_window, &out_dir, "welcome.png");
     cx.update_window(any_window, |_, window, cx| {
         review.update(cx, |view, cx| {
             view.link.update(cx, |input, cx| {
@@ -144,6 +144,19 @@ fn capture_baseline() {
     );
 
     capture_window(&mut cx, any_window, &out_dir, "baseline-18-unified.png");
+    cx.update(|cx| {
+        review.update(cx, |view, cx| {
+            view.setup_open = true;
+            cx.notify();
+        })
+    });
+    capture_window(&mut cx, any_window, &out_dir, "setup.png");
+    cx.update(|cx| {
+        review.update(cx, |view, cx| {
+            view.setup_open = false;
+            cx.notify();
+        })
+    });
 
     cx.update_window(any_window, |_, _, cx| {
         review.update(cx, |view, cx| view.toggle_layout(cx));
@@ -156,6 +169,10 @@ fn capture_baseline() {
         menus::set_theme(gpui_kit::component::ThemeMode::Dark, window, cx);
     })
     .expect("switch dark theme");
+    cx.update_window(any_window, |_, window, cx| {
+        window.simulate_mouse_move(gpui::point(px(920.), px(112.)), cx)
+    })
+    .unwrap();
     capture_window(&mut cx, any_window, &out_dir, "baseline-18-dark.png");
     cx.update(|cx| {
         review.update(cx, |view, cx| {
@@ -297,6 +314,55 @@ fn capture_stage_c() {
     }
     cx.forbid_parking();
     capture_window(&mut cx, any_window, &out_dir, "stage-c-split.png");
+    cx.update_window(any_window, |_, window, cx| {
+        menus::set_theme(gpui_kit::component::ThemeMode::Dark, window, cx);
+        review.update(cx, |view, cx| view.step_answer(false, cx));
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "answers-dark.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.loaded.as_ref().unwrap().list.scroll_to(ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        });
+        window.simulate_mouse_move(gpui::point(px(950.), px(120.)), cx);
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "comment-hover.png");
+    cx.update(|cx| {
+        review.update(cx, |view, cx| {
+            view.loaded.as_ref().unwrap().list.scroll_by(px(21.));
+            cx.notify();
+        })
+    });
+    capture_window(&mut cx, any_window, &out_dir, "comment-scroll.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.answer_id = None;
+            view.open_search(&keys::SearchDiff, window, cx);
+        })
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "search-dark.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.close_search(window, cx);
+            view.open_palette(window, cx);
+        })
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "commands-dark.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| {
+            view.close_palette(window, cx);
+            view.open_delivery(cx);
+        })
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "batch-dark.png");
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }

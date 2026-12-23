@@ -284,19 +284,36 @@ fn action_slot(
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(18.))
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(gpui::transparent_black())
-            .group_hover(COMMENT_GROUP, |s| {
-                s.bg(theme.primary).text_color(theme.primary_foreground)
-            })
-            .hover(|s| s.bg(theme.primary_hover))
+            .opacity(0.)
+            .bg(theme.muted_foreground.opacity(0.22))
+            .group_hover(COMMENT_GROUP, |s| s.opacity(1.))
+            .hover(|s| s.opacity(1.).bg(theme.muted_foreground.opacity(0.35)))
             .cursor_pointer()
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
                 comment(position, event.modifiers().shift, window, cx);
             })
-            .child("+"),
+            .child(
+                div()
+                    .relative()
+                    .size(px(12.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .w_full()
+                            .h(px(2.))
+                            .bg(theme.foreground),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.))
+                            .h_full()
+                            .w(px(2.))
+                            .bg(theme.foreground),
+                    ),
+            ),
     )
     .into_any_element()
 }

@@ -13,6 +13,8 @@ pub struct UiState {
     #[serde(default)]
     pub reviewed: HashMap<String, Vec<String>>,
     #[serde(default)]
+    pub hidden_answers: HashMap<String, std::collections::HashSet<String>>,
+    #[serde(default)]
     pub split: bool,
     /// `false` scrolls continuously through every file; `true` shows one file.
     #[serde(default)]

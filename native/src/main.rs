@@ -10,6 +10,7 @@ mod palette;
 mod probe;
 #[cfg(all(test, target_os = "macos"))]
 mod screenshots;
+mod search;
 mod setup;
 mod stream;
 
@@ -158,6 +159,16 @@ struct Loaded {
 }
 
 impl Loaded {
+    fn answer_scope(&self) -> String {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::hash::DefaultHasher::new();
+        self.bootstrap.repo.path.hash(&mut hash);
+        format!("{:016x}", hash.finish())
+    }
+
+    fn hidden<'a>(&self, store: &'a UiState) -> Option<&'a std::collections::HashSet<String>> {
+        store.hidden_answers.get(&self.answer_scope())
+    }
     fn capture_scroll_anchor(&self) -> ScrollAfterIndex {
         let anchor = self.list.logical_scroll_top();
         let old_row = self.rows.get(anchor.item_ix).copied();
@@ -310,6 +321,8 @@ struct Review {
     ref_error: Option<String>,
     target_input: Entity<InputState>,
     base_input: Entity<InputState>,
+    search: search::Search,
+    search_input: Entity<InputState>,
     file_filter: Entity<InputState>,
     file_query: String,
     selected_session: SelectedSession,
@@ -507,6 +520,21 @@ impl Review {
         let target_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Current revision (HEAD)"));
         let base_input = cx.new(|cx| InputState::new(window, cx).placeholder("Use default"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search in files…"));
+        cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.search
+                        .update_query(&this.search_input.read(cx).value());
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.step_search(false, cx),
+                _ => {}
+            },
+        )
+        .detach();
         let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a file…"));
         cx.subscribe_in(
             &file_filter,
@@ -612,6 +640,8 @@ impl Review {
             ref_error: None,
             target_input,
             base_input,
+            search_input,
+            search: Default::default(),
             file_filter,
             file_query: String::new(),
             selected_session: SelectedSession::Unselected,
@@ -1011,7 +1041,12 @@ impl Review {
             remap_context_scroll_row(&old_diff, old, old_origin, &displayed, &new_rows)
         });
         let has_detached_composer = self.has_detached_new_composer();
-        let layout = notes_ui::place_notes(&self.notes, &displayed.files, &new_rows);
+        let layout = notes_ui::place_visible_notes(
+            &self.notes,
+            &displayed.files,
+            &new_rows,
+            loaded.hidden(&self.store),
+        );
         let has_detached = !layout.detached.is_empty() || has_detached_composer;
         let count = new_rows.len() + usize::from(has_detached);
         let displayed = Arc::new(displayed);
@@ -1644,6 +1679,9 @@ impl Review {
         self.selected_session = SelectedSession::Unselected;
         self.pending_session = None;
         self.reset_comparison(window, cx);
+        self.search = Default::default();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         self.file_query.clear();
         self.file_filter
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -1703,7 +1741,12 @@ impl Review {
                 let Some(loaded) = &mut view.loaded else {
                     return;
                 };
-                let layout = notes_ui::place_notes(&view.notes, &loaded.diff.files, &new_rows);
+                let layout = notes_ui::place_visible_notes(
+                    &view.notes,
+                    &loaded.diff.files,
+                    &new_rows,
+                    loaded.hidden(&view.store),
+                );
                 let has_detached = !layout.detached.is_empty() || has_detached_composer;
                 let count = new_rows.len() + usize::from(has_detached);
                 loaded
@@ -1999,7 +2042,13 @@ impl Review {
     }
 
     fn palette_snapshot(&self, cx: &App) -> palette::Snapshot {
+        let hidden = self.loaded.as_ref().and_then(|l| l.hidden(&self.store));
         palette::Snapshot {
+            can_clear: self
+                .notes
+                .iter()
+                .any(|n| notes_ui::is_resolved(n) && !notes_ui::is_hidden(n, hidden)),
+            can_restore: hidden.is_some_and(|ids| !ids.is_empty()),
             has_review: self.phase == Phase::Loaded && self.loaded.is_some(),
             split: self.split,
             single_file: self.single_file,
@@ -2028,6 +2077,9 @@ impl Review {
                 self.setup
                     .update(cx, |setup, cx| setup.focus_target(window, cx));
             }
+            palette::CommandId::SearchDiff => self.open_search(&keys::SearchDiff, window, cx),
+            palette::CommandId::ClearAnswers => self.set_answers_hidden(true, cx),
+            palette::CommandId::RestoreAnswers => self.set_answers_hidden(false, cx),
             palette::CommandId::FocusFileSearch => {
                 self.on_focus_file_search(&keys::FocusFileSearch, window, cx);
             }
@@ -2131,6 +2183,16 @@ impl Review {
             return;
         }
         if self.phase != Phase::Loaded || self.loaded.is_none() {
+            return;
+        }
+        if self.search.open
+            && self
+                .search_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            self.close_search(window, cx);
             return;
         }
         if self
@@ -2379,7 +2441,12 @@ impl Review {
         };
         let scroll_top = loaded.list.logical_scroll_top();
         let rows_len = loaded.rows.len();
-        let layout = notes_ui::place_notes(&self.notes, &loaded.diff.files, &loaded.rows);
+        let layout = notes_ui::place_visible_notes(
+            &self.notes,
+            &loaded.diff.files,
+            &loaded.rows,
+            loaded.hidden(&self.store),
+        );
         let has_detached = !layout.detached.is_empty() || self.has_detached_new_composer();
         let current_count = loaded.list.item_count();
         if has_detached && current_count == rows_len {
@@ -2777,7 +2844,12 @@ impl Review {
                         )
                     }
                 });
-                let layout = notes_ui::place_notes(&self.notes, &displayed.files, &new_rows);
+                let layout = notes_ui::place_visible_notes(
+                    &self.notes,
+                    &displayed.files,
+                    &new_rows,
+                    loaded.hidden(&self.store),
+                );
                 let has_detached = !layout.detached.is_empty() || has_detached_composer;
                 let count = new_rows.len() + usize::from(has_detached);
                 loaded
@@ -3881,12 +3953,40 @@ impl Review {
         }
     }
 
-    fn step_answer(&mut self, previous: bool, cx: &mut Context<Self>) {
-        let answers: Vec<_> = self
-            .notes
+    fn set_answers_hidden(&mut self, hide: bool, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let key = loaded.answer_scope();
+        if hide {
+            let ids = self.store.hidden_answers.entry(key).or_default();
+            ids.extend(
+                self.notes
+                    .iter()
+                    .filter(|n| notes_ui::is_resolved(n))
+                    .map(|n| n.id.clone()),
+            );
+            self.answer_id = None;
+        } else {
+            self.store.hidden_answers.remove(&key);
+        }
+        self.save_store(cx);
+        self.sync_list_for_notes();
+        cx.notify();
+    }
+
+    fn visible_answers(&self) -> Vec<&Note> {
+        let hidden = self.loaded.as_ref().and_then(|l| l.hidden(&self.store));
+        self.notes
             .iter()
-            .filter(|note| note.answer.is_some() || note.reply.is_some())
-            .collect();
+            .filter(|n| {
+                (n.answer.is_some() || n.reply.is_some()) && !notes_ui::is_hidden(n, hidden)
+            })
+            .collect()
+    }
+
+    fn step_answer(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let answers = self.visible_answers();
         if answers.is_empty() {
             return;
         }
@@ -3899,12 +3999,13 @@ impl Review {
             current.map_or(0, |i| (i + 1) % answers.len())
         };
         let note = answers[index];
+        let marker = self
+            .loaded
+            .as_ref()
+            .and_then(|l| resolve_marker(&note.anchor, &l.diff.files));
         self.answer_id = Some(note.id.clone());
         cx.notify();
-        let Some(loaded) = &self.loaded else {
-            return;
-        };
-        let Some(marker) = resolve_marker(&note.anchor, &loaded.diff.files) else {
+        let Some(marker) = marker else {
             return;
         };
         let pos = Position {
@@ -3913,6 +4014,10 @@ impl Review {
             line: marker.end_row,
             side: marker.side,
         };
+        self.jump_to_line(pos, cx);
+    }
+
+    fn jump_to_line(&mut self, pos: Position, cx: &mut Context<Self>) {
         // Keep an inline composer visible on its page. The Answers panel can
         // still show the selected response without jumping to its anchor.
         if self.single_file && self.composer_on_other_file(pos.file) {
@@ -4375,18 +4480,9 @@ impl Review {
         let session_popover = self.connection.is_some().then(|| {
             Popover::new("session-picker")
                 .trigger(
-                    if self.selected_session == SelectedSession::Manual {
-                        Button::new("session")
-                            .ghost()
-                            .small()
-                            .h(px(28.))
-                            .accessibility_label("Recipients and captured turns")
-                            .tooltip("Recipients and captured turns")
-                            .child(menus::glyph("icons/chevron-down.svg").size(px(12.)))
-                    } else {
-                        menus::toolbar_button("session", "icons/send.svg", &session_label, cx)
-                    }
-                    .debug_selector(|| "session-picker".into()),
+                    menus::toolbar_button("session", "icons/send.svg", &session_label, cx)
+                        .tooltip("Recipients and captured turns")
+                        .debug_selector(|| "session-picker".into()),
                 )
                 .content(move |_, _, cx| {
                     let review = entity_for_session.read(cx);
@@ -4436,11 +4532,7 @@ impl Review {
             .iter()
             .filter(|n| n.status == NoteStatus::Draft)
             .count();
-        let answers: Vec<_> = self
-            .notes
-            .iter()
-            .filter(|note| note.answer.is_some() || note.reply.is_some())
-            .collect();
+        let answers = self.visible_answers();
         let active_answer = answers
             .iter()
             .position(|n| self.answer_id.as_ref() == Some(&n.id));
@@ -4489,7 +4581,22 @@ impl Review {
                 bar.child(
                     Button::new("answers")
                         .small()
-                        .label(format!("Answers ({})", answers.len()))
+                        .ghost()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(accent)
+                                .child("Answers")
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_md()
+                                        .bg(accent.opacity(0.13))
+                                        .child(answers.len().to_string()),
+                                ),
+                        )
                         .debug_selector(|| "answers".into())
                         .on_click(cx.listener(|this, _, _, cx| this.step_answer(false, cx))),
                 )
@@ -4616,8 +4723,12 @@ impl Review {
             })
         };
         let notes: Rc<Vec<Note>> = Rc::new(self.notes.clone());
-        let note_layout: Rc<NoteLayout> =
-            Rc::new(notes_ui::place_notes(&notes, &diff.files, &indexed));
+        let note_layout: Rc<NoteLayout> = Rc::new(notes_ui::place_visible_notes(
+            &notes,
+            &diff.files,
+            &indexed,
+            loaded.hidden(&self.store),
+        ));
         let permitted_sessions: Rc<Vec<diff_tool_native::wire::Session>> = Rc::new(
             self.connection
                 .as_ref()
@@ -4649,6 +4760,7 @@ impl Review {
         let has_detached_new_composer = composer_detached_id.as_deref() == Some("");
 
         let build_note_card = {
+            let answer_id = self.answer_id.clone();
             let entity = entity.clone();
             let note_layout = note_layout.clone();
             let permitted_sessions = permitted_sessions.clone();
@@ -4695,6 +4807,7 @@ impl Review {
                     notes_ui::render_note_card(
                         NoteCardProps {
                             note,
+                            active: answer_id.as_ref() == Some(&note.id),
                             target_label,
                             relocated_hint,
                             busy,
@@ -4998,7 +5111,8 @@ impl Review {
                                             }
                                         }
                                         let mut left_col = div()
-                                            .flex_1()
+                                            .w(gpui::relative(0.5))
+                                            .flex_none()
                                             .min_w_0()
                                             .border_r_1()
                                             .border_color(slot_border);
@@ -5015,7 +5129,8 @@ impl Review {
                                                 })
                                                 .children(left_items);
                                         }
-                                        let mut right_col = div().flex_1().min_w_0();
+                                        let mut right_col =
+                                            div().w(gpui::relative(0.5)).flex_none().min_w_0();
                                         if !right_items.is_empty() {
                                             right_col = right_col
                                                 .flex()
@@ -5133,16 +5248,33 @@ impl Review {
                                 .gap_1p5()
                                 .ml_1()
                                 .text_color(theme.muted_foreground)
-                                .child(menus::glyph("icons/git-branch.svg").size(px(13.)))
+                                .child(div().text_color(theme.muted_foreground).child("/"))
                                 .child(div().flex_1().min_w_0().truncate().child(context)),
                         )
                     }),
             )
+            .when(!compact, |bar| {
+                bar.child(
+                    Button::new("search-diff")
+                        .ghost()
+                        .small()
+                        .h(px(28.))
+                        .accessibility_label("Search in files")
+                        .tooltip("Search in files")
+                        .child(menus::glyph("icons/search.svg").text_color(theme.muted_foreground))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_search(&keys::SearchDiff, window, cx)
+                        })),
+                )
+            })
             .child(compare_popover)
-            .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
             .child(view_popover)
+            .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
+            .children(session_popover)
             .when(
-                self.selected_session == SelectedSession::Manual && session_popover.is_some(),
+                self.selected_session == SelectedSession::Manual
+                    && self.connection.is_some()
+                    && (!compact || drafts > 0),
                 |bar| {
                     let entity = entity.clone();
                     bar.child(
@@ -5151,7 +5283,6 @@ impl Review {
                             .small()
                             .h(px(28.))
                             .debug_selector(|| "copy-all-drafts".into())
-                            .child(menus::glyph("icons/clipboard.svg"))
                             .label(if self.copy_drafts_task.is_some() {
                                 "Copying…"
                             } else {
@@ -5167,7 +5298,7 @@ impl Review {
                     )
                 },
             )
-            .children(session_popover)
+            .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
             .child({
                 let entity = entity.clone();
                 menus::palette_button(cx).on_click(move |_, window, cx| {
@@ -5183,9 +5314,13 @@ impl Review {
             .text_color(theme.foreground)
             // Global actions that must reach the diff view from the file
             // filter as well; the binding contexts keep text-field editing.
+            .on_action(cx.listener(Self::open_search))
             .on_action(cx.listener(Self::on_focus_file_search))
             .on_action(cx.listener(Self::on_return_to_diff))
             .child(toolbar)
+            .when(self.search.open, |body| {
+                body.child(self.search_bar(&loaded.diff, cx))
+            })
             .children((!status_items.is_empty()).then(|| {
                 let mut strip = div()
                     .flex_none()
@@ -5264,24 +5399,40 @@ impl Review {
                 body.child(
                     div()
                         .flex_none()
-                        .px_3()
-                        .py_1()
+                        .px_4()
+                        .py_2()
+                        .bg(theme.muted.opacity(0.28))
                         .border_t_1()
                         .border_color(theme.border)
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_1()
-                                .child(div().flex_1().truncate().child(format!(
-                                    "{} / {} · {}",
-                                    i + 1,
-                                    answers.len(),
-                                    notes_ui::format_anchor_label(&note.anchor)
-                                )))
+                                .mb_1()
+                                .gap_2()
+                                .text_sm()
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(accent)
+                                        .child("Answers"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!(
+                                            "{} of {}  ·  {}",
+                                            i + 1,
+                                            answers.len(),
+                                            notes_ui::format_anchor_label(&note.anchor)
+                                        )),
+                                )
                                 .child(
                                     Button::new("prev-answer")
                                         .small()
+                                        .ghost()
                                         .label("Previous")
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
@@ -5289,12 +5440,19 @@ impl Review {
                                             }),
                                         ),
                                 )
-                                .child(Button::new("next-answer").small().label("Next").on_click(
-                                    cx.listener(|this, _, _, cx| this.step_answer(false, cx)),
-                                ))
+                                .child(
+                                    Button::new("next-answer")
+                                        .small()
+                                        .ghost()
+                                        .label("Next")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_answer(false, cx)
+                                        })),
+                                )
                                 .child(
                                     Button::new("close-answers")
                                         .small()
+                                        .ghost()
                                         .label("Close")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.answer_id = None;
@@ -5305,19 +5463,34 @@ impl Review {
                         .child(
                             div()
                                 .id(("answer-body", i))
-                                .max_h(px(142.))
+                                .max_h(px(180.))
                                 .overflow_y_scroll()
                                 .text_sm()
                                 .child(
                                     div()
-                                        .text_color(theme.muted_foreground)
+                                        .mb_2()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .child(note.body.clone()),
                                 )
                                 .child(
-                                    note.answer
-                                        .clone()
-                                        .or_else(|| note.reply.clone())
-                                        .unwrap_or_default(),
+                                    div()
+                                        .border_l_2()
+                                        .border_color(accent.opacity(0.65))
+                                        .pl_3()
+                                        .py_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(accent)
+                                                .mb_1()
+                                                .child("Agent response"),
+                                        )
+                                        .child(
+                                            note.answer
+                                                .clone()
+                                                .or_else(|| note.reply.clone())
+                                                .unwrap_or_default(),
+                                        ),
                                 ),
                         ),
                 )
@@ -9500,6 +9673,113 @@ mod tests {
     }
 
     #[gpui::test]
+    fn search_diff_lines_and_restore_hidden_answers(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        let path =
+            std::env::temp_dir().join(format!("diff-search-clear-{}.json", std::process::id()));
+        connect_review_with(cx, view.clone(), &stage_c_service(), &path);
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.visible_answers().len(), 2);
+                v.step_answer(false, cx);
+                v.set_answers_hidden(true, cx);
+                assert!(v.answer_id.is_none());
+                assert!(v.visible_answers().is_empty());
+                assert_eq!(v.notes.len(), 3);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.store = state::try_load_from(&path).unwrap();
+                assert!(v.visible_answers().is_empty());
+                let loaded = v.loaded.as_ref().unwrap();
+                let layout = notes_ui::place_visible_notes(
+                    &v.notes,
+                    &loaded.diff.files,
+                    &loaded.rows,
+                    loaded.hidden(&v.store),
+                );
+                assert!(layout.detached.is_empty());
+                assert_eq!(layout.by_row.len(), 1);
+                v.set_answers_hidden(false, cx);
+                assert_eq!(v.visible_answers().len(), 2);
+            })
+        });
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-shift-f"
+        } else {
+            "ctrl-shift-f"
+        });
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(v.search.open);
+            assert!(v.search_input.read(cx).focus_handle(cx).is_focused(window));
+        });
+        cx.simulate_input("STARTPOLL");
+        draw_window(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).search_input.read(cx).value().as_ref(),
+                "STARTPOLL"
+            )
+        });
+        for side in [AnchorSide::Old, AnchorSide::New, AnchorSide::Old] {
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(view.read(cx).selection.unwrap().focus().side, side));
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_single_file(true, cx);
+                v.search_input
+                    .update(cx, |input, cx| input.set_value("find_match", window, cx));
+            });
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.selection.unwrap().focus().file, 1);
+            assert_eq!(v.loaded.as_ref().unwrap().selected_file, 1);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                assert!(!v.search.open);
+                let pos = v.selection.unwrap().focus();
+                v.on_comment_click(pos, false, window, cx);
+                assert!(v.composer.is_some());
+                v.open_search(&keys::SearchDiff, window, cx);
+                v.search_input
+                    .update(cx, |input, cx| input.set_value("}", window, cx));
+                v.step_search(false, cx);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                for previous in [false, true] {
+                    assert_eq!(v.selection.unwrap().focus().file, 1);
+                    assert_eq!(v.selection.unwrap().focus().line, 3);
+                    v.step_search(previous, cx);
+                }
+                assert!(v.composer.is_some());
+            })
+        });
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
     fn search_keystroke_focuses_filter_and_escape_returns(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let url = service_with_gate(multi_diff, None);
@@ -11157,7 +11437,6 @@ mod tests {
         (format!("http://127.0.0.1:{port}/"), state)
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn stage_c_service() -> String {
         use diff_tool_native::wire::{
             Anchor, DiffFile, DiffHunk, DiffLine, DiffLineType, DiffSummary, FileStatus,

@@ -38,6 +38,10 @@ Select **More context** in a hunk header to show up to 20 unchanged lines on eac
 
 Select **Commands** or press **Ctrl+Shift+P** to search commands. On Mac, **⌘⇧P** also works. Use the arrow keys to select a command. Press **Enter** to run it or **Esc** to dismiss the menu.
 
+**Search in files** (**Ctrl+Shift+F** or **⌘⇧F**) searches all lines in the current diff, including removed lines. Press **Enter** to find the next matching line. Select **Previous** to go back. **Ctrl+F** or **⌘F** filters file names instead.
+
+Run **Clear resolved threads** to hide answered questions and requests in the current review. Diff Tool remembers hidden threads locally across restarts. Drafts and unanswered requests stay visible. Run **Restore hidden threads** to show hidden threads for this repository again.
+
 On Mac, **⌘W** closes the window and **⌘Q** quits Diff Tool.
 
 **Copy all** copies all saved drafts in the current review as one prompt. For a subset, open **Batch**, select drafts, and choose **Copy selected**. Copying leaves the drafts unchanged and sends nothing.

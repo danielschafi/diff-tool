@@ -24,6 +24,9 @@ pub type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub enum CommandId {
     ServerSetup,
     FocusFileSearch,
+    SearchDiff,
+    ClearAnswers,
+    RestoreAnswers,
     OpenComposer,
     CopySelection,
     ChangeComparison,
@@ -45,6 +48,8 @@ pub enum CommandId {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Snapshot {
     pub has_review: bool,
+    pub can_clear: bool,
+    pub can_restore: bool,
     pub split: bool,
     pub single_file: bool,
     pub wrap: bool,
@@ -116,6 +121,20 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
                 .disabled(!has_review),
         ),
         (
+            CommandId::ClearAnswers,
+            CommandItem::new()
+                .label("Clear resolved threads")
+                .keywords(["hide", "answered", "answers", "questions", "requests"])
+                .disabled(!snapshot.can_clear),
+        ),
+        (
+            CommandId::RestoreAnswers,
+            CommandItem::new()
+                .label("Restore hidden threads")
+                .keywords(["show", "answers", "questions", "requests"])
+                .disabled(!snapshot.can_restore),
+        ),
+        (
             CommandId::OpenComposer,
             CommandItem::new()
                 .label("Add comment")
@@ -150,6 +169,13 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
             CommandItem::new()
                 .label("Previous file")
                 .keywords(["file", "navigation", "up"])
+                .disabled(!has_review),
+        ),
+        (
+            CommandId::SearchDiff,
+            CommandItem::new()
+                .label("Search in files")
+                .keywords(["find", "diff", "text", "contents"])
                 .disabled(!has_review),
         ),
         (
