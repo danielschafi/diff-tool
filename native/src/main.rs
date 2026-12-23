@@ -4975,19 +4975,20 @@ impl Review {
                     let has_session = note.session_id.as_deref().is_some_and(|s| !s.is_empty());
                     let send_label = (note.status == NoteStatus::Draft && !show_anchor_snippet)
                         .then_some(if has_session { "Preview send" } else { "Copy" });
-                    let on_send = (note.status == NoteStatus::Draft && !show_anchor_snippet).then(|| {
-                        let entity = entity.clone();
-                        let note_id = note.id.clone();
-                        Rc::new(move |_window: &mut Window, cx: &mut App| {
-                            entity.update(cx, |view, cx| {
-                                if has_session {
-                                    view.preview_one_draft(&note_id, cx);
-                                } else {
-                                    view.copy_one_draft(&note_id, cx);
-                                }
-                            });
-                        }) as notes_ui::NoteCallback
-                    });
+                    let on_send =
+                        (note.status == NoteStatus::Draft && !show_anchor_snippet).then(|| {
+                            let entity = entity.clone();
+                            let note_id = note.id.clone();
+                            Rc::new(move |_window: &mut Window, cx: &mut App| {
+                                entity.update(cx, |view, cx| {
+                                    if has_session {
+                                        view.preview_one_draft(&note_id, cx);
+                                    } else {
+                                        view.copy_one_draft(&note_id, cx);
+                                    }
+                                });
+                            }) as notes_ui::NoteCallback
+                        });
                     let on_edit = (note.status == NoteStatus::Draft).then(|| {
                         let entity = entity.clone();
                         let note = note.clone();

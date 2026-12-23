@@ -20,11 +20,13 @@ fn can_send(p: &Preview) -> bool {
             p.destination,
             DeliveryDestination::Pi | DeliveryDestination::Herdr
         )
-        && p.session_id.as_deref().is_some_and(|id| match p.destination {
-            DeliveryDestination::Pi => id.starts_with("pi:"),
-            DeliveryDestination::Herdr => !id.is_empty() && !id.starts_with("pi:"),
-            DeliveryDestination::Copy => false,
-        })
+        && p.session_id
+            .as_deref()
+            .is_some_and(|id| match p.destination {
+                DeliveryDestination::Pi => id.starts_with("pi:"),
+                DeliveryDestination::Herdr => !id.is_empty() && !id.starts_with("pi:"),
+                DeliveryDestination::Copy => false,
+            })
         && p.notes.iter().all(|n| {
             n.status == NoteStatus::Draft
                 && n.session_id == p.session_id

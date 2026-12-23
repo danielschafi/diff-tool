@@ -477,10 +477,7 @@ impl Review {
                                     cx.listener(move |v, _, _, cx| v.copy_one_draft(&copy_id, cx)),
                                 ),
                         );
-                    if n.session_id
-                        .as_deref()
-                        .is_some_and(|s| !s.is_empty())
-                    {
+                    if n.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
                         actions = actions.child(
                             Button::new(format!("review-preview-{id}"))
                                 .small()
