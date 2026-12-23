@@ -11,6 +11,8 @@ use gpui::{
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IndexPath,
     command::{Command as CommandView, CommandItem, CommandState},
+    h_flex,
+    kbd::Kbd,
 };
 use std::rc::Rc;
 
@@ -97,10 +99,84 @@ fn setup_keywords() -> Vec<&'static str> {
     keywords
 }
 
+fn shortcut(command: CommandId) -> Option<&'static str> {
+    match command {
+        CommandId::FocusFileSearch => Some(if cfg!(target_os = "macos") {
+            "⌘F"
+        } else {
+            "Ctrl+F"
+        }),
+        CommandId::SearchDiff => Some(if cfg!(target_os = "macos") {
+            "⌘⇧F"
+        } else {
+            "Ctrl+Shift+F"
+        }),
+        CommandId::OpenComposer => Some("C"),
+        CommandId::CopySelection => Some(if cfg!(target_os = "macos") {
+            "⌘C"
+        } else {
+            "Ctrl+C"
+        }),
+        CommandId::NextFile => Some(if cfg!(target_os = "macos") {
+            "⇧⌥↓"
+        } else {
+            "Shift+Alt+↓"
+        }),
+        CommandId::PreviousFile => Some(if cfg!(target_os = "macos") {
+            "⇧⌥↑"
+        } else {
+            "Shift+Alt+↑"
+        }),
+        CommandId::NextHunk => Some(if cfg!(target_os = "macos") {
+            "⌥↓"
+        } else {
+            "Alt+↓"
+        }),
+        CommandId::PreviousHunk => Some(if cfg!(target_os = "macos") {
+            "⌥↑"
+        } else {
+            "Alt+↑"
+        }),
+        CommandId::NextSymbol => Some("F1"),
+        CommandId::PreviousSymbol => Some(if cfg!(target_os = "macos") {
+            "⇧F1"
+        } else {
+            "Shift+F1"
+        }),
+        CommandId::ServerSetup
+        | CommandId::ClearAnswers
+        | CommandId::RestoreAnswers
+        | CommandId::ChangeComparison
+        | CommandId::ToggleLayout
+        | CommandId::ToggleFileMode
+        | CommandId::ToggleWrap
+        | CommandId::ToggleContext
+        | CommandId::ToggleTheme
+        | CommandId::Disconnect => None,
+    }
+}
+
 fn command_at(commands: &[CommandId], index: IndexPath) -> Option<CommandId> {
     (index.section == 0)
         .then(|| commands.get(index.row).copied())
         .flatten()
+}
+
+fn labelled_item(command: CommandId, label: &'static str) -> CommandItem {
+    let mut item = CommandItem::new().label(label);
+    if let Some(keys) = shortcut(command) {
+        item = item.child(move |_, _| {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(Kbd::label(keys))
+        });
+    }
+    item
 }
 
 fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
@@ -115,8 +191,7 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
         ),
         (
             CommandId::FocusFileSearch,
-            CommandItem::new()
-                .label("Find file")
+            labelled_item(CommandId::FocusFileSearch, "Find file")
                 .keywords(["search", "filter", "files", "file"])
                 .disabled(!has_review),
         ),
@@ -136,15 +211,13 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
         ),
         (
             CommandId::OpenComposer,
-            CommandItem::new()
-                .label("Add comment")
+            labelled_item(CommandId::OpenComposer, "Add comment")
                 .keywords(["comment", "note", "feedback", "compose", "draft"])
                 .disabled(!has_review || snapshot.composer_open),
         ),
         (
             CommandId::CopySelection,
-            CommandItem::new()
-                .label("Copy selection")
+            labelled_item(CommandId::CopySelection, "Copy selection")
                 .keywords(["clipboard", "copy", "code", "lines"])
                 .disabled(!snapshot.can_copy),
         ),
@@ -159,50 +232,43 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
         ),
         (
             CommandId::NextFile,
-            CommandItem::new()
-                .label("Next file")
+            labelled_item(CommandId::NextFile, "Next file")
                 .keywords(["file", "navigation", "down"])
                 .disabled(!has_review),
         ),
         (
             CommandId::PreviousFile,
-            CommandItem::new()
-                .label("Previous file")
+            labelled_item(CommandId::PreviousFile, "Previous file")
                 .keywords(["file", "navigation", "up"])
                 .disabled(!has_review),
         ),
         (
             CommandId::SearchDiff,
-            CommandItem::new()
-                .label("Search in files")
+            labelled_item(CommandId::SearchDiff, "Search in files")
                 .keywords(["find", "diff", "text", "contents"])
                 .disabled(!has_review),
         ),
         (
             CommandId::NextHunk,
-            CommandItem::new()
-                .label("Next hunk")
+            labelled_item(CommandId::NextHunk, "Next hunk")
                 .keywords(["change", "block", "navigation"])
                 .disabled(!has_review),
         ),
         (
             CommandId::PreviousHunk,
-            CommandItem::new()
-                .label("Previous hunk")
+            labelled_item(CommandId::PreviousHunk, "Previous hunk")
                 .keywords(["change", "block", "navigation"])
                 .disabled(!has_review),
         ),
         (
             CommandId::NextSymbol,
-            CommandItem::new()
-                .label("Next symbol")
+            labelled_item(CommandId::NextSymbol, "Next symbol")
                 .keywords(["hover", "documentation", "definition", "f1"])
                 .disabled(!has_review),
         ),
         (
             CommandId::PreviousSymbol,
-            CommandItem::new()
-                .label("Previous symbol")
+            labelled_item(CommandId::PreviousSymbol, "Previous symbol")
                 .keywords(["hover", "documentation", "definition", "f1"])
                 .disabled(!has_review),
         ),
@@ -374,6 +440,27 @@ mod tests {
             command_at(&commands, IndexPath::new(0).section(1)),
             None,
             "other sections run nothing"
+        );
+    }
+
+    #[test]
+    fn bound_commands_display_platform_shortcuts() {
+        assert_eq!(shortcut(CommandId::OpenComposer), Some("C"));
+        assert_eq!(
+            shortcut(CommandId::FocusFileSearch),
+            Some(if cfg!(target_os = "macos") {
+                "⌘F"
+            } else {
+                "Ctrl+F"
+            })
+        );
+        assert_eq!(
+            shortcut(CommandId::SearchDiff),
+            Some(if cfg!(target_os = "macos") {
+                "⌘⇧F"
+            } else {
+                "Ctrl+Shift+F"
+            })
         );
     }
 }

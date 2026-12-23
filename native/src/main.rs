@@ -577,6 +577,7 @@ impl Review {
             link.focus_handle(cx).focus(window, cx);
         }
         keys::init(cx);
+        composer::init(cx);
         let (state_file, store, state_warning) = match state::state_path() {
             Some(path) => match state::try_load_from(&path) {
                 Ok(store) => (Some(path), store, None),
@@ -4204,7 +4205,19 @@ impl Review {
                         Label::new("Paste a review link from the local Diff Tool service to open a read-only review. The link stays on this machine.")
                             .text_color(theme.muted_foreground),
                     )
-                    .child(Input::new(&self.link).aria_label("Review link"))
+                    .child(
+                        Label::new("Run diff-tool in a Git repository to start the local service and print a review link.")
+                            .text_xs()
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Review link").text_sm())
+                            .child(Input::new(&self.link).aria_label("Review link")),
+                    )
                     .child(
                         Button::new("connect")
                             .primary()
@@ -4462,6 +4475,8 @@ impl Review {
                     Button::new("rail-toggle")
                         .small()
                         .label("»")
+                        .accessibility_label("Expand file list")
+                        .tooltip("Expand file list")
                         .debug_selector(|| "rail-expand".into())
                         .on_click(cx.listener(|this, _, window, cx| this.toggle_rail(window, cx))),
                 )
@@ -4503,6 +4518,8 @@ impl Review {
                             Button::new("rail-toggle")
                                 .small()
                                 .label("«")
+                                .accessibility_label("Collapse file list")
+                                .tooltip("Collapse file list")
                                 .debug_selector(|| "rail-collapse".into())
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.toggle_rail(window, cx)),
@@ -10224,6 +10241,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn welcome_screen_exposes_persistent_labels_and_hint(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let _view = view.unwrap();
+        cx.simulate_accessibility_activation();
+        draw_window(cx);
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessible window");
+            assert!(tree.contains("Review link"));
+            assert!(tree.contains("SSH target (alias or user@host)"));
+            assert!(tree.contains("diff-tool"));
+        });
+    }
+
+    #[gpui::test]
+    fn rail_toggle_exposes_accessibility_labels(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-rail-a11y-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view, &url, &state_path);
+        cx.simulate_accessibility_activation();
+        draw_window(cx);
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessible window");
+            assert!(tree.contains("Collapse file list"));
+        });
+        click_selector(cx, "rail-collapse", gpui::Modifiers::none());
+        draw_window(cx);
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().expect("accessible window");
+            assert!(tree.contains("Expand file list"));
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
     fn command_palette_searches_and_runs_commands_from_the_keyboard(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let url = service_with_gate(multi_diff, None);
@@ -11087,8 +11155,8 @@ mod tests {
             assert!(session.entity.read(cx).has_focus(window, cx));
         });
 
-        // Shift+Tab switches mode without losing focus.
-        cx.simulate_keystrokes("shift-tab");
+        // Dedicated mode-toggle shortcut switches mode without losing focus.
+        cx.simulate_keystrokes(composer::TOGGLE_MODE_KEYSTROKE);
         draw_window(cx);
         cx.update(|window, cx| {
             let r = view.read(cx);
@@ -11098,7 +11166,7 @@ mod tests {
         });
 
         // Reset mode back to Change so composer is clean, then Escape closes immediately.
-        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_keystrokes(composer::TOGGLE_MODE_KEYSTROKE);
         cx.simulate_keystrokes("escape");
         draw_window(cx);
         cx.update(|window, cx| {
@@ -11770,7 +11838,7 @@ mod tests {
             let c = view.read(cx).composer.as_ref().unwrap().entity.clone();
             c.update(cx, |c, cx| c.set_text("Updated draft", window, cx));
         });
-        cx.simulate_keystrokes("shift-tab");
+        cx.simulate_keystrokes(composer::TOGGLE_MODE_KEYSTROKE);
         draw_window(cx);
         click_selector(cx, "composer-save", gpui::Modifiers::none());
         cx.run_until_parked();

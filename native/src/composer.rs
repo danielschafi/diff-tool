@@ -1,8 +1,8 @@
 use diff_tool_native::wire::NoteMode;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, IntoElement, Render,
-    Subscription, Window, div,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, IntoElement, KeyBinding,
+    Render, Subscription, Window, actions, div,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, InputEvent, OutdentInline, Textarea, TextareaState};
@@ -11,6 +11,28 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{
     ActiveTheme, Disableable as _, Selectable as _, Sizable as _, h_flex, v_flex,
 };
+
+actions!(composer, [ToggleMode]);
+
+pub const COMPOSER_CONTEXT: &str = "Composer";
+
+#[cfg(target_os = "macos")]
+pub const TOGGLE_MODE_KEYSTROKE: &str = "cmd-shift-m";
+#[cfg(not(target_os = "macos"))]
+pub const TOGGLE_MODE_KEYSTROKE: &str = "ctrl-shift-m";
+
+#[cfg(target_os = "macos")]
+const TOGGLE_MODE_LABEL: &str = "⌘⇧M";
+#[cfg(not(target_os = "macos"))]
+const TOGGLE_MODE_LABEL: &str = "Ctrl+Shift+M";
+
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        TOGGLE_MODE_KEYSTROKE,
+        ToggleMode,
+        Some(COMPOSER_CONTEXT),
+    )]);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -247,14 +269,24 @@ impl Composer {
         self.text.focus_handle(cx).focus(window, cx);
     }
 
-    // Reclaim Shift+Tab from multiline outdent while our textarea is focused.
-    fn on_shift_tab(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
+    // Toggle mode via the dedicated composer shortcut instead of Shift+Tab.
+    fn on_toggle_mode(&mut self, _: &ToggleMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            cx.stop_propagation();
+            return;
+        }
+        self.set_mode(self.mode.toggled(), window, cx);
+        cx.stop_propagation();
+    }
+
+    // Preserve Shift+Tab for backward focus traversal instead of outdenting.
+    fn on_reverse_tab(&mut self, _: &OutdentInline, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving {
             cx.stop_propagation();
             return;
         }
         if self.text.focus_handle(cx).is_focused(window) {
-            self.set_mode(self.mode.toggled(), window, cx);
+            window.focus_prev(cx);
             cx.stop_propagation();
         }
     }
@@ -298,6 +330,7 @@ impl Render for Composer {
             .id("composer")
             .debug_selector(|| "composer".into())
             .track_focus(&self.focus_handle)
+            .key_context(COMPOSER_CONTEXT)
             .w_full()
             .min_w_0()
             .gap_2()
@@ -308,7 +341,8 @@ impl Render for Composer {
             .bg(theme.background)
             .text_color(theme.foreground)
             .shadow_sm()
-            .capture_action(cx.listener(Self::on_shift_tab))
+            .capture_action(cx.listener(Self::on_reverse_tab))
+            .on_action(cx.listener(Self::on_toggle_mode))
             .on_action(cx.listener(Self::on_escape))
             .child(
                 h_flex()
@@ -366,7 +400,7 @@ impl Render for Composer {
                             .gap_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(Kbd::label("Shift+Tab"))
+                            .child(Kbd::label(TOGGLE_MODE_LABEL))
                             .child(Label::new("switches mode")),
                     ),
             )
@@ -545,6 +579,7 @@ mod tests {
     #[gpui::test]
     fn switching_modes_keeps_multiline_input(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
+        cx.update(init);
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let composer = cx.new(|cx| Composer::new(window, cx));
@@ -573,7 +608,7 @@ mod tests {
         cx.update(|_, cx| assert_eq!(composer.read(cx).text.read(cx).value().as_ref(), "one\ntwo"));
         cx.dispatch_action(Undo);
         for expected in [Mode::Ask, Mode::Change] {
-            cx.simulate_keystrokes("shift-tab");
+            cx.simulate_keystrokes(TOGGLE_MODE_KEYSTROKE);
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
                 let state = composer.read(cx);
@@ -584,6 +619,12 @@ mod tests {
                 assert!(tree.contains(expected.aria_label()));
             });
         }
+        cx.simulate_keystrokes("shift-tab");
+        cx.update(|window, cx| {
+            let state = composer.read(cx);
+            assert_eq!(state.mode, Mode::Change);
+            assert!(!state.text.focus_handle(cx).is_focused(window));
+        });
         cx.update(|window, cx| {
             window.focus_next(cx);
             composer.update(cx, |state, cx| state.on_mode_click(&[1], window, cx));

@@ -1,9 +1,10 @@
 //! Desktop-only installation. The review service never accepts setup requests.
 use gpui::{Context, Entity, Focusable as _, Render, Window, div, prelude::*, px};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::Button,
     input::{Input, InputState},
+    label::Label,
     radio::{Radio, RadioGroup},
 };
 use std::{
@@ -421,6 +422,11 @@ impl Render for Setup {
             .gap_1()
             .text_sm()
             .child("Install or update server")
+            .child(
+                Label::new("SSH target (alias or user@host)")
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground),
+            )
             .child(Input::new(&self.target).aria_label("Installation target"))
             .child(
                 Button::new("install-ssh")
