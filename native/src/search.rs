@@ -45,6 +45,20 @@ fn matching_lines(diff: &DiffResponse, query: &str) -> Vec<Position> {
 }
 
 impl Review {
+    pub(super) fn update_search_query(&mut self, cx: &App) {
+        let query = self.search_input.read(cx).value();
+        if query.as_ref() != self.search.query
+            && let Some(hit) = self
+                .search
+                .current
+                .and_then(|index| self.search.hits.get(index))
+            && self.selection == Some(Selection::single(*hit))
+        {
+            self.selection = None;
+        }
+        self.search.update_query(&query);
+    }
+
     pub(super) fn open_search(
         &mut self,
         _: &keys::SearchDiff,
@@ -67,11 +81,10 @@ impl Review {
     }
 
     pub(super) fn step_search(&mut self, previous: bool, cx: &mut Context<Self>) {
+        self.update_search_query(cx);
         let Some(loaded) = &self.loaded else {
             return;
         };
-        self.search
-            .update_query(&self.search_input.read(cx).value());
         if self.search.task.is_some() {
             return;
         }
@@ -142,7 +155,9 @@ impl Review {
         diff: &Arc<DiffResponse>,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let disabled = self.search.query.is_empty() || self.search.task.is_some();
+        let disabled = self.search.query.is_empty()
+            || self.search.task.is_some()
+            || (self.search.source.ptr_eq(&Arc::downgrade(diff)) && self.search.hits.is_empty());
         let label = if self.search.task.is_some() {
             "Searching…".to_string()
         } else if !self.search.source.ptr_eq(&Arc::downgrade(diff)) {
@@ -174,7 +189,13 @@ impl Review {
                     .min_w_0()
                     .child(Input::new(&self.search_input).aria_label("Search in files")),
             )
-            .child(label)
+            .child(
+                div()
+                    .id("search-status")
+                    .role(gpui::Role::Status)
+                    .aria_label(label.clone())
+                    .child(label),
+            )
             .child(
                 Button::new("search-prev")
                     .disabled(disabled)

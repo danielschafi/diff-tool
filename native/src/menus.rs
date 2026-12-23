@@ -283,50 +283,69 @@ pub(super) fn sessions(
                 }),
         ));
     }
-    if !review.on_linked_worktree(loaded) {
-        let mut turns = div()
-            .mt_3()
-            .pt_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(heading("Captured turns", cx));
-        let mut ready = false;
-        for turn in review.timeline_turns(loaded) {
-            let id = turn.id.clone();
-            let entity = entity.clone();
-            let captured = turn.status == TurnStatus::Ready;
-            ready |= captured;
-            let mut label = timeline_turn_label(turn);
-            if !captured {
-                label.push_str(" (capturing)");
-            }
-            let press_id = format!("turn-{id}");
-            let press_for_click = press_id.clone();
-            turns = turns.child(pulse(
-                &press_id,
-                choice(press_id.clone(), label, false)
-                    .disabled(!captured || review.switching)
-                    .on_click(move |_, _, cx| {
-                        mark_press(&press_for_click);
-                        entity.update(cx, |view, cx| {
-                            view.switch_to(
-                                DiffSource::Turn,
-                                None,
-                                None,
-                                Some(id.clone()),
-                                cx.theme().mode.is_dark(),
-                                cx,
-                            )
-                        })
-                    }),
-            ));
-        }
-        if !ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
-            turns = turns.child(div().text_color(cx.theme().muted_foreground).child(message));
-        }
-        content = content.child(turns);
-    }
     Some(content.into_any_element())
+}
+
+fn captured_turns(
+    review: &Review,
+    loaded: &Loaded,
+    entity: &Entity<Review>,
+    cx: &App,
+) -> gpui::AnyElement {
+    let mut turns = div()
+        .mt_3()
+        .pt_2()
+        .border_t_1()
+        .border_color(cx.theme().border)
+        .child(heading("Captured turns", cx))
+        .when_some(review.turns_error.clone(), |p, e| {
+            p.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(e),
+            )
+        });
+    let mut ready = false;
+    for turn in review.timeline_turns(loaded) {
+        let id = turn.id.clone();
+        let entity = entity.clone();
+        let captured = turn.status == TurnStatus::Ready;
+        ready |= captured;
+        let mut label = timeline_turn_label(turn);
+        if !captured {
+            label.push_str(" (capturing)");
+        }
+        let press_id = format!("turn-{id}");
+        let press_for_click = press_id.clone();
+        turns = turns.child(pulse(
+            &press_id,
+            choice(
+                press_id.clone(),
+                label,
+                loaded.comparison_turn.as_ref() == Some(&turn.id),
+            )
+            .disabled(!captured || review.switching)
+            .on_click(move |_, _, cx| {
+                mark_press(&press_for_click);
+                entity.update(cx, |view, cx| {
+                    view.compare_open = false;
+                    view.switch_to(
+                        DiffSource::Turn,
+                        None,
+                        None,
+                        Some(id.clone()),
+                        cx.theme().mode.is_dark(),
+                        cx,
+                    )
+                })
+            }),
+        ));
+    }
+    if !ready && let Some(message) = timeline_fallback_message(loaded.diff.source) {
+        turns = turns.child(div().text_color(cx.theme().muted_foreground).child(message));
+    }
+    turns.into_any_element()
 }
 
 fn ref_detail(item: &RefSuggestion) -> (&'static str, &str) {
@@ -345,7 +364,7 @@ fn ref_detail(item: &RefSuggestion) -> (&'static str, &str) {
     }
 }
 
-pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
+pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> gpui::AnyElement {
     let review = entity.read(cx);
     let Some(loaded) = &review.loaded else {
         return div().into_any_element();
@@ -354,7 +373,10 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
         DiffSource::Turn => DiffSource::Worktree,
         source => source,
     });
-    let mut content = panel("comparison-picker-content");
+    let mut content = panel("comparison-picker-content")
+        .max_h(px(
+            (f32::from(window.viewport_size().height) - 100.).clamp(120., 580.)
+        ));
     if let Some(role) = review.picking_ref {
         let back = entity.clone();
         let title = match role {
@@ -643,5 +665,8 @@ pub(super) fn comparison(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement 
                     })
                 }),
         ))
+        .when(!review.on_linked_worktree(loaded), |c| {
+            c.child(captured_turns(review, loaded, entity, cx))
+        })
         .into_any_element()
 }

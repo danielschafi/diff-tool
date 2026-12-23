@@ -2,17 +2,133 @@
 //! same editor, delivery preview and server IDs as the inline view.
 use super::*;
 
-pub(super) const WIDTH: f32 = 344.;
+pub(super) fn width(preferred: Option<u16>, available: f32) -> f32 {
+    f32::from(preferred.unwrap_or(344)).clamp(300., (available - 500.).clamp(300., 640.))
+}
 
 #[derive(Default)]
 pub(super) struct Pane {
     pub(super) open: bool,
     pub(super) selected: Option<String>,
+    pub(super) deleted: Option<Note>,
+    pub(super) resizing: bool,
     scroll: gpui::ScrollHandle,
     confirm_delete: Option<String>,
+    expanded_history: std::collections::HashSet<String>,
 }
 
 impl Review {
+    pub(super) fn is_unread(&self, n: &Note) -> bool {
+        (n.answer.is_some() || n.reply.is_some())
+            && self.store.read_replies.get(&n.id) != Some(&n.updated_at)
+    }
+
+    pub(super) fn read_reply(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(n) = self.notes.iter().find(|n| n.id == id && self.is_unread(n)) {
+            self.store
+                .read_replies
+                .insert(id.to_owned(), n.updated_at.clone());
+            self.save_store(cx);
+            cx.notify();
+        }
+    }
+
+    fn hide_reply(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else { return };
+        let Some(n) = self
+            .notes
+            .iter()
+            .find(|n| n.id == id && notes_ui::is_resolved(n))
+        else {
+            return;
+        };
+        self.store
+            .read_replies
+            .insert(id.to_owned(), n.updated_at.clone());
+        self.store
+            .hidden_answers
+            .entry(loaded.answer_scope())
+            .or_default()
+            .insert(id.to_owned());
+        self.save_store(cx);
+        self.sync_list_for_notes();
+        cx.notify();
+    }
+
+    // Hiding is local and applies to a particular answer, never a newer reply.
+    pub(super) fn reveal_changed_replies(&mut self, cx: &mut Context<Self>) {
+        let Some(loaded) = &self.loaded else { return };
+        let Some(hidden) = self.store.hidden_answers.get_mut(&loaded.answer_scope()) else {
+            return;
+        };
+        let mut changed = false;
+        for note in &self.notes {
+            if self
+                .store
+                .read_replies
+                .get(&note.id)
+                .is_some_and(|stamp| *stamp != note.updated_at)
+            {
+                changed |= hidden.remove(&note.id);
+            }
+        }
+        if changed {
+            self.save_store(cx);
+        }
+    }
+
+    pub(super) fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        if self.switching || self.note_action_busy.is_some() {
+            return;
+        }
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        let Some(note) = self.pane.deleted.take() else {
+            return;
+        };
+        let request = CreateNoteRequest {
+            review_id: note.review_id,
+            session_id: note.session_id,
+            mode: note.mode,
+            body: note.body,
+            anchor: note.anchor,
+        };
+        let generation = (self.generation, self.notes_generation);
+        self.note_action_busy = Some(note.id);
+        self.notes_notice = Some("Restoring draft…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { connection.create_note(&request) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if generation != (view.generation, view.notes_generation) {
+                    return;
+                }
+                view.note_action_busy = None;
+                match result {
+                    Ok(restored) => {
+                        if !view.notes.iter().any(|n| n.id == restored.id) {
+                            view.notes.push(restored);
+                        }
+                        view.notes_notice = Some("Draft restored · Not sent".into());
+                        view.sync_list_for_notes();
+                    }
+                    Err(err) => {
+                        view.notes_notice = None;
+                        view.notes_error =
+                            Some(format!("Check Review before retrying the restore. {err}"));
+                        view.reload_notes_and_reconcile(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_review_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane.open = !self.pane.open;
         self.pane.confirm_delete = None;
@@ -50,6 +166,7 @@ impl Review {
             line: marker.end_row,
             ..start
         });
+        self.read_reply(id, cx);
         self.pane.selected = Some(id.to_owned());
         self.pane.confirm_delete = None;
         self.pane.open = wide;
@@ -79,6 +196,8 @@ impl Review {
             .position(|&i| self.notes[i].id == id)
         {
             self.pane.scroll.scroll_to_top_of_item(i);
+            self.pane.expanded_history.insert(id.to_owned());
+            self.read_reply(id, cx);
             self.pane.selected = Some(id.to_owned());
             self.pane.confirm_delete = None;
             cx.notify();
@@ -89,9 +208,10 @@ impl Review {
         &self,
         indices: &[usize],
         layout: &NoteLayout,
-        wide: bool,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let wide = width > 0.;
         let theme = cx.theme().clone();
         let mut list = div()
             .id("review-cards")
@@ -148,6 +268,35 @@ impl Review {
                             notes_ui::status_badge_label(n)
                         )),
                 );
+            if detached && reply.is_some() && !self.is_unread(n) {
+                let expanded = self.pane.expanded_history.contains(&id);
+                let history_id = id.clone();
+                card = card.child(
+                    Button::new(format!("earlier-{id}"))
+                        .small()
+                        .ghost()
+                        .tooltip(label.clone())
+                        .debug_selector({
+                            let id = id.clone();
+                            move || format!("earlier-{id}")
+                        })
+                        .child(div().truncate().min_w_0().child(if expanded {
+                            "Collapse earlier reply".to_owned()
+                        } else {
+                            format!("Earlier code · {label}")
+                        }))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if !v.pane.expanded_history.remove(&history_id) {
+                                v.pane.expanded_history.insert(history_id.clone());
+                            }
+                            cx.notify();
+                        })),
+                );
+                if !expanded {
+                    list = list.child(card.child(div().text_sm().truncate().child(n.body.clone())));
+                    continue;
+                }
+            }
             if detached {
                 card = card
                     .child(div().text_xs().child(format!("Earlier code · {label}")))
@@ -198,18 +347,81 @@ impl Review {
                     );
             }
             if let Some(reply) = reply {
+                let id = n.id.clone();
+                let read_id = id.clone();
+                let hide_id = id.clone();
+                let unread = self.is_unread(n);
+                let controls = div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if unread {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(if unread {
+                                "● New reply"
+                            } else {
+                                "Agent response"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .when(unread, |bar| {
+                                bar.child(
+                                    Button::new(format!("read-{read_id}"))
+                                        .small()
+                                        .ghost()
+                                        .label("Mark read")
+                                        .debug_selector({
+                                            let id = read_id.clone();
+                                            move || format!("read-{id}")
+                                        })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            v.read_reply(&read_id, cx)
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new(format!("hide-{hide_id}"))
+                                    .small()
+                                    .ghost()
+                                    .label("Hide")
+                                    .debug_selector({
+                                        let id = hide_id.clone();
+                                        move || format!("hide-{id}")
+                                    })
+                                    .on_click(
+                                        cx.listener(move |v, _, _, cx| v.hide_reply(&hide_id, cx)),
+                                    ),
+                            ),
+                    );
                 card = card.child(
                     div()
-                        .pt_2()
+                        .pt_1()
                         .border_t_1()
                         .border_color(theme.border)
+                        .child(controls)
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Agent response"),
-                        )
-                        .child(div().text_sm().child(reply.clone())),
+                                .id(format!("reply-{id}"))
+                                .role(gpui::Role::Label)
+                                .aria_label(format!("Agent response. {reply}"))
+                                .text_sm()
+                                .when(!detached, |el| {
+                                    el.cursor_pointer()
+                                        .on_click(cx.listener(move |v, _, w, cx| {
+                                            v.jump_to_note(&id, wide, w, cx)
+                                        }))
+                                })
+                                .child(reply.clone()),
+                        ),
                 );
             }
             if n.status == NoteStatus::Draft {
@@ -329,7 +541,7 @@ impl Review {
             .min_h_0()
             .h_full()
             .when(wide, |p| {
-                p.w(px(WIDTH))
+                p.w(px(width))
                     .flex_none()
                     .border_l_1()
                     .border_color(theme.border)
@@ -347,6 +559,18 @@ impl Review {
                     .px_3()
                     .py_2()
                     .child(format!("Review ({})", indices.len()))
+                    .when(
+                        !wide && self.notes.iter().any(|n| n.status == NoteStatus::Draft),
+                        |bar| {
+                            bar.child(
+                                Button::new("pane-batch")
+                                    .small()
+                                    .label("Batch")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|v, _, _, cx| v.open_delivery(cx))),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("review-close")
                             .small()
@@ -354,6 +578,22 @@ impl Review {
                             .label("Close")
                             .on_click(cx.listener(|v, _, w, cx| v.toggle_review_pane(w, cx))),
                     ),
+            )
+            .when(
+                self.loaded
+                    .as_ref()
+                    .and_then(|l| l.hidden(&self.store))
+                    .is_some_and(|ids| !ids.is_empty()),
+                |pane| {
+                    pane.child(
+                        Button::new("restore-hidden")
+                            .small()
+                            .ghost()
+                            .label("Restore hidden replies")
+                            .debug_selector(|| "restore-hidden".into())
+                            .on_click(cx.listener(|v, _, _, cx| v.set_answers_hidden(false, cx))),
+                    )
+                },
             )
             .child(list)
             .into_any_element()

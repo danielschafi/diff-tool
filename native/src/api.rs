@@ -242,6 +242,11 @@ impl Connection {
         })
     }
 
+    /// Refresh captured turns without reselecting the initial source or recipient.
+    pub fn refresh_turns(&self) -> Result<BootstrapResponse, String> {
+        self.load_json("/api/bootstrap", None, None)
+    }
+
     /// List the repository's registered git worktrees (`GET /api/worktrees`).
     pub fn worktrees(&self) -> Result<WorktreesResponse, String> {
         decode(&self.get("/api/worktrees", None)?)

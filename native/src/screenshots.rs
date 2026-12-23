@@ -199,6 +199,16 @@ fn capture_baseline() {
 #[test]
 #[ignore = "renders Stage C Metal screenshots; run explicitly with DIFF_TOOL_SCREENSHOT_DIR"]
 fn capture_stage_c() {
+    capture_review(false);
+}
+
+#[test]
+#[ignore = "renders the minimum window size with Split and a dirty draft"]
+fn capture_narrow_review() {
+    capture_review(true);
+}
+
+fn capture_review(narrow: bool) {
     let out_dir = screenshot_dir();
     std::fs::create_dir_all(&out_dir).expect("create screenshot dir");
 
@@ -215,11 +225,18 @@ fn capture_stage_c() {
     let mut cx = make_headless_cx();
     let mut review_entity = None;
     let window = cx
-        .open_window(size(px(1360.), px(980.)), |window, cx| {
-            let review = cx.new(|cx| Review::new(window, cx, None));
-            review_entity = Some(review.clone());
-            cx.new(|cx| Root::new(review, window, cx))
-        })
+        .open_window(
+            if narrow {
+                size(px(640.), px(440.))
+            } else {
+                size(px(1360.), px(980.))
+            },
+            |window, cx| {
+                let review = cx.new(|cx| Review::new(window, cx, None));
+                review_entity = Some(review.clone());
+                cx.new(|cx| Root::new(review, window, cx))
+            },
+        )
         .expect("open headless window");
     let any_window: AnyWindowHandle = window.into();
     let review = review_entity.expect("review entity");
@@ -254,6 +271,45 @@ fn capture_stage_c() {
         }),
         "review did not load diff and notes in Unified view"
     );
+
+    if narrow {
+        cx.update(|cx| review.update(cx, |view, cx| view.toggle_layout(cx)));
+        cx.allow_parking();
+        for _ in 0..80 {
+            cx.run_until_parked();
+            if cx.update(|cx| review.read(cx).layout_task.is_none()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        cx.forbid_parking();
+        cx.update_window(any_window, |_, window, cx| {
+            review.update(cx, |v, cx| v.toggle_review_pane(window, cx))
+        })
+        .unwrap();
+        capture_window(&mut cx, any_window, &out_dir, "review-narrow.png");
+        cx.update_window(any_window, |_, window, cx| {
+            review.update(cx, |v, cx| {
+                v.toggle_review_pane(window, cx);
+                let pos = Position {
+                    file: 0,
+                    hunk: 0,
+                    line: 1,
+                    side: AnchorSide::New,
+                };
+                v.on_comment_click(pos, false, window, cx);
+                v.composer.as_ref().unwrap().entity.update(cx, |c, cx| {
+                    c.set_text("Why do we refresh twice?", window, cx);
+                    c.set_confirm_discard(true, cx);
+                });
+                v.remeasure_composer_row();
+            })
+        })
+        .unwrap();
+        capture_window(&mut cx, any_window, &out_dir, "review-narrow-discard.png");
+        let _ = std::fs::remove_dir_all(&state_dir);
+        return;
+    }
 
     // 1) Stage C inline composer open on a selected multi-line range in Unified view.
     cx.update_window(any_window, |_, window, cx| {

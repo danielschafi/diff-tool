@@ -167,7 +167,7 @@ pub fn place_visible_notes(
 pub fn mode_badge_label(mode: NoteMode) -> &'static str {
     match mode {
         NoteMode::Change => "Request change",
-        NoteMode::Ask => "Ask clarification",
+        NoteMode::Ask => "Ask a question",
     }
 }
 
@@ -396,7 +396,16 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         }
     }
 
-    card = card.child(div().w_full().min_w_0().text_sm().child(note.body.clone()));
+    card = card.child(
+        div()
+            .id(format!("note-body-{}", note.id))
+            .role(gpui::Role::Label)
+            .aria_label(note.body.clone())
+            .w_full()
+            .min_w_0()
+            .text_sm()
+            .child(note.body.clone()),
+    );
 
     let agent_reply = match note.mode {
         NoteMode::Ask => note.answer.as_deref().or(note.reply.as_deref()),
@@ -420,7 +429,14 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                         .text_color(theme.muted_foreground)
                         .child(reply_label),
                 )
-                .child(div().text_sm().child(reply.to_string())),
+                .child(
+                    div()
+                        .id(format!("note-response-{}", note.id))
+                        .role(gpui::Role::Label)
+                        .aria_label(reply.to_string())
+                        .text_sm()
+                        .child(reply.to_string()),
+                ),
         );
     }
 
