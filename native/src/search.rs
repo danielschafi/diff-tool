@@ -51,6 +51,7 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pane.open = false;
         self.search.open = true;
         self.search_input
             .read(cx)

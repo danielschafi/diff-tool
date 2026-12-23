@@ -291,7 +291,7 @@ impl Render for Composer {
         } else if editing {
             "Save changes"
         } else {
-            "Add to batch"
+            "Save draft"
         };
 
         v_flex()

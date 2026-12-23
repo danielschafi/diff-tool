@@ -8,6 +8,7 @@ mod keys;
 mod menus;
 mod palette;
 mod probe;
+mod review_pane;
 #[cfg(all(test, target_os = "macos"))]
 mod screenshots;
 mod search;
@@ -22,7 +23,7 @@ use diff_tool_native::{
     notes_ui::{self, NoteCardProps, NoteLayout},
     paint,
     review::draft::{DraftError, DraftModel, SaveOutcome, SaveState},
-    review::markers::resolve_marker,
+    review::markers::resolve_in_diff,
     review::poll::{
         Completion, ConnectionId, PollCadence, PollScheduler, PollScope, ReadOutcome, ReadRequest,
         ReadResource,
@@ -328,6 +329,7 @@ struct Review {
     selected_session: SelectedSession,
     pending_session: Option<SelectedSession>,
     notes: Vec<Note>,
+    pane: review_pane::Pane,
     answer_id: Option<String>,
     notes_generation: u64,
     notes_task: Option<Task<()>>,
@@ -647,6 +649,7 @@ impl Review {
             selected_session: SelectedSession::Unselected,
             pending_session: None,
             notes: Vec::new(),
+            pane: review_pane::Pane::default(),
             answer_id: None,
             notes_generation: 0,
             notes_task: None,
@@ -1043,7 +1046,7 @@ impl Review {
         let has_detached_composer = self.has_detached_new_composer();
         let layout = notes_ui::place_visible_notes(
             &self.notes,
-            &displayed.files,
+            &displayed,
             &new_rows,
             loaded.hidden(&self.store),
         );
@@ -1112,7 +1115,7 @@ impl Review {
         };
         if let Some(editing) = &session.editing {
             if let Some(note) = self.notes.iter().find(|n| n.id == editing.id) {
-                session.target = if let Some(marker) = resolve_marker(&note.anchor, &diff.files) {
+                session.target = if let Some(marker) = resolve_in_diff(&note.anchor, diff) {
                     ComposerAnchorTarget::Position(Position {
                         file: marker.file,
                         hunk: marker.hunk,
@@ -1124,7 +1127,7 @@ impl Review {
                 };
             }
         } else if let Some(content) = self.draft_model.content() {
-            session.target = if let Some(marker) = resolve_marker(&content.anchor, &diff.files) {
+            session.target = if let Some(marker) = resolve_in_diff(&content.anchor, diff) {
                 ComposerAnchorTarget::Position(Position {
                     file: marker.file,
                     hunk: marker.hunk,
@@ -1743,7 +1746,7 @@ impl Review {
                 };
                 let layout = notes_ui::place_visible_notes(
                     &view.notes,
-                    &loaded.diff.files,
+                    &loaded.diff,
                     &new_rows,
                     loaded.hidden(&view.store),
                 );
@@ -2163,6 +2166,7 @@ impl Review {
         if self.phase != Phase::Loaded || self.loaded.is_none() {
             return;
         }
+        self.pane.open = false;
         if self.rail_collapsed(window) {
             self.rail_collapsed = Some(false);
             cx.notify();
@@ -2180,6 +2184,10 @@ impl Review {
     ) {
         if self.docs.clear() {
             cx.notify();
+            return;
+        }
+        if self.pane.open && self.composer.is_none() && !self.search.open {
+            self.toggle_review_pane(window, cx);
             return;
         }
         if self.phase != Phase::Loaded || self.loaded.is_none() {
@@ -2318,6 +2326,7 @@ impl Review {
         self.notes_generation += 1;
         self.notes_task = None;
         self.notes.clear();
+        self.pane = review_pane::Pane::default();
         self.hunk_target = None;
         self.answer_id = None;
         self.notes_error = None;
@@ -2443,7 +2452,7 @@ impl Review {
         let rows_len = loaded.rows.len();
         let layout = notes_ui::place_visible_notes(
             &self.notes,
-            &loaded.diff.files,
+            &loaded.diff,
             &loaded.rows,
             loaded.hidden(&self.store),
         );
@@ -2753,21 +2762,8 @@ impl Review {
         if let Some(session) = &mut self.composer {
             if let Some(editing) = &session.editing {
                 if let Some(note) = self.notes.iter().find(|n| n.id == editing.id) {
-                    session.target =
-                        if let Some(marker) = resolve_marker(&note.anchor, &displayed.files) {
-                            ComposerAnchorTarget::Position(Position {
-                                file: marker.file,
-                                hunk: marker.hunk,
-                                line: marker.end_row,
-                                side: marker.side,
-                            })
-                        } else {
-                            ComposerAnchorTarget::DetachedNote(editing.id.clone())
-                        };
-                }
-            } else if let Some(content) = self.draft_model.content() {
-                session.target =
-                    if let Some(marker) = resolve_marker(&content.anchor, &displayed.files) {
+                    session.target = if let Some(marker) = resolve_in_diff(&note.anchor, &displayed)
+                    {
                         ComposerAnchorTarget::Position(Position {
                             file: marker.file,
                             hunk: marker.hunk,
@@ -2775,8 +2771,21 @@ impl Review {
                             side: marker.side,
                         })
                     } else {
-                        ComposerAnchorTarget::DetachedNote(String::new())
+                        ComposerAnchorTarget::DetachedNote(editing.id.clone())
                     };
+                }
+            } else if let Some(content) = self.draft_model.content() {
+                session.target = if let Some(marker) = resolve_in_diff(&content.anchor, &displayed)
+                {
+                    ComposerAnchorTarget::Position(Position {
+                        file: marker.file,
+                        hunk: marker.hunk,
+                        line: marker.end_row,
+                        side: marker.side,
+                    })
+                } else {
+                    ComposerAnchorTarget::DetachedNote(String::new())
+                };
             }
         }
 
@@ -2846,7 +2855,7 @@ impl Review {
                 });
                 let layout = notes_ui::place_visible_notes(
                     &self.notes,
-                    &displayed.files,
+                    &displayed,
                     &new_rows,
                     loaded.hidden(&self.store),
                 );
@@ -3164,7 +3173,7 @@ impl Review {
             return;
         };
         let target = if let Some(marker) =
-            diff_tool_native::review::markers::resolve_marker(&note.anchor, &loaded.diff.files)
+            diff_tool_native::review::markers::resolve_in_diff(&note.anchor, &loaded.diff)
         {
             ComposerAnchorTarget::Position(Position {
                 file: marker.file,
@@ -3383,10 +3392,14 @@ impl Review {
                 match result {
                     Ok(created) => {
                         let _ = view.draft_model.finish_save(save_id, SaveOutcome::Saved);
+                        let created_id = created.id.clone();
                         if !view.notes.iter().any(|n| n.id == created.id) {
                             view.notes.push(created);
                         }
-                        view.notes_notice = Some("Draft saved".to_string());
+                        if view.pane.open {
+                            view.compact_note(&created_id,cx);
+                        }
+                        view.notes_notice = Some("Draft saved · Not sent".to_string());
                         view.close_composer_internal(cx);
                         view.sync_list_for_notes();
                         view.pending_focus_diff = true;
@@ -4002,8 +4015,9 @@ impl Review {
         let marker = self
             .loaded
             .as_ref()
-            .and_then(|l| resolve_marker(&note.anchor, &l.diff.files));
+            .and_then(|l| resolve_in_diff(&note.anchor, &l.diff));
         self.answer_id = Some(note.id.clone());
+        self.pane.open = false;
         cx.notify();
         let Some(marker) = marker else {
             return;
@@ -4101,6 +4115,14 @@ impl Review {
             36.
         } else {
             Self::fit_rail(f32::from(self.store.rail_width.unwrap_or(286)), viewport)
+        };
+        let wide = viewport - rail_width >= 844.;
+        let pane_open = self.pane.open && self.composer.is_none();
+        let full_pane = pane_open && !wide;
+        let pane_width = if pane_open && wide {
+            review_pane::WIDTH
+        } else {
+            0.
         };
         let indexed = loaded.rows.clone();
         let file_map = loaded.file_map.clone();
@@ -4577,9 +4599,10 @@ impl Review {
                 )
             })
             .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
-            .when(!answers.is_empty(), |bar| {
+            .when(!answers.is_empty() && !pane_open, |bar| {
                 bar.child(
                     Button::new("answers")
+                        .accessibility_label("Browse agent responses")
                         .small()
                         .ghost()
                         .child(
@@ -4725,7 +4748,7 @@ impl Review {
         let notes: Rc<Vec<Note>> = Rc::new(self.notes.clone());
         let note_layout: Rc<NoteLayout> = Rc::new(notes_ui::place_visible_notes(
             &notes,
-            &diff.files,
+            &diff,
             &indexed,
             loaded.hidden(&self.store),
         ));
@@ -4759,6 +4782,9 @@ impl Review {
         });
         let has_detached_new_composer = composer_detached_id.as_deref() == Some("");
 
+        let pane_indices = self.pane_notes(loaded);
+        let review_panel =
+            pane_open.then(|| self.review_panel(&pane_indices, &note_layout, wide, cx));
         let build_note_card = {
             let answer_id = self.answer_id.clone();
             let entity = entity.clone();
@@ -4768,6 +4794,22 @@ impl Review {
             let busy_note_id = busy_note_id.clone();
             Rc::new(
                 move |note_ix: usize, note: &Note, show_anchor_snippet: bool, cx: &App| {
+                    if pane_open {
+                        let id = note.id.clone();
+                        let entity = entity.clone();
+                        return Button::new(format!("compact-note-{id}"))
+                            .small()
+                            .ghost()
+                            .label(format!(
+                                "{} · {}",
+                                notes_ui::mode_badge_label(note.mode),
+                                notes_ui::status_badge_label(note)
+                            ))
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |v, cx| v.compact_note(&id, cx))
+                            })
+                            .into_any_element();
+                    }
                     let session_refs: Vec<&diff_tool_native::wire::Session> =
                         permitted_sessions.iter().collect();
                     let target_label = notes_ui::note_target_diff_label(
@@ -4855,7 +4897,7 @@ impl Review {
             let max_x = paint::max_scroll_x(
                 loaded.highlights.longest_line,
                 rows_split,
-                viewport - rail_width - 5.,
+                viewport - rail_width - 5. - pane_width,
             );
             let scroll_x = self.scroll_x.min(max_x);
             div()
@@ -5274,7 +5316,7 @@ impl Review {
             .when(
                 self.selected_session == SelectedSession::Manual
                     && self.connection.is_some()
-                    && (!compact || drafts > 0),
+                    && !compact,
                 |bar| {
                     let entity = entity.clone();
                     bar.child(
@@ -5288,7 +5330,7 @@ impl Review {
                             } else {
                                 "Copy all"
                             })
-                            .tooltip(format!("Copy all saved drafts to the clipboard ({drafts})"))
+                            .tooltip("Copy matched drafts. Review earlier code in Batch.")
                             .disabled(
                                 drafts == 0 || self.switching || self.copy_drafts_task.is_some(),
                             )
@@ -5299,6 +5341,15 @@ impl Review {
                 },
             )
             .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
+            .child(
+                Button::new("review-toggle")
+                    .disabled(self.composer.is_some())
+                    .small()
+                    .debug_selector(|| "review-toggle".into())
+                    .label(format!("Review ({})", pane_indices.len()))
+                    .tooltip("Questions, change requests and agent responses")
+                    .on_click(cx.listener(|v, _, w, cx| v.toggle_review_pane(w, cx))),
+            )
             .child({
                 let entity = entity.clone();
                 menus::palette_button(cx).on_click(move |_, window, cx| {
@@ -5372,8 +5423,8 @@ impl Review {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .child(rail)
-                    .when(!collapsed, |body| {
+                    .when(!full_pane, |body| body.child(rail))
+                    .when(!collapsed && !full_pane, |body| {
                         body.child(
                             div()
                                 .id("rail-divider")
@@ -5392,7 +5443,8 @@ impl Review {
                                 ),
                         )
                     })
-                    .child(main),
+                    .when(!full_pane, |body| body.child(main))
+                    .children(review_panel),
             )
             .when_some(active_answer, |body, i| {
                 let note = answers[i];
@@ -6025,8 +6077,8 @@ impl Render for Review {
             return bench.render(cx).into_any_element();
         }
         let content: gpui::AnyElement = if self.phase == Phase::Loaded && self.loaded.is_some() {
-            if let Some(tray) = &self.delivery {
-                tray.render(cx).into_any_element()
+            if let (Some(tray), Some(loaded)) = (&self.delivery, &self.loaded) {
+                tray.render(&loaded.diff, cx).into_any_element()
             } else {
                 // Focus newly opened composer, or return keyboard focus to the diff.
                 // Defer both while another overlay owns the keyboard.
@@ -6130,15 +6182,18 @@ impl BenchState {
                         .text_sm()
                         .child("Local preview  /  100,000 additions"),
                 )
-                .child(Button::new("answers").label(answers).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if let Some(bench) = &this.bench {
-                            let stream = bench.stream.clone();
-                            stream.update(cx, |s, cx| s.toggle(false, cx));
-                        }
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    Button::new("answers")
+                        .accessibility_label("Browse agent responses")
+                        .label(answers)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(bench) = &this.bench {
+                                let stream = bench.stream.clone();
+                                stream.update(cx, |s, cx| s.toggle(false, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
                 .child(Button::new("layout").label(layout).on_click(cx.listener(
                     |this, _, _, cx| {
                         if let Some(bench) = &this.bench {
@@ -9703,7 +9758,7 @@ mod tests {
                 let loaded = v.loaded.as_ref().unwrap();
                 let layout = notes_ui::place_visible_notes(
                     &v.notes,
-                    &loaded.diff.files,
+                    &loaded.diff,
                     &loaded.rows,
                     loaded.hidden(&v.store),
                 );
@@ -10788,6 +10843,116 @@ mod tests {
     }
 
     #[gpui::test]
+    fn review_pane_links_drafts_and_previews_only_the_selected_note(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let drafts = ["a", "b", "stale"].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "id":id,"reviewId":"d-Worktree","mode":"ask","body":id,
+                "anchor":{"path":if id=="stale" {"missing.ts"} else {"a.ts"},"newLine":2},
+                "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+            }))
+            .unwrap()
+        });
+        let (url, state) = notes_service(vec![], drafts.into());
+        let path =
+            std::env::temp_dir().join(format!("diff-review-pane-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            click_selector(cx, id, gpui::Modifiers::none());
+            cx.run_until_parked();
+            draw_window(cx);
+        };
+        click(cx, "review-toggle");
+        click(cx, "review-jump-b");
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert_eq!(v.pane.selected.as_deref(), Some("b"));
+            assert!(v.selection.is_some());
+        });
+        assert!(cx.debug_bounds("review-jump-stale").is_none());
+        click(cx, "review-delete-b");
+        assert_eq!(state.lock().unwrap().notes.len(), 3);
+        click(cx, "review-keep-b");
+        click(cx, "review-copy-b");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "  code β\nb\n"
+            );
+            assert!(view.read(cx).delivery.is_none());
+        });
+        click(cx, "copy-all-drafts");
+        cx.update(|_, cx| {
+            assert_eq!(
+                view.read(cx).notes_notice.as_deref(),
+                Some("Copied 2 drafts to the clipboard.")
+            )
+        });
+        click(cx, "review-preview-b");
+        cx.update(|_, cx| {
+            let p = view
+                .read(cx)
+                .delivery
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap();
+            assert_eq!(p.notes.len(), 1);
+            assert_eq!(p.notes[0].id, "b");
+        });
+        assert!(state.lock().unwrap().sends.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn narrow_review_pane_returns_to_code_and_preserves_edit_target(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        let path =
+            std::env::temp_dir().join(format!("diff-narrow-pane-{}.json", std::process::id()));
+        connect_review_with(cx, view.clone(), &stage_c_service(), &path);
+        cx.simulate_resize(size(px(640.), px(440.)));
+        let click =
+            |cx: &mut gpui::VisualTestContext, id| click_selector(cx, id, gpui::Modifiers::none());
+        click(cx, "review-toggle");
+        assert!(cx.debug_bounds("review-pane").unwrap().right() <= px(640.));
+        click(cx, "review-jump-draft-1");
+        assert!(cx.debug_bounds("review-pane").is_none());
+        click(cx, "review-toggle");
+        click(cx, "review-edit-draft-1");
+        assert!(cx.debug_bounds("review-pane").is_none());
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(v.pane.open);
+            assert_eq!(
+                v.composer.as_ref().unwrap().editing.as_ref().unwrap().id,
+                "draft-1"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        assert!(cx.debug_bounds("review-pane").is_some());
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        assert!(cx.debug_bounds("review-pane").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
     fn delivery_refreshes_then_reconciles_by_id_without_retry(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let drafts = ["a", "b", "excluded"].map(|id| serde_json::from_value(serde_json::json!({
@@ -11563,7 +11728,7 @@ mod tests {
                     end_new_line: None,
                     side: Some(AnchorSide::New),
                     revision: Some("r2".into()),
-                    original_text: Some("export function startPolling(scope: PollScope) {".into()),
+                    original_text: Some("export function startPoll(scope: Scope) {".into()),
                     extra: Default::default(),
                 },
                 session_id: Some("pi:main".into()),
@@ -12099,7 +12264,7 @@ mod tests {
             let session = r.composer.as_ref().expect("composer stays open");
             assert_eq!(session.entity.read(cx).text(cx), "Unsaved worktree draft");
             assert!(session.entity.read(cx).has_focus(window, cx));
-            let layout = notes_ui::place_notes(&r.notes, &loaded.diff.files, &loaded.rows);
+            let layout = notes_ui::place_notes(&r.notes, &loaded.diff, &loaded.rows);
             // keepMe moved to line 5 (hunk line index 4 => row 6 after File(0), Hunk(1)).
             assert_eq!(layout.by_row.get(&6), Some(&vec![0]));
             assert_eq!(

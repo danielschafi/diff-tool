@@ -294,6 +294,15 @@ fn capture_stage_c() {
     })
     .expect("close composer");
     capture_window(&mut cx, any_window, &out_dir, "stage-c-drafts-answers.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| view.toggle_review_pane(window, cx));
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "review-light.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| view.toggle_review_pane(window, cx));
+    })
+    .unwrap();
 
     // 3) Split view with note cards aligned in their side columns.
     cx.update_window(any_window, |_, _, cx| {
@@ -320,6 +329,15 @@ fn capture_stage_c() {
     })
     .unwrap();
     capture_window(&mut cx, any_window, &out_dir, "answers-dark.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| view.toggle_review_pane(window, cx));
+    })
+    .unwrap();
+    capture_window(&mut cx, any_window, &out_dir, "review-dark.png");
+    cx.update_window(any_window, |_, window, cx| {
+        review.update(cx, |view, cx| view.toggle_review_pane(window, cx));
+    })
+    .unwrap();
     cx.update_window(any_window, |_, window, cx| {
         review.update(cx, |view, cx| {
             view.loaded.as_ref().unwrap().list.scroll_to(ListOffset {

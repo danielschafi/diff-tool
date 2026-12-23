@@ -1,7 +1,7 @@
 //! Helpers and GPUI renderers for inline notes, anchors, and detached note history.
 
 use crate::api::SelectedSession;
-use crate::review::markers::resolve_marker;
+use crate::review::markers::resolve_in_diff;
 use crate::rows::Row;
 use crate::selection::Selection;
 use crate::wire::{
@@ -58,6 +58,7 @@ pub struct NoteLayout {
     pub by_row: HashMap<usize, Vec<usize>>,
     pub detached: Vec<usize>,
     pub sides: HashMap<usize, AnchorSide>,
+    pub current_locations: HashMap<usize, String>,
     pub relocated_hints: HashMap<usize, String>,
 }
 
@@ -92,13 +93,13 @@ fn relocated_hint_for(
 
 /// Resolve each note's marker against the diff files and map it to its rendered
 /// row index in `rows`. Notes whose marker returns `None` go into `detached`.
-pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayout {
-    place_visible_notes(notes, files, rows, None)
+pub fn place_notes(notes: &[Note], diff: &DiffResponse, rows: &[Row]) -> NoteLayout {
+    place_visible_notes(notes, diff, rows, None)
 }
 
 pub fn place_visible_notes(
     notes: &[Note],
-    files: &[DiffFile],
+    diff: &DiffResponse,
     rows: &[Row],
     hidden: Option<&std::collections::HashSet<String>>,
 ) -> NoteLayout {
@@ -107,10 +108,36 @@ pub fn place_visible_notes(
         if is_hidden(note, hidden) {
             continue;
         }
-        let Some(marker) = resolve_marker(&note.anchor, files) else {
+        let Some(marker) = resolve_in_diff(&note.anchor, diff) else {
             layout.detached.push(note_ix);
             continue;
         };
+        let file = &diff.files[marker.file];
+        let lines = &file.hunks[marker.hunk].lines;
+        let number = |index: usize| match marker.side {
+            AnchorSide::New => lines[index].new_line,
+            AnchorSide::Old => lines[index].old_line,
+        };
+        if let (Some(start), Some(end)) = (number(marker.start_row), number(marker.end_row)) {
+            let path = if file.new_path.is_empty() {
+                &file.old_path
+            } else {
+                &file.new_path
+            };
+            let range = if start == end {
+                start.to_string()
+            } else {
+                format!("{start}–{end}")
+            };
+            let side = if marker.side == AnchorSide::Old {
+                " · old"
+            } else {
+                ""
+            };
+            layout
+                .current_locations
+                .insert(note_ix, format!("{path}:{range}{side}"));
+        }
         if let Some(row_ix) = rows.iter().position(|row| match *row {
             Row::Line {
                 file,
@@ -129,7 +156,7 @@ pub fn place_visible_notes(
         }) {
             layout.by_row.entry(row_ix).or_default().push(note_ix);
             layout.sides.insert(note_ix, marker.side);
-            if let Some(hint) = relocated_hint_for(&note.anchor, &marker, files) {
+            if let Some(hint) = relocated_hint_for(&note.anchor, &marker, &diff.files) {
                 layout.relocated_hints.insert(note_ix, hint);
             }
         }
@@ -577,7 +604,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
-        let layout = place_notes(&[mapped_note, detached_note], &diff.files, &row_list);
+        let layout = place_notes(&[mapped_note, detached_note], &diff, &row_list);
         // Row 0 = File, 1 = Hunk, 2 = line 0, 3 = line 1, 4 = line 2 (end_row=2).
         assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
         assert_eq!(layout.detached, vec![1]);
@@ -616,7 +643,7 @@ mod tests {
         assert_eq!(status_badge_label(&relocated), "Answered");
 
         for row_list in [&unified, &split] {
-            let layout = place_notes(std::slice::from_ref(&relocated), &diff.files, row_list);
+            let layout = place_notes(std::slice::from_ref(&relocated), &diff, row_list);
             assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
             assert_eq!(
                 layout.relocated_hints.get(&0).map(String::as_str),

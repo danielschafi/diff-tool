@@ -123,7 +123,7 @@ fn command_items(snapshot: Snapshot) -> Vec<(CommandId, CommandItem)> {
         (
             CommandId::ClearAnswers,
             CommandItem::new()
-                .label("Clear resolved threads")
+                .label("Hide answered threads")
                 .keywords(["hide", "answered", "answers", "questions", "requests"])
                 .disabled(!snapshot.can_clear),
         ),

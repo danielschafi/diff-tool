@@ -1,6 +1,6 @@
 //! Resolve display markers without rewriting saved review anchors.
 
-use crate::wire::{Anchor, AnchorSide, DiffFile, DiffLine, DiffLineType};
+use crate::wire::{Anchor, AnchorSide, DiffFile, DiffLine, DiffLineType, DiffResponse};
 
 /// An inclusive range of source rows in the current diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,12 +19,24 @@ pub struct Marker {
 
 /// Find a marker on the anchor's side, or return `None` for history only.
 ///
-/// Prefer a full text match, then the smallest distance from the saved start.
-/// Break distance ties by choosing the lower source line. If the full text is
-/// unavailable, mark only the nearest visible line; do not imply a range match.
-/// The caller keeps the original anchor for history, even when a marker exists.
+/// Saved text must match exactly and uniquely on the selected side. Legacy
+/// anchors without text can only resolve at their saved line.
 #[must_use]
 pub fn resolve_marker(anchor: &Anchor, files: &[DiffFile]) -> Option<Marker> {
+    resolve(anchor, files, false)
+}
+
+/// Resolve a marker with revision-aware preference for its saved position.
+#[must_use]
+pub fn resolve_in_diff(anchor: &Anchor, diff: &DiffResponse) -> Option<Marker> {
+    resolve(
+        anchor,
+        &diff.files,
+        anchor.revision.as_deref() == Some(diff.revision.as_str()),
+    )
+}
+
+fn resolve(anchor: &Anchor, files: &[DiffFile], same_revision: bool) -> Option<Marker> {
     let side = anchor.side.unwrap_or(if anchor.new_line.is_some() {
         AnchorSide::New
     } else {
@@ -61,7 +73,8 @@ pub fn resolve_marker(anchor: &Anchor, files: &[DiffFile]) -> Option<Marker> {
                 .find(|(_, file)| !file.old_path.is_empty() && file.old_path == anchor.path)
         })?;
 
-    let mut best = None;
+    let mut found = None;
+    let mut ambiguous = false;
     let mut rows = Vec::new();
     for (hunk, entry) in entry.hunks.iter().enumerate() {
         rows.clear();
@@ -69,28 +82,33 @@ pub fn resolve_marker(anchor: &Anchor, files: &[DiffFile]) -> Option<Marker> {
             source_number(line, side).map(|number| (row, number, line.text.as_str()))
         }));
         for (index, &(row, number, _)) in rows.iter().enumerate() {
-            let matched_end = if text_matches_span {
+            let matched_end = if anchor.original_text.is_none() {
+                (number == start).then_some(row)
+            } else if text_matches_span {
                 match_end(&rows[index..], &text)
             } else {
                 None
             };
-            let rank = (matched_end.is_none(), number.abs_diff(start), number);
-            let marker = Marker {
-                file,
-                hunk,
-                start_row: row,
-                end_row: matched_end.unwrap_or(row),
-                side,
-            };
-            if rank == (false, 0, start) {
-                return Some(marker);
-            }
-            if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
-                best = Some((rank, marker));
+            if let Some(end_row) = matched_end {
+                let marker = Marker {
+                    file,
+                    hunk,
+                    start_row: row,
+                    end_row,
+                    side,
+                };
+                if same_revision && number == start {
+                    return Some(marker);
+                }
+                if found.is_some() {
+                    ambiguous = true;
+                } else {
+                    found = Some(marker);
+                }
             }
         }
     }
-    best.map(|(_, marker)| marker)
+    if ambiguous { None } else { found }
 }
 
 fn source_number(line: &DiffLine, side: AnchorSide) -> Option<u32> {
@@ -176,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_text_prefers_exact_line_then_nearest_then_lower_line() {
+    fn duplicate_text_is_ambiguous_even_at_saved_line() {
         let files = [file(
             "before.rs",
             FileStatus::Modified,
@@ -185,18 +203,42 @@ mod tests {
                 hunk(vec![line(Add, "same", None, Some(8))]),
             ],
         )];
-        for (start, expected_hunk) in [(12, 0), (11, 0), (10, 1)] {
-            assert_eq!(
-                resolve(&anchor(New, "same", start, None), &files),
-                Some(Marker {
-                    file: 0,
-                    hunk: expected_hunk,
-                    start_row: 0,
-                    end_row: 0,
-                    side: New,
-                })
-            );
+        for start in [8, 10, 12] {
+            assert_eq!(resolve(&anchor(New, "same", start, None), &files), None);
         }
+    }
+
+    #[test]
+    fn current_revision_prefers_matching_saved_position() {
+        let mut diff = DiffResponse {
+            id: String::new(),
+            revision: "saved-revision".into(),
+            source: crate::wire::DiffSource::Worktree,
+            label: String::new(),
+            base: String::new(),
+            target: String::new(),
+            previews: Default::default(),
+            files: vec![file(
+                "before.rs",
+                FileStatus::Modified,
+                vec![
+                    hunk(vec![line(Add, "same", None, Some(8))]),
+                    hunk(vec![line(Add, "same", None, Some(12))]),
+                ],
+            )],
+            summary: crate::wire::DiffSummary {
+                files: 1,
+                additions: 2,
+                deletions: 0,
+            },
+        };
+        let saved = anchor(New, "same", 12, None);
+        assert_eq!(resolve_in_diff(&saved, &diff).unwrap().hunk, 1);
+        diff.revision = "other".into();
+        assert_eq!(resolve_in_diff(&saved, &diff), None);
+        diff.revision = "saved-revision".into();
+        diff.files[0].hunks[1].lines[0].text = "changed".into();
+        assert_eq!(resolve_in_diff(&saved, &diff).unwrap().hunk, 0);
     }
 
     #[test]
@@ -255,8 +297,10 @@ mod tests {
                 ]),
             ],
         )];
-        let marker = resolve(&anchor(New, "first\nsecond", 7, Some(8)), &files).unwrap();
-        assert_eq!((marker.hunk, marker.start_row, marker.end_row), (2, 0, 0));
+        assert_eq!(
+            resolve(&anchor(New, "first\nsecond", 7, Some(8)), &files),
+            None
+        );
     }
 
     #[test]
@@ -305,9 +349,9 @@ mod tests {
         )];
         let mut saved = anchor(New, "target", 9, None);
         saved.old_line = Some(8);
-        assert_eq!(resolve(&saved, &files).unwrap().start_row, 1);
+        assert_eq!(resolve(&saved, &files), None);
         saved.side = None;
-        assert_eq!(resolve(&saved, &files).unwrap().start_row, 1);
+        assert_eq!(resolve(&saved, &files), None);
     }
 
     #[test]

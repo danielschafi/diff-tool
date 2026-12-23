@@ -112,13 +112,44 @@ fn copy_prompt(p: &Preview, cx: &mut App) -> String {
 }
 
 impl Review {
+    pub(super) fn copy_one_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.delivery.is_some() || self.switching || self.copy_drafts_task.is_some() {
+            return;
+        }
+        if self
+            .notes
+            .iter()
+            .any(|n| n.id == id && n.status == NoteStatus::Draft)
+        {
+            self.copy_selected_drafts(vec![id.to_owned()], false, cx);
+        }
+    }
+
+    pub(super) fn preview_one_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.delivery.is_some() {
+            return;
+        }
+        let Some(note) = self
+            .notes
+            .iter()
+            .find(|n| n.id == id && n.status == NoteStatus::Draft)
+            .cloned()
+        else {
+            return;
+        };
+        self.pause_polling();
+        self.delivery = Some(Tray {
+            ids: vec![note.id.clone()],
+            drafts: vec![note],
+            ..Tray::default()
+        });
+        self.request_delivery(false, cx);
+    }
+
     pub(super) fn copy_drafts(&mut self, cx: &mut Context<Self>) {
         if self.copy_drafts_task.is_some() || self.switching {
             return;
         }
-        let Some(connection) = self.connection.clone() else {
-            return;
-        };
         let batch = self.delivery.is_some();
         let ids = if let Some(tray) = &mut self.delivery {
             if tray.busy || tray.finished || tray.ids.is_empty() {
@@ -130,13 +161,31 @@ impl Review {
         } else {
             self.notes
                 .iter()
-                .filter(|n| n.status == NoteStatus::Draft)
+                .filter(|n| {
+                    n.status == NoteStatus::Draft
+                        && self
+                            .loaded
+                            .as_ref()
+                            .is_some_and(|l| resolve_in_diff(&n.anchor, &l.diff).is_some())
+                })
                 .map(|n| n.id.clone())
                 .collect()
         };
         if ids.is_empty() {
+            self.notes_notice = Some("No matched drafts. Open Batch to check earlier code.".into());
+            cx.notify();
             return;
         }
+        self.copy_selected_drafts(ids, batch, cx);
+    }
+
+    fn copy_selected_drafts(&mut self, ids: Vec<String>, batch: bool, cx: &mut Context<Self>) {
+        let Some(connection) = self.connection.clone() else {
+            if let Some(tray) = &mut self.delivery {
+                tray.busy = false;
+            }
+            return;
+        };
         let generation = self.generation;
         self.copy_drafts_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
@@ -182,7 +231,15 @@ impl Review {
             .collect();
         self.pause_polling();
         self.delivery = Some(Tray {
-            ids: drafts.iter().map(|n| n.id.clone()).collect(),
+            ids: drafts
+                .iter()
+                .filter(|n| {
+                    self.loaded
+                        .as_ref()
+                        .is_some_and(|l| resolve_in_diff(&n.anchor, &l.diff).is_some())
+                })
+                .map(|n| n.id.clone())
+                .collect(),
             drafts,
             ..Tray::default()
         });
@@ -307,7 +364,7 @@ impl Review {
 }
 
 impl Tray {
-    pub(super) fn render(&self, cx: &mut Context<Review>) -> impl IntoElement {
+    pub(super) fn render(&self, diff: &DiffResponse, cx: &mut Context<Review>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let mut content = div()
             .id("delivery-content")
@@ -400,6 +457,7 @@ impl Tray {
             for (index, note) in self.drafts.iter().enumerate() {
                 let id = note.id.clone();
                 let selected = self.ids.contains(&id);
+                let detached = resolve_in_diff(&note.anchor, diff).is_none();
                 let location = note
                     .anchor
                     .new_line
@@ -436,8 +494,13 @@ impl Tray {
                                 })),
                         )
                         .child(div().flex_1().min_w_0().child(format!(
-                            "{location} · {}\n{}",
+                            "{location} · {}{}\n{}",
                             note.session_id.as_deref().unwrap_or("Clipboard"),
+                            if detached {
+                                " · Warning: location no longer matches"
+                            } else {
+                                ""
+                            },
                             note.body
                         ))),
                 );
