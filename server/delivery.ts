@@ -130,8 +130,8 @@ export function feedbackPayload(notes: Note[]): string {
       : '';
     const revision = anchor.revision ? `\nDiff revision: ${anchor.revision}` : '';
     let response = ask
-      ? `\nAnswer with ${idKind} ${note.id}: call the diff_tool_answer MCP tool, or the answer hook command.`
-      : `\nReport the result with ${idKind} ${note.id}: call the diff_tool_reply MCP tool, or the reply hook command.`;
+      ? `\nAnswer with ${idKind} ${note.id}: call the diff_tool_answer MCP tool, or run \`diff-tool answer ${note.id} --text "<your answer>"\`.`
+      : `\nReport the result with ${idKind} ${note.id}: call the diff_tool_reply MCP tool, or run \`diff-tool reply ${note.id} --text "<summary>"\`.`;
     if (note.sessionId?.startsWith('pi:')) response = `\nUse diff_tool_reply with noteId ${note.id}.`;
     const location = anchor.worktree ? `\nReview worktree: ${anchor.worktree}. Use this folder for this item.` : '';
     return `[${kind} ${note.id}] ${anchorLabel(note)}${location}\n${kind}: ${note.body}${original}${marker}${revision}${response}`;

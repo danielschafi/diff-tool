@@ -10,7 +10,7 @@ import {
  */
 const instructions = `Review Git changes with Diff Tool while you code.
 
-Before changing files in a Git worktree, call diff_tool_start once and keep the returned turn ID. When your changes are ready for the user to review, call diff_tool_ready with that ID; it returns a private review URL and opens the browser on a local session. When the user pastes Diff Tool feedback, it contains question IDs or request IDs: answer each separately with diff_tool_answer (questions) or diff_tool_reply (change requests) using the exact ID.
+Before changing files in a Git worktree, call diff_tool_start once and keep the returned turn ID. When your changes are ready for the user to review, call diff_tool_ready with that ID; it returns a private review URL and opens the browser on a local session. When Diff Tool feedback is pasted or delivered to your terminal, it contains question IDs or request IDs: answer each separately with diff_tool_answer (questions) or diff_tool_reply (change requests) using the exact ID.
 
 If a call fails, tell the user the capture or answer was not recorded and continue the task normally. Never claim the browser received an answer unless the call succeeded.
 
@@ -56,11 +56,11 @@ const tools: ToolSpec[] = [
   },
   {
     name: 'diff_tool_answer',
-    description: 'Answer a Diff Tool review question. Use the exact question ID from the feedback the user pasted. Answer that one question directly; you may edit code if it helps, and say what changed.',
+    description: 'Answer a Diff Tool review question. Use the exact question ID from the feedback you received (pasted or delivered to your terminal). Answer that one question directly; you may edit code if it helps, and say what changed.',
     inputSchema: {
       type: 'object',
       properties: {
-        questionId: { type: 'string', description: 'Question ID from the pasted Diff Tool feedback' },
+        questionId: { type: 'string', description: 'Question ID from the Diff Tool feedback' },
         text: { type: 'string', description: 'The answer, shown under the question in the review' },
       },
       required: ['questionId', 'text'],
@@ -69,11 +69,11 @@ const tools: ToolSpec[] = [
   },
   {
     name: 'diff_tool_reply',
-    description: 'Report the result of a Diff Tool change request. Use the exact request ID from the feedback the user pasted. If the feedback includes a line check, verify the referenced line before editing.',
+    description: 'Report the result of a Diff Tool change request. Use the exact request ID from the feedback you received (pasted or delivered to your terminal). If the feedback includes a line check, verify the referenced line before editing.',
     inputSchema: {
       type: 'object',
       properties: {
-        requestId: { type: 'string', description: 'Request ID from the pasted Diff Tool feedback' },
+        requestId: { type: 'string', description: 'Request ID from the Diff Tool feedback' },
         text: { type: 'string', description: 'Concise summary of what you changed, shown under the request in the review' },
       },
       required: ['requestId', 'text'],

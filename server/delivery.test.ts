@@ -118,11 +118,11 @@ test('payload tells the agent the exact lines, selected code, and how to answer'
   assert.match(question, /Selected code:\nfirst\nsecond/);
   assert.match(question, new RegExp(`Line check: 12#${hash} `));
   assert.match(question, /Diff revision: abc123/);
-  assert.match(question, /Answer with question ID q1: call the diff_tool_answer MCP tool, or the answer hook command\.$/);
+  assert.match(question, /Answer with question ID q1: call the diff_tool_answer MCP tool, or run `diff-tool answer q1 --text "<your answer>"`\.$/);
 
   assert.ok(request.startsWith('[Change request r1] lib/old.ts, old lines 5-6 (shown as deleted)'));
   assert.match(request, /Review worktree: \/tmp\/review\. Use this folder for this item\./);
-  assert.match(request, /Report the result with request ID r1: call the diff_tool_reply MCP tool, or the reply hook command\.$/);
+  assert.match(request, /Report the result with request ID r1: call the diff_tool_reply MCP tool, or run `diff-tool reply r1 --text "<summary>"`\.$/);
 });
 
 test('pi notes keep the short noteId instruction', () => {

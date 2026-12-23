@@ -239,6 +239,8 @@ pub struct NoteCardProps<'a> {
     pub busy: bool,
     pub active: bool,
     pub show_anchor_snippet: bool,
+    pub send_label: Option<&'static str>,
+    pub on_send: Option<NoteCallback>,
     pub on_edit: Option<NoteCallback>,
     pub on_delete: Option<NoteCallback>,
     pub on_cancel_queued: Option<NoteCallback>,
@@ -304,6 +306,18 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
 
     if is_draft {
         let mut actions = h_flex().items_center().gap_1();
+        if let Some(on_send) = props.on_send {
+            let note_id = note.id.clone();
+            actions = actions.child(
+                Button::new(format!("note-send-{}", note.id))
+                    .small()
+                    .outline()
+                    .label(props.send_label.unwrap_or("Preview send"))
+                    .disabled(props.busy)
+                    .debug_selector(move || format!("note-send-{note_id}"))
+                    .on_click(move |_, window, cx| on_send(window, cx)),
+            );
+        }
         if let Some(on_edit) = props.on_edit {
             let note_id = note.id.clone();
             actions = actions.child(

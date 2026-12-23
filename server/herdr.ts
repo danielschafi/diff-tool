@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { HerdrClient, HerdrRpcError, type HerdrTerminal } from '../integrations/herdr/client.js';
 import type { Note } from '../shared/types.js';
@@ -6,15 +7,33 @@ import type { Dispatch, Store } from './store.js';
 
 const client = new HerdrClient({ command: process.env.DIFF_TOOL_HC_COMMAND || 'hc' });
 
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+export function terminalCwd(terminal: HerdrTerminal): string | undefined {
+  return terminal.foreground?.cwd || terminal.cwd || undefined;
+}
+
 function inRepo(cwd: string, repo: string): boolean {
-  const path = relative(repo, cwd);
+  const path = relative(canonicalPath(repo), canonicalPath(cwd));
   return !isAbsolute(path) && path !== '..' && !path.startsWith(`..${sep}`);
 }
 
 export async function herdrSessions(repo: string): Promise<{ sessions: HerdrTerminal[]; available: boolean; error?: string }> {
   try {
     const terminals = await client.listTerminals();
-    return { sessions: terminals.filter(t => t.status?.state && t.cwd && inRepo(t.cwd, repo)), available: true };
+    return {
+      sessions: terminals.filter(t => {
+        const cwd = terminalCwd(t);
+        return Boolean(t.status?.state && cwd && inRepo(cwd, repo));
+      }),
+      available: true,
+    };
   } catch (error) {
     return { sessions: [], available: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -59,7 +78,7 @@ export async function deliverNotes(
 }
 
 function isBusy(session: HerdrTerminal): boolean {
-  return Boolean(session.status?.state && session.status.state !== 'idle');
+  return Boolean(session.status?.state && session.status.state !== 'idle' && session.status.state !== 'done');
 }
 
 async function sendDispatch(dispatch: Dispatch, store: Store, repo: string, knownSession?: HerdrTerminal): Promise<'queued' | 'sent' | 'failed'> {
@@ -67,7 +86,7 @@ async function sendDispatch(dispatch: Dispatch, store: Store, repo: string, know
   if (!session || isBusy(session)) return 'queued';
   if (!store.claimDispatch(dispatch.id)) return 'queued';
   try {
-    await client.sendWhenIdle(dispatch.sessionId, dispatch.payload);
+    await client.sendWhenReady(dispatch.sessionId, dispatch.payload, session.status?.state || 'idle');
     store.finishDispatch(dispatch.id, 'sent');
     return 'sent';
   } catch (error) {

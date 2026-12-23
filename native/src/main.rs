@@ -4566,7 +4566,7 @@ impl Review {
                         .find(|session| &session.id == id)
                         .and_then(|session| session.name.clone())
                         .unwrap_or_else(|| id.chars().take(12).collect::<String>());
-                    if id.starts_with("pi:") {
+                    if id.starts_with("pi:") && !name.starts_with("Pi · ") {
                         format!("Pi · {name}")
                     } else {
                         name
@@ -4972,6 +4972,22 @@ impl Review {
                     );
                     let relocated_hint = note_layout.relocated_hints.get(&note_ix).cloned();
                     let busy = busy_note_id.as_deref() == Some(note.id.as_str());
+                    let has_session = note.session_id.as_deref().is_some_and(|s| !s.is_empty());
+                    let send_label = (note.status == NoteStatus::Draft && !show_anchor_snippet)
+                        .then_some(if has_session { "Preview send" } else { "Copy" });
+                    let on_send = (note.status == NoteStatus::Draft && !show_anchor_snippet).then(|| {
+                        let entity = entity.clone();
+                        let note_id = note.id.clone();
+                        Rc::new(move |_window: &mut Window, cx: &mut App| {
+                            entity.update(cx, |view, cx| {
+                                if has_session {
+                                    view.preview_one_draft(&note_id, cx);
+                                } else {
+                                    view.copy_one_draft(&note_id, cx);
+                                }
+                            });
+                        }) as notes_ui::NoteCallback
+                    });
                     let on_edit = (note.status == NoteStatus::Draft).then(|| {
                         let entity = entity.clone();
                         let note = note.clone();
@@ -5007,6 +5023,8 @@ impl Review {
                             relocated_hint,
                             busy,
                             show_anchor_snippet,
+                            send_label,
+                            on_send,
                             on_edit,
                             on_delete,
                             on_cancel_queued,
@@ -11561,7 +11579,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delivery_herdr_destination_stays_copy_only(cx: &mut gpui::TestAppContext) {
+    fn delivery_herdr_destination_allows_direct_send(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let draft = serde_json::from_value(serde_json::json!({
             "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
@@ -11586,26 +11604,17 @@ mod tests {
         };
         click(cx, "batch");
         click(cx, "delivery-preview");
-        // The service permits Herdr delivery. The native guard must still refuse it.
-        assert!(cx.debug_bounds("delivery-send").is_none());
-        cx.update(|_, cx| {
-            view.update(cx, |review, cx| {
-                let tray = review.delivery.as_ref().unwrap();
-                assert!(tray.preview.as_ref().unwrap().can_send);
-                review.request_delivery(true, cx);
-            });
-        });
-        cx.run_until_parked();
-        draw_window(cx);
-        assert!(state.lock().unwrap().sends.is_empty());
+        assert!(cx.debug_bounds("delivery-send").is_some());
         assert!(cx.debug_bounds("delivery-copy").is_some());
-        click(cx, "delivery-copy");
-        assert!(state.lock().unwrap().sends.is_empty());
+        click(cx, "delivery-send");
+        let sends = state.lock().unwrap().sends.clone();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0]["expectedSessionId"], "herdr:a");
+        assert_eq!(sends[0]["expectedVersion"], "v");
+        assert_eq!(sends[0]["expectedPayload"], "  code β\na\n");
         cx.update(|_, cx| {
-            assert_eq!(
-                cx.read_from_clipboard().unwrap().text().unwrap(),
-                "  code β\na\n"
-            );
+            let review = view.read(cx);
+            assert_eq!(review.notes[0].status, NoteStatus::Sent);
         });
         let _ = std::fs::remove_file(path);
     }

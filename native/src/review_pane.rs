@@ -479,7 +479,7 @@ impl Review {
                         );
                     if n.session_id
                         .as_deref()
-                        .is_some_and(|s| s.starts_with("pi:"))
+                        .is_some_and(|s| !s.is_empty())
                     {
                         actions = actions.child(
                             Button::new(format!("review-preview-{id}"))

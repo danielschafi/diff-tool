@@ -15,12 +15,16 @@ pub(super) struct Tray {
 }
 
 fn can_send(p: &Preview) -> bool {
-    // Herdr remains copy-only until the supervised terminal trial (#41).
     p.can_send
-        && p.destination == DeliveryDestination::Pi
-        && p.session_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("pi:"))
+        && matches!(
+            p.destination,
+            DeliveryDestination::Pi | DeliveryDestination::Herdr
+        )
+        && p.session_id.as_deref().is_some_and(|id| match p.destination {
+            DeliveryDestination::Pi => id.starts_with("pi:"),
+            DeliveryDestination::Herdr => !id.is_empty() && !id.starts_with("pi:"),
+            DeliveryDestination::Copy => false,
+        })
         && p.notes.iter().all(|n| {
             n.status == NoteStatus::Draft
                 && n.session_id == p.session_id
@@ -305,6 +309,7 @@ impl Review {
                         let statuses = reconcile(&mut view.notes, &tray.ids, &saved);
                         tray.message = format!("{message}\n{statuses}");
                         tray.finished = true;
+                        view.notes_notice = None;
                         view.sync_list_for_notes();
                     }
                 }
@@ -521,9 +526,7 @@ impl Tray {
                         .label(
                             if self.drafts.iter().any(|n| {
                                 self.ids.contains(&n.id)
-                                    && n.session_id
-                                        .as_deref()
-                                        .is_some_and(|id| id.starts_with("pi:"))
+                                    && n.session_id.as_deref().is_some_and(|id| !id.is_empty())
                             }) {
                                 "Preview before sending"
                             } else {
