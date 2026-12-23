@@ -95,7 +95,84 @@ fn reconcile(notes: &mut [Note], ids: &[String], saved: &[Note]) -> String {
         .join("\n")
 }
 
+fn copy_prompt(p: &Preview, cx: &mut App) -> String {
+    cx.write_to_clipboard(ClipboardItem::new_string(p.payload.clone()));
+    if cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .as_ref()
+        != Some(&p.payload)
+    {
+        return "Could not verify clipboard. Check before pasting.".into();
+    }
+    match p.notes.len() {
+        1 => "Copied 1 draft to the clipboard.".into(),
+        count => format!("Copied {count} drafts to the clipboard."),
+    }
+}
+
 impl Review {
+    pub(super) fn copy_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.copy_drafts_task.is_some() || self.switching {
+            return;
+        }
+        let Some(connection) = self.connection.clone() else {
+            return;
+        };
+        let batch = self.delivery.is_some();
+        let ids = if let Some(tray) = &mut self.delivery {
+            if tray.busy || tray.finished || tray.ids.is_empty() {
+                return;
+            }
+            tray.busy = true;
+            tray.message = "Copying…".into();
+            tray.ids.clone()
+        } else {
+            self.notes
+                .iter()
+                .filter(|n| n.status == NoteStatus::Draft)
+                .map(|n| n.id.clone())
+                .collect()
+        };
+        if ids.is_empty() {
+            return;
+        }
+        let generation = self.generation;
+        self.copy_drafts_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { preview(&connection, &ids) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.copy_drafts_task = None;
+                if let Some(tray) = &mut view.delivery
+                    && batch
+                {
+                    tray.busy = false;
+                }
+                cx.notify();
+                if view.generation != generation {
+                    return;
+                }
+                let message = match result {
+                    Ok(p) if p.notes.iter().all(|n| n.status == NoteStatus::Draft) => {
+                        copy_prompt(&p, cx)
+                    }
+                    Ok(_) => "Draft status changed. Check the batch before copying.".into(),
+                    Err(error) => format!("Could not copy drafts: {error}"),
+                };
+                if let Some(tray) = &mut view.delivery
+                    && batch
+                {
+                    tray.message = message;
+                } else {
+                    view.notes_notice = Some(message);
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn open_delivery(&mut self, cx: &mut Context<Self>) {
         let drafts: Vec<_> = self
             .notes
@@ -239,14 +316,26 @@ impl Tray {
             .overflow_y_scroll()
             .text_sm();
         if !self.message.is_empty() {
-            content = content.child(div().text_color(theme.warning).child(self.message.clone()));
+            let color = if self.message.starts_with("Copied ") {
+                theme.success
+            } else {
+                theme.warning
+            };
+            content = content.child(div().text_color(color).child(self.message.clone()));
         }
         let mut actions = div().flex().gap_2().flex_none();
         let title = if let Some(p) = &self.preview {
             let direct = can_send(p);
             let target = p.session_id.as_deref().unwrap_or("Manual copy");
-            content = content.child(format!("Recipient: {target}\n{}", self.ids.join(", ")));
-            if let Some(error) = &p.error {
+            content = content.child(format!("Recipient: {target}"));
+            if p.notes
+                .iter()
+                .any(|n| n.session_id != p.notes[0].session_id)
+            {
+                content = content.child("These drafts have different recipients. Copy them together or select one recipient to send.");
+            } else if let Some(error) = &p.error
+                && (p.session_id.is_some() || p.notes.iter().any(|n| n.status != NoteStatus::Draft))
+            {
                 content = content.child(div().text_color(theme.warning).child(error.clone()));
             }
             content = content.child(div().mt_3().child(p.payload.clone()));
@@ -273,18 +362,7 @@ impl Tray {
                             let Some(p) = &tray.preview else {
                                 return;
                             };
-                            cx.write_to_clipboard(ClipboardItem::new_string(p.payload.clone()));
-                            tray.message = if cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .as_ref()
-                                == Some(&p.payload)
-                            {
-                                "Copied. Drafts unchanged."
-                            } else {
-                                "Could not verify clipboard. Check before pasting."
-                            }
-                            .into();
+                            tray.message = copy_prompt(p, cx);
                             cx.notify();
                         })),
                 );
@@ -322,6 +400,12 @@ impl Tray {
             for (index, note) in self.drafts.iter().enumerate() {
                 let id = note.id.clone();
                 let selected = self.ids.contains(&id);
+                let location = note
+                    .anchor
+                    .new_line
+                    .or(note.anchor.old_line)
+                    .map(|line| format!("{}:{line}", note.anchor.path))
+                    .unwrap_or_else(|| note.anchor.path.clone());
                 content = content.child(
                     div()
                         .flex()
@@ -342,6 +426,7 @@ impl Tray {
                                     if tray.busy || tray.preview.is_some() {
                                         return;
                                     }
+                                    tray.message.clear();
                                     if tray.ids.contains(&id) {
                                         tray.ids.retain(|item| item != &id);
                                     } else {
@@ -351,26 +436,43 @@ impl Tray {
                                 })),
                         )
                         .child(div().flex_1().min_w_0().child(format!(
-                            "{} · {} · {}\n{}",
-                            note.anchor.path,
-                            note.id,
-                            note.session_id.as_deref().unwrap_or("Manual copy"),
+                            "{location} · {}\n{}",
+                            note.session_id.as_deref().unwrap_or("Clipboard"),
                             note.body
                         ))),
                 );
             }
-            actions = actions.child(crate::menus::pulse(
-                "delivery-preview",
-                Button::new("delivery-preview")
-                    .debug_selector(|| "delivery-preview".into())
-                    .primary()
-                    .label(format!("Preview ({})", self.ids.len()))
-                    .disabled(self.busy || self.ids.is_empty())
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        crate::menus::mark_press("delivery-preview");
-                        view.request_delivery(false, cx)
-                    })),
-            ));
+            actions = actions
+                .child(
+                    Button::new("delivery-copy-selected")
+                        .debug_selector(|| "delivery-copy-selected".into())
+                        .primary()
+                        .label(format!("Copy selected ({})", self.ids.len()))
+                        .disabled(self.busy || self.ids.is_empty())
+                        .on_click(cx.listener(|view, _, _, cx| view.copy_drafts(cx))),
+                )
+                .child(crate::menus::pulse(
+                    "delivery-preview",
+                    Button::new("delivery-preview")
+                        .debug_selector(|| "delivery-preview".into())
+                        .label(
+                            if self.drafts.iter().any(|n| {
+                                self.ids.contains(&n.id)
+                                    && n.session_id
+                                        .as_deref()
+                                        .is_some_and(|id| id.starts_with("pi:"))
+                            }) {
+                                "Preview before sending"
+                            } else {
+                                "Preview"
+                            },
+                        )
+                        .disabled(self.busy || self.ids.is_empty())
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            crate::menus::mark_press("delivery-preview");
+                            view.request_delivery(false, cx)
+                        })),
+                ));
             "Batch"
         };
         div()

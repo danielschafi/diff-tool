@@ -1,9 +1,10 @@
 //! Desktop-only installation. The review service never accepts setup requests.
-use gpui::{Context, Entity, Render, Window, div, prelude::*};
+use gpui::{Context, Entity, Focusable as _, Render, Window, div, prelude::*, px};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::Button,
     input::{Input, InputState},
+    radio::{Radio, RadioGroup},
 };
 use std::{
     path::{Path, PathBuf},
@@ -15,6 +16,105 @@ pub struct Setup {
     installer: Option<Installer>,
     running: bool,
     status: String,
+    distros: WslDistros,
+    selected_distro: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WslDistros {
+    Idle,
+    Loading,
+    Ready(Vec<String>),
+    Empty,
+    Failed(String),
+}
+
+fn wsl_list_command() -> Command {
+    let mut command = Command::new("wsl.exe");
+    command.args(["--list", "--quiet"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+fn decode_wsl_output(bytes: &[u8]) -> String {
+    let decode_utf16 = |bytes: &[u8], big_endian: bool| {
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|chunk| {
+                if chunk.len() == 2 {
+                    if big_endian {
+                        u16::from_be_bytes([chunk[0], chunk[1]])
+                    } else {
+                        u16::from_le_bytes([chunk[0], chunk[1]])
+                    }
+                } else {
+                    0xFFFD
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        decode_utf16(rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        decode_utf16(rest, true)
+    } else if bytes.contains(&0) {
+        decode_utf16(bytes, false)
+    } else {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn parse_wsl_distros(bytes: &[u8]) -> Vec<String> {
+    decode_wsl_output(bytes)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+const NO_WSL_DISTROS: &str = "Windows Subsystem for Linux has no installed distributions.";
+
+fn reports_no_wsl_distros(bytes: &[u8]) -> bool {
+    decode_wsl_output(bytes)
+        .lines()
+        .map(str::trim)
+        .any(|line| line.eq_ignore_ascii_case(NO_WSL_DISTROS))
+}
+
+fn parse_wsl_result(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<Vec<String>, String> {
+    if success {
+        if reports_no_wsl_distros(stdout) || reports_no_wsl_distros(stderr) {
+            return Ok(Vec::new());
+        }
+        return Ok(parse_wsl_distros(stdout));
+    }
+    let detail = |bytes: &[u8]| {
+        decode_wsl_output(bytes)
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    };
+    let detail = detail(stderr).or_else(|| detail(stdout));
+    Err(match detail {
+        Some(detail) => detail.chars().take(240).collect(),
+        None => "wsl.exe --list --quiet failed".into(),
+    })
+}
+
+fn list_wsl_distros() -> Result<Vec<String>, String> {
+    let output = wsl_list_command()
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("Could not run wsl.exe: {error}"))?;
+    parse_wsl_result(output.status.success(), &output.stdout, &output.stderr)
 }
 
 fn install_command(node: PathBuf, cli: PathBuf, wsl: bool, name: &str) -> Command {
@@ -97,12 +197,7 @@ fn install(installer: Installer, wsl: bool, name: &str) -> String {
     match command.stdin(Stdio::null()).output() {
         Ok(out) if out.status.success() => {
             if wsl {
-                let distro = if name.is_empty() {
-                    String::new()
-                } else {
-                    format!(" \"{name}\"")
-                };
-                format!("Installed. From Windows, run diff-tool wsl /path/to/repo{distro}.")
+                format!("Installed. From Windows, run diff-tool wsl /path/to/repo \"{name}\".")
             } else {
                 format!(
                     "Installed. Run diff-tool watch {name} locally, then ~/.local/bin/diff-tool on the host."
@@ -125,14 +220,19 @@ fn install(installer: Installer, wsl: bool, name: &str) -> String {
 }
 
 impl Setup {
+    /// Focus the install target field.
+    pub fn focus_target(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.target.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// Whether the install target field has keyboard focus.
+    #[cfg(test)]
+    pub fn target_is_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.target.read(cx).focus_handle(cx).is_focused(window)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let target = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if cfg!(windows) {
-                "SSH alias or WSL distro"
-            } else {
-                "SSH alias or user@host"
-            })
-        });
+        let target = cx.new(|cx| InputState::new(window, cx).placeholder("SSH alias or user@host"));
         let installer = Installer::discover();
         let status = if installer.is_some() {
             String::new()
@@ -144,6 +244,43 @@ impl Setup {
             installer,
             running: false,
             status,
+            distros: WslDistros::Idle,
+            selected_distro: None,
+        }
+    }
+
+    fn load_distros(&mut self, cx: &mut Context<Self>) {
+        if self.running || matches!(self.distros, WslDistros::Loading) {
+            return;
+        }
+        self.selected_distro = None;
+        self.distros = WslDistros::Loading;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { list_wsl_distros() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.distros = match result {
+                    Ok(names) if names.is_empty() => WslDistros::Empty,
+                    Ok(names) => WslDistros::Ready(names),
+                    Err(error) => WslDistros::Failed(error),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn select_distro(&mut self, index: usize, cx: &mut Context<Self>) {
+        let name = match &self.distros {
+            WslDistros::Ready(names) => names.get(index).cloned(),
+            _ => None,
+        };
+        if let Some(name) = name {
+            self.selected_distro = Some(name);
+            cx.notify();
         }
     }
 
@@ -154,20 +291,22 @@ impl Setup {
         let Some(installer) = self.installer.clone() else {
             return;
         };
-        let name = self.target.read(cx).value().trim().to_string();
+        let name = if wsl {
+            let Some(name) = self.selected_distro.clone() else {
+                self.status = "Select a WSL distro.".into();
+                cx.notify();
+                return;
+            };
+            name
+        } else {
+            self.target.read(cx).value().trim().to_string()
+        };
         if !wsl && name.is_empty() {
             self.status = "Enter an SSH host alias.".into();
             cx.notify();
             return;
         }
-        self.status = format!(
-            "Installing on {}…",
-            if name.is_empty() {
-                "default WSL distro"
-            } else {
-                &name
-            }
-        );
+        self.status = format!("Installing on {name}…");
         self.running = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -185,8 +324,97 @@ impl Setup {
     }
 }
 
+impl Setup {
+    fn render_wsl(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut section = div().flex().flex_col().gap_1().child("Install in WSL");
+        match &self.distros {
+            WslDistros::Idle | WslDistros::Loading => {
+                section = section.child("Loading WSL distros…");
+            }
+            WslDistros::Ready(names) => {
+                let selected_index = self
+                    .selected_distro
+                    .as_ref()
+                    .and_then(|selected| names.iter().position(|name| name == selected));
+                let radios = names.iter().enumerate().map(|(index, name)| {
+                    Radio::new(format!("wsl-distro-{index}")).label(name.clone())
+                });
+                section = section
+                    .child(
+                        div()
+                            .id("wsl-distros-scroll")
+                            .max_h(px(160.))
+                            .overflow_y_scroll()
+                            .child(
+                                RadioGroup::vertical("wsl-distros")
+                                    .selected_index(selected_index)
+                                    .children(radios)
+                                    .on_change(cx.listener(|this, index, _, cx| {
+                                        this.select_distro(*index, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new("install-wsl")
+                                    .small()
+                                    .label("Install in WSL")
+                                    .disabled(
+                                        self.running
+                                            || self.installer.is_none()
+                                            || self.selected_distro.is_none(),
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| s.start(true, cx))),
+                            )
+                            .child(
+                                Button::new("refresh-wsl-distros")
+                                    .small()
+                                    .label("Refresh")
+                                    .disabled(self.running)
+                                    .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
+                            ),
+                    );
+            }
+            WslDistros::Empty => {
+                section = section
+                    .child("No WSL distros found. Install a distro, then retry.")
+                    .child(
+                        Button::new("retry-wsl-distros")
+                            .small()
+                            .label("Retry")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
+                    );
+            }
+            WslDistros::Failed(error) => {
+                section = section
+                    .child(format!("Could not list WSL distros: {error}"))
+                    .child(
+                        Button::new("retry-wsl-distros")
+                            .small()
+                            .label("Retry")
+                            .disabled(self.running)
+                            .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
+                    );
+            }
+        }
+        section
+    }
+}
+
 impl Render for Setup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cfg!(windows) && matches!(self.distros, WslDistros::Idle) {
+            self.load_distros(cx);
+        }
+        let wsl = if cfg!(windows) {
+            Some(self.render_wsl(cx).into_any_element())
+        } else {
+            None
+        };
         div()
             .flex()
             .flex_col()
@@ -195,29 +423,13 @@ impl Render for Setup {
             .child("Install or update server")
             .child(Input::new(&self.target).aria_label("Installation target"))
             .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        Button::new("install-ssh")
-                            .small()
-                            .label("Install via SSH")
-                            .disabled(self.running || self.installer.is_none())
-                            .on_click(cx.listener(|s, _, _, cx| s.start(false, cx))),
-                    )
-                    .when(cfg!(windows), |bar| {
-                        bar.child(
-                            Button::new("install-wsl")
-                                .small()
-                                .label("Install in WSL")
-                                .disabled(self.running || self.installer.is_none())
-                                .on_click(cx.listener(|s, _, _, cx| s.start(true, cx))),
-                        )
-                    }),
+                Button::new("install-ssh")
+                    .small()
+                    .label("Install via SSH")
+                    .disabled(self.running || self.installer.is_none())
+                    .on_click(cx.listener(|s, _, _, cx| s.start(false, cx))),
             )
-            .when(cfg!(windows), |el| {
-                el.child("Leave blank for the default WSL distro.")
-            })
+            .children(wsl)
             .when(!self.status.is_empty(), |el| el.child(self.status.clone()))
     }
 }
@@ -248,6 +460,61 @@ mod tests {
         std::fs::write(&node, "fixture").unwrap();
         assert_eq!(find_node([PathBuf::from("."), node_dir]), Some(node));
         std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    fn utf16le(text: &str) -> Vec<u8> {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn wsl_list_command_lists_all_installed_distros_quietly() {
+        let command = wsl_list_command();
+        assert_eq!(command.get_program(), "wsl.exe");
+        assert!(command.get_args().eq(["--list", "--quiet"]));
+    }
+
+    #[test]
+    fn wsl_distro_output_decodes_utf16_and_utf8_with_bom() {
+        assert_eq!(
+            parse_wsl_distros(&utf16le("Ubuntu\r\nDebian\r\n")),
+            ["Ubuntu", "Debian"]
+        );
+        assert_eq!(
+            parse_wsl_distros(&[
+                0xEF, 0xBB, 0xBF, b'U', b'b', b'u', b'n', b't', b'u', b'\r', b'\n'
+            ]),
+            ["Ubuntu"]
+        );
+        assert_eq!(
+            parse_wsl_distros(&utf16le("Ubuntu 24.04\r\n\r\n")),
+            ["Ubuntu 24.04"]
+        );
+    }
+
+    #[test]
+    fn wsl_no_distributions_message_is_an_empty_success() {
+        let message = utf16le("Windows Subsystem for Linux has no installed distributions.\r\n");
+        assert_eq!(parse_wsl_result(true, &message, b""), Ok(vec![]));
+        assert_eq!(parse_wsl_result(true, b"", &message), Ok(vec![]));
+    }
+
+    #[test]
+    fn wsl_distro_result_handles_empty_success_and_failure_details() {
+        assert_eq!(parse_wsl_result(true, &utf16le("\r\n"), b""), Ok(vec![]));
+        assert_eq!(
+            parse_wsl_result(false, b"", &utf16le("WSL is not installed\r\n")),
+            Err("WSL is not installed".into())
+        );
+        assert_eq!(
+            parse_wsl_result(false, b"details", b""),
+            Err("details".into())
+        );
+        assert_eq!(
+            parse_wsl_result(false, b"", b""),
+            Err("wsl.exe --list --quiet failed".into())
+        );
     }
 
     #[test]

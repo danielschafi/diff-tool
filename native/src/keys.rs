@@ -24,6 +24,10 @@ actions!(
         OpenComposer,
         NextSymbol,
         PreviousSymbol,
+        TogglePalette,
+        DismissPalette,
+        CloseWindow,
+        Quit,
     ]
 );
 
@@ -36,13 +40,31 @@ pub const SEARCH_KEYSTROKE: &str = "cmd-f";
 #[cfg(not(target_os = "macos"))]
 pub const SEARCH_KEYSTROKE: &str = "ctrl-f";
 
+/// The platform command-palette keystroke.
+#[cfg(target_os = "macos")]
+pub const PALETTE_KEYSTROKE: &str = "cmd-shift-p";
+#[cfg(not(target_os = "macos"))]
+pub const PALETTE_KEYSTROKE: &str = "ctrl-shift-p";
+
+/// Key context of GPUI Component's command palette.
+const COMMAND_CONTEXT: &str = "Command";
+
 /// Register the diff view bindings.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(SEARCH_KEYSTROKE, FocusFileSearch, None),
+        KeyBinding::new(PALETTE_KEYSTROKE, TogglePalette, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("ctrl-shift-p", TogglePalette, None),
         // Escape returns focus to the diff or clears the selection. An input
         // handles its own escape first; this runs only if it propagates.
         KeyBinding::new("escape", ReturnToDiff, None),
+        // An open palette dismisses on one Escape even while its query is set.
+        KeyBinding::new("escape", DismissPalette, Some(COMMAND_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-q", Quit, None),
     ]);
     cx.bind_keys([
         KeyBinding::new("down", MoveSelectionDown, Some(DIFF_CONTEXT)),

@@ -16,7 +16,8 @@ pub fn line_height() -> gpui::Pixels {
 }
 const FONT_SIZE: f32 = 13.;
 const GUTTER_WIDTH: f32 = 40.;
-const ACTION_WIDTH: f32 = 20.;
+const ACTION_WIDTH: f32 = 28.;
+const COMMENT_GROUP: &str = "comment-line";
 const SIGN_WIDTH: f32 = 12.;
 const TINT_ALPHA: f32 = 0.12;
 
@@ -269,13 +270,7 @@ fn action_slot(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let slot = div()
-        .flex_none()
-        .w(px(ACTION_WIDTH))
-        .h(px(18.))
-        .flex()
-        .items_center()
-        .justify_center();
+    let slot = div().flex_none().w(px(ACTION_WIDTH)).h(px(LINE_HEIGHT));
     let Some((position, comment)) = position.zip(comment) else {
         return slot.into_any_element();
     };
@@ -284,15 +279,18 @@ fn action_slot(
         div()
             .id(selector.clone())
             .debug_selector(move || selector)
-            .w(px(18.))
-            .h(px(18.))
+            .size_full()
             .flex()
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .hover(|s| s.bg(theme.muted).text_color(theme.foreground))
+            .text_size(px(18.))
+            .font_weight(gpui::FontWeight::BOLD)
+            .text_color(gpui::transparent_black())
+            .group_hover(COMMENT_GROUP, |s| {
+                s.bg(theme.primary).text_color(theme.primary_foreground)
+            })
+            .hover(|s| s.bg(theme.primary_hover))
             .cursor_pointer()
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
@@ -310,7 +308,7 @@ pub fn max_scroll_x(longest: usize, split: bool, width: f32) -> f32 {
     } else {
         (width, 2. * GUTTER_WIDTH)
     };
-    let available = pane - gutters - ACTION_WIDTH - SIGN_WIDTH - 40.;
+    let available = pane - gutters - ACTION_WIDTH - SIGN_WIDTH - 32.;
     (longest as f32 * FONT_SIZE * 0.62 - available).max(0.)
 }
 
@@ -439,7 +437,13 @@ fn unified_line_row(
     } else {
         el.items_center()
     };
-    el = el.gap_1().w_full().min_w_0().px_3();
+    el = el
+        .group(COMMENT_GROUP)
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .pl_1()
+        .pr_3();
     el = if view.wrap {
         el.min_h(px(LINE_HEIGHT))
     } else {
@@ -450,14 +454,14 @@ fn unified_line_row(
         .text_size(px(FONT_SIZE))
         .font_family(theme.mono_font_family.clone());
     let position = unified_position(diff, file, hunk, left, right);
-    el = el.child(gutter(left_line.and_then(|line| line.old_line), cx));
-    el = el.child(gutter(right_line.and_then(|line| line.new_line), cx));
     el = el.child(action_slot(
         position,
         view.comment,
         format!("diff-add-{}", view.row_ix),
         cx,
     ));
+    el = el.child(gutter(left_line.and_then(|line| line.old_line), cx));
+    el = el.child(gutter(right_line.and_then(|line| line.new_line), cx));
     let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
     let sign = sign.text_color(marker_color);
     el = el.child(sign.child(marker.to_string()));
@@ -621,7 +625,13 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
     } else {
         el.items_center()
     };
-    el = el.flex_1().min_w_0().gap_1().px_3();
+    el = el
+        .group(COMMENT_GROUP)
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .pl_1()
+        .pr_3();
     el = if wrap {
         el.min_h(px(LINE_HEIGHT))
     } else {
@@ -642,8 +652,8 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
             position.zip(symbol),
             cx,
         );
-        el = el.child(gutter(number, cx));
         el = el.child(action_slot(position, comment, add_selector, cx));
+        el = el.child(gutter(number, cx));
         el = el.child(sign.child(marker.to_string()));
         el = el.child(code);
     }

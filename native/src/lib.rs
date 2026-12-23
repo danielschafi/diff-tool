@@ -1,5 +1,6 @@
 pub mod api;
 pub mod highlight;
+pub mod hunk_context;
 pub mod notes_ui;
 pub mod paint;
 pub mod review;

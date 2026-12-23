@@ -81,6 +81,24 @@ pub(super) fn toolbar_button(
         )
 }
 
+pub(super) fn palette_button(cx: &App) -> Button {
+    Button::new("command-palette")
+        .ghost()
+        .small()
+        .h(px(28.))
+        .debug_selector(|| "command-palette".into())
+        .accessibility_label("Open command palette")
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_sm()
+                .child(glyph("icons/command.svg").text_color(cx.theme().muted_foreground))
+                .child("Commands"),
+        )
+}
+
 pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
     let review = entity.read(cx);
     let mut content = panel("view-picker-content").child(heading("Diff layout", cx));
@@ -99,7 +117,6 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
         ("view-continuous", "Continuous", !review.single_file),
         ("view-single", "Single file", review.single_file),
         ("theme-toggle", "Dark mode", cx.theme().mode.is_dark()),
-        ("server-setup", "Server setup", review.setup_open),
         ("disconnect", "Change review link", false),
     ] {
         if id == "view-continuous" || id == "theme-toggle" {
@@ -146,7 +163,6 @@ pub(super) fn view(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
                             window,
                             cx,
                         ),
-                        "server-setup" => view.setup_open = !active,
                         "disconnect" => view.disconnect(window, cx),
                         _ => {}
                     }
@@ -211,11 +227,27 @@ pub(super) fn sessions(
     cx: &App,
 ) -> Option<gpui::AnyElement> {
     let sessions = review.connection.as_ref()?.sessions(&loaded.bootstrap);
-    let mut content = panel("delivery-picker-content").child(heading("Send feedback to", cx));
+    let drafts = review
+        .notes
+        .iter()
+        .filter(|note| note.status == NoteStatus::Draft)
+        .count();
+    let copy_entity = entity.clone();
+    let mut content = panel("delivery-picker-content")
+        .child(
+            choice(
+                "copy-drafts-menu".into(),
+                format!("Copy all drafts ({drafts})"),
+                false,
+            )
+            .disabled(drafts == 0 || review.switching || review.copy_drafts_task.is_some())
+            .on_click(move |_, _, cx| copy_entity.update(cx, |view, cx| view.copy_drafts(cx))),
+        )
+        .child(heading("Destination for new drafts", cx));
     let mut destinations = vec![(
         SelectedSession::Manual,
-        "Copy prompt manually".to_owned(),
-        "Copy the prompt instead of sending it".to_owned(),
+        "Clipboard".to_owned(),
+        "Save new drafts for manual copy".to_owned(),
     )];
     for session in &sessions {
         destinations.push((

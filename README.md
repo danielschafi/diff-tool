@@ -32,9 +32,32 @@ Use `diff-tool all` for all worktree changes, `branch` for the branch, or `main`
 
 The launcher finds the bundled native binary automatically. Set `DIFF_TOOL_NATIVE_BIN` to an absolute path only if you want to override which binary opens.
 
+## Review controls
+
+Select **More context** in a hunk header to show up to 20 unchanged lines on each side. Select **Less context** to collapse it. Use **View → Show 20 context lines** to expand the whole review instead.
+
+Select **Commands** or press **Ctrl+Shift+P** to search commands. On Mac, **⌘⇧P** also works. Use the arrow keys to select a command. Press **Enter** to run it or **Esc** to dismiss the menu.
+
+On Mac, **⌘W** closes the window and **⌘Q** quits Diff Tool.
+
+**Copy all** copies all saved drafts in the current review as one prompt. For a subset, open **Batch**, select drafts, and choose **Copy selected**. Copying leaves the drafts unchanged and sends nothing.
+
+## Review in WSL from Windows
+
+1. Install Git, `tar`, Linux Node.js 24+, and npm in the distribution.
+2. Open the command menu in Diff Tool and search for `WSL`.
+3. Choose the distribution and start setup. Windows starts the distribution if it is stopped.
+4. Open the review from PowerShell with the Linux repository path and distribution name:
+
+```powershell
+diff-tool wsl /home/me/projects/my-app Ubuntu
+```
+
 ## Review over SSH
 
 Use a trusted Linux or macOS host with Git, `tar`, and SSH key login. Check `ssh dev` first. Replace `dev` with your SSH alias or `user@host`.
+
+To install the server from the app, search for `SSH` in the command menu. The host needs Node.js 24+ and npm for setup from the app.
 
 **From your desktop**, give Diff Tool the remote repository path:
 
@@ -66,7 +89,9 @@ Install Git and Node.js 24+ with npm. See [native/README.md](native/README.md) f
 npm run install:local
 ```
 
-The installer asks before downloading Rust through rustup if Cargo is missing. Noninteractive sessions print manual steps instead. The build links `diff-tool` onto your PATH.
+The installer asks before downloading Rust through rustup if Cargo is missing. Noninteractive sessions print manual steps instead. The build links `diff-tool` into npm’s global bin directory.
+
+If `diff-tool all` still opens an older version on macOS or Linux, run `type -a diff-tool`. The shell uses the first match. A GitHub release in `~/.local/bin` can come before npm’s link. To use the source build without removing the release, run `"$(npm prefix -g)/bin/diff-tool" all` from the repository you want to review.
 
 ## Antigravity
 
@@ -98,7 +123,7 @@ Run `/reload` once in an open Pi session.
 
 1. Ask Pi to make a change in a Git repository.
 2. Type `/diff-tool`. Pi prints a private link and opens the native app.
-3. Select **+** beside a line. Ask a question or request a change. Send it now or add it to a batch.
+3. Hover over a line. Select **+** to the left of the line numbers. Ask a question or request a change. Send it now or add it to a batch.
 4. Pi receives the feedback in the same conversation and replies under that line.
 
 Use `/diff-tool all` for all worktree changes, `branch` for the branch, or `/diff-tool main` to compare with `main`.

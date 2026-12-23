@@ -6,6 +6,7 @@ mod delivery;
 mod hover;
 mod keys;
 mod menus;
+mod palette;
 mod probe;
 #[cfg(all(test, target_os = "macos"))]
 mod screenshots;
@@ -16,6 +17,7 @@ use composer::{Composer, ComposerEvent, Mode as ComposerMode};
 use diff_tool_native::{
     api::{Connection, SelectedSession},
     highlight::{self, Highlights},
+    hunk_context::{self, HunkKey},
     notes_ui::{self, NoteCardProps, NoteLayout},
     paint,
     review::draft::{DraftError, DraftModel, SaveOutcome, SaveState},
@@ -48,6 +50,7 @@ use gpui_kit::component::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     future::{Future, poll_fn},
     path::{Path, PathBuf},
     pin::Pin,
@@ -106,6 +109,14 @@ enum ScrollAfterIndex {
         side: Option<rows::AnchorSide>,
         origin: Option<rows::AnchorSide>,
     },
+    /// Keep the top row on the same source line after selective context
+    /// changes shifted line indexes inside one or more hunks.
+    Remap {
+        anchor: ListOffset,
+        old_diff: Arc<DiffResponse>,
+        old_row: Option<Row>,
+        origin: Option<rows::AnchorSide>,
+    },
     Top,
     FileTop(usize),
     Hunk(usize, usize),
@@ -115,7 +126,17 @@ enum ScrollAfterIndex {
 
 struct Loaded {
     bootstrap: BootstrapResponse,
+    /// Diff currently painted: the global-context base diff with any
+    /// selectively expanded hunks spliced in.
     diff: Arc<DiffResponse>,
+    /// Canonical diff returned for the active global context.
+    base_diff: Arc<DiffResponse>,
+    /// Cached 20-context response for the same review snapshot, used by
+    /// selective hunk expansion and by restoring expansions after a global
+    /// context round trip.
+    context20: Option<Arc<DiffResponse>>,
+    /// Hunks displayed with 20 context lines instead of the global 3.
+    expanded_hunks: BTreeSet<HunkKey>,
     rows: Rc<Vec<Row>>,
     rows_split: bool,
     list: ListState,
@@ -243,6 +264,8 @@ struct Review {
     link: Entity<InputState>,
     setup: Entity<setup::Setup>,
     setup_open: bool,
+    palette: Entity<palette::Palette>,
+    palette_open: bool,
     hunk_target: Option<(usize, usize)>,
     phase: Phase,
     loaded: Option<Loaded>,
@@ -259,6 +282,10 @@ struct Review {
     layout_task: Option<Task<()>>,
     switching: bool,
     switch_error: Option<String>,
+    context_generation: u64,
+    hunk_context_task: Option<Task<()>>,
+    context_highlight_task: Option<Task<()>>,
+    hunk_context_pending: Option<(usize, usize)>,
     worktrees: Option<Vec<Worktree>>,
     worktrees_loading: bool,
     show_worktrees: bool,
@@ -294,6 +321,7 @@ struct Review {
     notes_error: Option<String>,
     delivery: Option<delivery::Tray>,
     notes_notice: Option<String>,
+    copy_drafts_task: Option<Task<()>>,
     note_action_busy: Option<String>,
     draft_model: DraftModel,
     composer: Option<ComposerSession>,
@@ -538,6 +566,8 @@ impl Review {
             link,
             setup: cx.new(|cx| setup::Setup::new(window, cx)),
             setup_open: false,
+            palette: cx.new(|cx| palette::Palette::new(window, cx)),
+            palette_open: false,
             hunk_target: None,
             phase: Phase::Link,
             loaded: None,
@@ -554,6 +584,10 @@ impl Review {
             layout_task: None,
             switching: false,
             switch_error: None,
+            context_generation: 0,
+            hunk_context_task: None,
+            context_highlight_task: None,
+            hunk_context_pending: None,
             worktrees: None,
             worktrees_loading: false,
             show_worktrees: false,
@@ -589,6 +623,7 @@ impl Review {
             notes_error: None,
             delivery: None,
             notes_notice: None,
+            copy_drafts_task: None,
             note_action_busy: None,
             draft_model: DraftModel::default(),
             composer: None,
@@ -701,9 +736,13 @@ impl Review {
                         view.selection = None;
                         view.keyboard_cursor = None;
                         view.pending_focus_diff = true;
+                        let diff = Arc::new(diff);
                         view.loaded = Some(Loaded {
                             bootstrap,
-                            diff: Arc::new(diff),
+                            base_diff: diff.clone(),
+                            diff,
+                            context20: None,
+                            expanded_hunks: BTreeSet::new(),
                             rows: Rc::new(indexed),
                             rows_split,
                             list: code_list(count),
@@ -795,6 +834,274 @@ impl Review {
         );
     }
 
+    /// Toggle selective 20-line context for one hunk only. Other hunks keep
+    /// their current lines, and review identity, markers and drafts stay put.
+    fn toggle_hunk_context(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        if self.switching || self.hunk_context_pending.is_some() {
+            return;
+        }
+        if self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.expanded_context)
+        {
+            return;
+        }
+        if self.composer_is_busy(cx) || self.note_action_busy.is_some() {
+            self.switch_error = Some("Wait for the note operation before changing context.".into());
+            cx.notify();
+            return;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let base_diff = loaded.base_diff.clone();
+        let Some(file_entry) = base_diff.files.get(file) else {
+            return;
+        };
+        let Some(hunk_entry) = file_entry.hunks.get(hunk) else {
+            return;
+        };
+        let key = hunk_context::hunk_key(file_entry, hunk_entry);
+        if loaded.expanded_hunks.contains(&key) {
+            if let Some(loaded) = &mut self.loaded {
+                loaded.expanded_hunks.remove(&key);
+            }
+            self.switch_error = None;
+            self.rebuild_hunk_context(cx);
+            return;
+        }
+        let cached_alt = loaded
+            .context20
+            .clone()
+            .filter(|alt| context_alt_matches_base(alt, &base_diff));
+        if cached_alt.is_some() {
+            if let Some(loaded) = &mut self.loaded {
+                loaded.expanded_hunks.insert(key);
+            }
+            self.switch_error = None;
+            self.rebuild_hunk_context(cx);
+            return;
+        }
+        let Some(mut connection) = self.connection.clone() else {
+            return;
+        };
+        connection.expanded_context = true;
+        let source = base_diff.source;
+        let target = matches!(source, DiffSource::Commit | DiffSource::Branch)
+            .then(|| base_diff.target.clone());
+        let base = match source {
+            DiffSource::Branch => Some(base_diff.base.clone()),
+            DiffSource::Commit if loaded.worktree_base.is_some() => Some(base_diff.base.clone()),
+            _ => loaded.worktree_base.clone(),
+        };
+        let turn_id = loaded.comparison_turn.clone();
+        let review_id = base_diff.id.clone();
+        let revision = base_diff.revision.clone();
+        let context_generation = self.context_generation;
+        self.switch_error = None;
+        self.hunk_context_pending = Some((file, hunk));
+        cx.notify();
+        self.hunk_context_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    connection.load_diff(
+                        source,
+                        target.as_deref(),
+                        base.as_deref(),
+                        turn_id.as_deref(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.context_generation != context_generation
+                    || view.hunk_context_pending != Some((file, hunk))
+                {
+                    return;
+                }
+                view.hunk_context_pending = None;
+                view.hunk_context_task = None;
+                match result {
+                    Ok(alt) => {
+                        let matches = view.loaded.as_ref().is_some_and(|loaded| {
+                            loaded.base_diff.id == review_id
+                                && loaded.base_diff.revision == revision
+                                && loaded.base_diff.source == source
+                        });
+                        if !matches
+                            || alt.id != review_id
+                            || alt.revision != revision
+                            || alt.source != source
+                        {
+                            view.switch_error =
+                                Some("Comparison changed. Context was not updated.".into());
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(loaded) = &mut view.loaded {
+                            let current_key = loaded.base_diff.files.get(file).and_then(|entry| {
+                                entry
+                                    .hunks
+                                    .get(hunk)
+                                    .map(|block| hunk_context::hunk_key(entry, block))
+                            });
+                            loaded.context20 = Some(Arc::new(alt));
+                            if let Some(current_key) = current_key {
+                                loaded.expanded_hunks.insert(current_key);
+                            }
+                        }
+                        view.rebuild_hunk_context(cx);
+                    }
+                    Err(message) => {
+                        view.switch_error = Some(message);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
+    }
+
+    /// Rebuild the painted diff from the canonical base diff, the cached
+    /// expanded-context response and the selected hunk keys.
+    fn rebuild_hunk_context(&mut self, cx: &mut Context<Self>) {
+        self.docs.clear();
+        self.layout_generation += 1;
+        self.layout_task = None;
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let global_expanded = self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.expanded_context);
+        let base = loaded.base_diff.clone();
+        let alt = loaded
+            .context20
+            .clone()
+            .filter(|alt| context_alt_matches_base(alt, &base));
+        let displayed = if global_expanded {
+            (*base).clone()
+        } else if !loaded.expanded_hunks.is_empty()
+            && let Some(alt) = &alt
+        {
+            hunk_context::apply_expanded_hunks(
+                &base,
+                alt,
+                &loaded.expanded_hunks,
+                hunk_context::EXPANDED_CONTEXT,
+            )
+        } else {
+            (*base).clone()
+        };
+        if displayed == *loaded.diff {
+            cx.notify();
+            return;
+        }
+        let old_diff = loaded.diff.clone();
+        let old_anchor_side = loaded.anchor_side;
+        let old_top = loaded.list.logical_scroll_top();
+        let old_row = loaded.rows.get(old_top.item_ix).copied();
+        let old_side = pair_anchor_side(old_row.as_ref(), old_anchor_side);
+        let old_origin = old_row.and_then(|row| anchor_side_of(&row)).or(old_side);
+        let split = self.split;
+        let only_file = self.single_file.then_some(loaded.selected_file);
+        let new_rows = rows::index_view(&displayed, split, only_file);
+        let target_ix = old_row.and_then(|old| {
+            remap_context_scroll_row(&old_diff, old, old_origin, &displayed, &new_rows)
+        });
+        let has_detached_composer = self.has_detached_new_composer();
+        let layout = notes_ui::place_notes(&self.notes, &displayed.files, &new_rows);
+        let has_detached = !layout.detached.is_empty() || has_detached_composer;
+        let count = new_rows.len() + usize::from(has_detached);
+        let displayed = Arc::new(displayed);
+        let pending_highlights = {
+            let mut highlights = Highlights::default();
+            highlights.dark = self.last_dark;
+            highlights.longest_line = loaded.highlights.longest_line;
+            highlights
+        };
+        if let Some(loaded) = &mut self.loaded {
+            loaded.diff = displayed.clone();
+            loaded.highlights = Rc::new(pending_highlights);
+            loaded.anchor_side = None;
+            loaded.rows = Rc::new(new_rows);
+            loaded.rows_split = split;
+            loaded
+                .list
+                .reset_with_uniform_height(count, paint::line_height());
+            if let Some(ix) = target_ix
+                && !loaded.rows.is_empty()
+            {
+                loaded.list.scroll_to(ListOffset {
+                    item_ix: ix,
+                    offset_in_item: old_top.offset_in_item,
+                });
+                if let Some(pair) = loaded.rows.get(ix)
+                    && pair.replacement_pair()
+                    && let Some(origin) = old_origin
+                {
+                    loaded.anchor_side = Some((*pair, origin));
+                }
+            }
+        }
+        self.spawn_highlight_refresh(displayed.clone(), cx);
+        self.selection = remap_selection(self.selection, &old_diff, &displayed);
+        self.keyboard_cursor = remap_position(self.keyboard_cursor, &old_diff, &displayed);
+        self.resync_composer_target(&displayed);
+        cx.notify();
+    }
+
+    fn spawn_highlight_refresh(&mut self, diff: Arc<DiffResponse>, cx: &mut Context<Self>) {
+        let dark = self.last_dark;
+        self.context_highlight_task = Some(cx.spawn(async move |this, cx| {
+            let source = diff.clone();
+            let colors = cx
+                .background_executor()
+                .spawn(async move { highlight::compute(&source, dark) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(loaded) = &mut view.loaded
+                    && Arc::ptr_eq(&loaded.diff, &diff)
+                {
+                    loaded.highlights = Rc::new(colors);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn resync_composer_target(&mut self, diff: &DiffResponse) {
+        let Some(session) = &mut self.composer else {
+            return;
+        };
+        if let Some(editing) = &session.editing {
+            if let Some(note) = self.notes.iter().find(|n| n.id == editing.id) {
+                session.target = if let Some(marker) = resolve_marker(&note.anchor, &diff.files) {
+                    ComposerAnchorTarget::Position(Position {
+                        file: marker.file,
+                        hunk: marker.hunk,
+                        line: marker.end_row,
+                        side: marker.side,
+                    })
+                } else {
+                    ComposerAnchorTarget::DetachedNote(editing.id.clone())
+                };
+            }
+        } else if let Some(content) = self.draft_model.content() {
+            session.target = if let Some(marker) = resolve_marker(&content.anchor, &diff.files) {
+                ComposerAnchorTarget::Position(Position {
+                    file: marker.file,
+                    hunk: marker.hunk,
+                    line: marker.end_row,
+                    side: marker.side,
+                })
+            } else {
+                ComposerAnchorTarget::DetachedNote(String::new())
+            };
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn load_comparison(
         &mut self,
@@ -812,6 +1119,9 @@ impl Review {
         if self.switching {
             return;
         }
+        self.context_generation += 1;
+        self.hunk_context_task = None;
+        self.hunk_context_pending = None;
         connection.expanded_context ^= toggle_context;
         let expanded = connection.expanded_context;
         let comparison_turn = turn_id.clone();
@@ -973,7 +1283,15 @@ impl Review {
             loaded.selected_file = selected_file;
             loaded.rows = Rc::new(indexed);
             loaded.rows_split = rows_split;
-            loaded.diff = Arc::new(diff);
+            let global_expanded = self
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.expanded_context);
+            let diff = Arc::new(diff);
+            loaded.context20 = global_expanded.then(|| diff.clone());
+            loaded.expanded_hunks.clear();
+            loaded.base_diff = diff.clone();
+            loaded.diff = diff;
             loaded.highlights = Rc::new(highlights);
             loaded.anchor_side = None;
             let review_id = loaded.diff.id.clone();
@@ -1414,6 +1732,33 @@ impl Review {
                             }
                         }
                     }
+                    ScrollAfterIndex::Remap {
+                        anchor,
+                        old_diff,
+                        old_row,
+                        origin,
+                    } => {
+                        if let Some(old) = old_row
+                            && let Some(ix) = remap_context_scroll_row(
+                                &old_diff,
+                                old,
+                                origin,
+                                &loaded.diff,
+                                &new_rows,
+                            )
+                        {
+                            loaded.list.scroll_to(ListOffset {
+                                item_ix: ix,
+                                offset_in_item: anchor.offset_in_item,
+                            });
+                            if let Some(pair) = new_rows.get(ix)
+                                && pair.replacement_pair()
+                                && let Some(origin) = origin
+                            {
+                                loaded.anchor_side = Some((*pair, origin));
+                            }
+                        }
+                    }
                     ScrollAfterIndex::Top => {
                         if !new_rows.is_empty() {
                             loaded.list.scroll_to(ListOffset {
@@ -1592,6 +1937,162 @@ impl Review {
         true
     }
 
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_open = true;
+        self.palette
+            .update(cx, |palette, cx| palette.reset(window, cx));
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        self.palette_open = false;
+        if self.bench.is_none() {
+            if self.phase == Phase::Loaded && self.loaded.is_some() {
+                self.diff_focus.focus(window, cx);
+            } else {
+                self.link.focus_handle(cx).focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.close_palette(window, cx);
+        } else {
+            self.open_palette(window, cx);
+        }
+    }
+
+    fn on_toggle_palette(
+        &mut self,
+        _: &keys::TogglePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_palette(window, cx);
+    }
+
+    fn on_dismiss_palette(
+        &mut self,
+        _: &keys::DismissPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+    }
+
+    fn on_close_window(
+        &mut self,
+        _: &keys::CloseWindow,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.remove_window();
+    }
+
+    fn on_quit(&mut self, _: &keys::Quit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
+    }
+
+    fn palette_snapshot(&self, cx: &App) -> palette::Snapshot {
+        palette::Snapshot {
+            has_review: self.phase == Phase::Loaded && self.loaded.is_some(),
+            split: self.split,
+            single_file: self.single_file,
+            wrap: self.store.wrap,
+            expanded_context: self
+                .connection
+                .as_ref()
+                .is_some_and(|connection| connection.expanded_context),
+            dark: cx.theme().mode.is_dark(),
+            can_copy: self.selection_text().is_some(),
+            composer_open: self.composer.is_some(),
+            setup_open: self.setup_open,
+        }
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: palette::CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_palette(window, cx);
+        match command {
+            palette::CommandId::ServerSetup => {
+                self.setup_open = true;
+                self.setup
+                    .update(cx, |setup, cx| setup.focus_target(window, cx));
+            }
+            palette::CommandId::FocusFileSearch => {
+                self.on_focus_file_search(&keys::FocusFileSearch, window, cx);
+            }
+            palette::CommandId::OpenComposer => {
+                self.on_open_composer(&keys::OpenComposer, window, cx);
+            }
+            palette::CommandId::CopySelection => {
+                self.copy_selection(cx);
+            }
+            palette::CommandId::ChangeComparison => {
+                if self.loaded.is_some() {
+                    self.show_worktrees = false;
+                    self.picking_ref = None;
+                    self.compare_open = true;
+                }
+            }
+            palette::CommandId::NextFile => self.next_file(cx),
+            palette::CommandId::PreviousFile => self.previous_file(cx),
+            palette::CommandId::NextHunk => self.next_hunk(cx),
+            palette::CommandId::PreviousHunk => self.previous_hunk(cx),
+            palette::CommandId::NextSymbol => self.keyboard_symbol(false, cx),
+            palette::CommandId::PreviousSymbol => self.keyboard_symbol(true, cx),
+            palette::CommandId::ToggleLayout => self.toggle_layout(cx),
+            palette::CommandId::ToggleFileMode => self.toggle_file_mode(cx),
+            palette::CommandId::ToggleWrap => {
+                self.store.wrap = !self.store.wrap;
+                self.scroll_x = 0.;
+                if let Some(loaded) = &self.loaded {
+                    loaded.list.remeasure();
+                }
+                self.save_store(cx);
+            }
+            palette::CommandId::ToggleContext => self.toggle_context(cx),
+            palette::CommandId::ToggleTheme => {
+                let mode = if cx.theme().mode.is_dark() {
+                    gpui_kit::component::ThemeMode::Light
+                } else {
+                    gpui_kit::component::ThemeMode::Dark
+                };
+                menus::set_theme(mode, window, cx);
+            }
+            palette::CommandId::Disconnect => self.disconnect(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn render_palette(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let snapshot = self.palette_snapshot(cx);
+        let weak = cx.weak_entity();
+        let run_weak = weak.clone();
+        let run: palette::RunCallback = Rc::new(move |command, window, cx| {
+            if let Some(entity) = run_weak.upgrade() {
+                entity.update(cx, |view, cx| {
+                    view.run_palette_command(command, window, cx);
+                });
+            }
+        });
+        let close: palette::CloseCallback = Rc::new(move |window, cx| {
+            if let Some(entity) = weak.upgrade() {
+                entity.update(cx, |view, cx| view.close_palette(window, cx));
+            }
+        });
+        palette::render(&self.palette, snapshot, close, run, cx)
+    }
+
     fn on_copy_selection(
         &mut self,
         _: &keys::CopySelection,
@@ -1747,6 +2248,11 @@ impl Review {
     }
 
     fn reset_notes_and_draft(&mut self) {
+        self.copy_drafts_task = None;
+        self.context_generation += 1;
+        self.hunk_context_task = None;
+        self.context_highlight_task = None;
+        self.hunk_context_pending = None;
         self.notes_generation += 1;
         self.notes_task = None;
         self.notes.clear();
@@ -1812,8 +2318,7 @@ impl Review {
         session.entity.update(cx, |composer, cx| {
             composer.set_target_hint(Some(hint), cx);
             if !required
-                && composer.error()
-                    == Some("Choose an agent session or Copy prompt manually above to save.")
+                && composer.error() == Some("Choose an agent session or Clipboard before saving.")
             {
                 composer.set_error(None, cx);
             }
@@ -2036,7 +2541,7 @@ impl Review {
             let _ = self.poll_scheduler.complete(&request, ReadOutcome::Failure);
             return;
         };
-        let current_diff = loaded.diff.clone();
+        let current_diff = loaded.base_diff.clone();
         let base = loaded.worktree_base.clone();
         let dark = self.last_dark;
         let split = self.split;
@@ -2122,12 +2627,80 @@ impl Review {
         self.layout_task = None;
         self.docs.clear();
 
+        let global_expanded = self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.expanded_context);
+        let (mut expanded_hunks, context20) = match self.loaded.as_ref() {
+            Some(loaded)
+                if loaded.base_diff.id == diff.id && loaded.base_diff.revision == diff.revision =>
+            {
+                let mut keys = loaded.expanded_hunks.clone();
+                if global_expanded {
+                    (keys, Some(Arc::new(diff.clone())))
+                } else {
+                    let alt = loaded
+                        .context20
+                        .clone()
+                        .filter(|alt| context_alt_matches_base(alt, &diff));
+                    if alt.is_none() {
+                        keys.clear();
+                    }
+                    (keys, alt)
+                }
+            }
+            _ => {
+                self.context_generation += 1;
+                self.hunk_context_task = None;
+                self.hunk_context_pending = None;
+                if global_expanded {
+                    (BTreeSet::new(), Some(Arc::new(diff.clone())))
+                } else {
+                    (BTreeSet::new(), None)
+                }
+            }
+        };
+
+        let base_diff = Arc::new(diff);
+        let displayed = if !global_expanded && !expanded_hunks.is_empty() {
+            match &context20 {
+                Some(alt) => hunk_context::apply_expanded_hunks(
+                    &base_diff,
+                    alt,
+                    &expanded_hunks,
+                    hunk_context::EXPANDED_CONTEXT,
+                ),
+                None => {
+                    expanded_hunks.clear();
+                    (*base_diff).clone()
+                }
+            }
+        } else {
+            (*base_diff).clone()
+        };
+        let displayed_changed = displayed != *base_diff;
+        let displayed = Arc::new(displayed);
+        let highlights = (!displayed_changed).then_some(highlights);
+
         // Re-resolve active composer target without disturbing typed text or focus.
         if let Some(session) = &mut self.composer {
             if let Some(editing) = &session.editing {
                 if let Some(note) = self.notes.iter().find(|n| n.id == editing.id) {
-                    session.target = if let Some(marker) = resolve_marker(&note.anchor, &diff.files)
-                    {
+                    session.target =
+                        if let Some(marker) = resolve_marker(&note.anchor, &displayed.files) {
+                            ComposerAnchorTarget::Position(Position {
+                                file: marker.file,
+                                hunk: marker.hunk,
+                                line: marker.end_row,
+                                side: marker.side,
+                            })
+                        } else {
+                            ComposerAnchorTarget::DetachedNote(editing.id.clone())
+                        };
+                }
+            } else if let Some(content) = self.draft_model.content() {
+                session.target =
+                    if let Some(marker) = resolve_marker(&content.anchor, &displayed.files) {
                         ComposerAnchorTarget::Position(Position {
                             file: marker.file,
                             hunk: marker.hunk,
@@ -2135,21 +2708,8 @@ impl Review {
                             side: marker.side,
                         })
                     } else {
-                        ComposerAnchorTarget::DetachedNote(editing.id.clone())
+                        ComposerAnchorTarget::DetachedNote(String::new())
                     };
-                }
-            } else if let Some(content) = self.draft_model.content() {
-                session.target = if let Some(marker) = resolve_marker(&content.anchor, &diff.files)
-                {
-                    ComposerAnchorTarget::Position(Position {
-                        file: marker.file,
-                        hunk: marker.hunk,
-                        line: marker.end_row,
-                        side: marker.side,
-                    })
-                } else {
-                    ComposerAnchorTarget::DetachedNote(String::new())
-                };
             }
         }
 
@@ -2165,12 +2725,21 @@ impl Review {
             .and_then(|loaded| loaded.diff.files.get(loaded.selected_file))
             .map(|file| file.id.clone());
         let selected_file = previous_id
-            .and_then(|id| diff.files.iter().position(|file| file.id == id))
+            .and_then(|id| displayed.files.iter().position(|file| file.id == id))
             .unwrap_or(0);
         let matches_layout = preindexed.split == self.split
             && preindexed.single_file == self.single_file
             && preindexed.selected_file == selected_file;
-        let file_map = Rc::new(filtered_file_indexes(&diff, &self.file_query));
+        let mut preindexed = preindexed;
+        if matches_layout && displayed_changed {
+            preindexed.rows = rows::index_view(
+                &displayed,
+                preindexed.split,
+                preindexed.single_file.then_some(selected_file),
+            );
+            preindexed.selected_file = selected_file;
+        }
+        let file_map = Rc::new(filtered_file_indexes(&displayed, &self.file_query));
         let files = file_map.len();
         let has_detached_composer = self.has_detached_new_composer();
 
@@ -2184,15 +2753,31 @@ impl Review {
             loaded.file_list.reset(files);
             loaded.file_map = file_map;
             loaded.selected_file = selected_file;
-            loaded.highlights = Rc::new(highlights);
+            if let Some(highlights) = highlights {
+                loaded.highlights = Rc::new(highlights);
+            } else {
+                let mut pending = Highlights::default();
+                pending.dark = self.last_dark;
+                pending.longest_line = loaded.highlights.longest_line;
+                loaded.highlights = Rc::new(pending);
+            }
             loaded.anchor_side = None;
+            loaded.base_diff = base_diff.clone();
+            loaded.context20 = context20;
+            loaded.expanded_hunks = expanded_hunks;
 
             if matches_layout {
                 let new_rows = preindexed.rows;
                 let target_ix = old_row.and_then(|old| {
-                    remap_scroll_row_across_diff(&old_diff, old, old_origin, &diff, &new_rows)
+                    if displayed_changed {
+                        remap_context_scroll_row(&old_diff, old, old_origin, &displayed, &new_rows)
+                    } else {
+                        remap_scroll_row_across_diff(
+                            &old_diff, old, old_origin, &displayed, &new_rows,
+                        )
+                    }
                 });
-                let layout = notes_ui::place_notes(&self.notes, &diff.files, &new_rows);
+                let layout = notes_ui::place_notes(&self.notes, &displayed.files, &new_rows);
                 let has_detached = !layout.detached.is_empty() || has_detached_composer;
                 let count = new_rows.len() + usize::from(has_detached);
                 loaded
@@ -2208,19 +2793,35 @@ impl Review {
                 }
                 loaded.rows = Rc::new(new_rows);
                 loaded.rows_split = preindexed.split;
-                loaded.diff = Arc::new(diff);
+                loaded.diff = displayed;
             } else {
-                loaded.diff = Arc::new(diff);
-                self.schedule_rows_index(
-                    ScrollAfterIndex::PreserveAnchor {
-                        anchor: old_top,
-                        old_row,
-                        side: old_side,
-                        origin: old_origin,
-                    },
-                    cx,
-                );
+                loaded.diff = displayed;
+                if displayed_changed {
+                    self.schedule_rows_index(
+                        ScrollAfterIndex::Remap {
+                            anchor: old_top,
+                            old_diff,
+                            old_row,
+                            origin: old_origin,
+                        },
+                        cx,
+                    );
+                } else {
+                    self.schedule_rows_index(
+                        ScrollAfterIndex::PreserveAnchor {
+                            anchor: old_top,
+                            old_row,
+                            side: old_side,
+                            origin: old_origin,
+                        },
+                        cx,
+                    );
+                }
             }
+        }
+        if displayed_changed && let Some(loaded) = self.loaded.as_ref() {
+            let displayed = loaded.diff.clone();
+            self.spawn_highlight_refresh(displayed, cx);
         }
         self.sync_poll_scope(false, cx);
         cx.notify();
@@ -2650,10 +3251,7 @@ impl Review {
         if self.target_required() {
             entity.update(cx, |c, cx| {
                 c.set_error(
-                    Some(
-                        "Choose an agent session or Copy prompt manually above to save."
-                            .to_string(),
-                    ),
+                    Some("Choose an agent session or Clipboard before saving.".to_string()),
                     cx,
                 );
             });
@@ -3777,16 +4375,17 @@ impl Review {
         let session_popover = self.connection.is_some().then(|| {
             Popover::new("session-picker")
                 .trigger(
-                    menus::toolbar_button(
-                        "session",
-                        if self.selected_session == SelectedSession::Manual {
-                            "icons/clipboard.svg"
-                        } else {
-                            "icons/send.svg"
-                        },
-                        &session_label,
-                        cx,
-                    )
+                    if self.selected_session == SelectedSession::Manual {
+                        Button::new("session")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .accessibility_label("Recipients and captured turns")
+                            .tooltip("Recipients and captured turns")
+                            .child(menus::glyph("icons/chevron-down.svg").size(px(12.)))
+                    } else {
+                        menus::toolbar_button("session", "icons/send.svg", &session_label, cx)
+                    }
                     .debug_selector(|| "session-picker".into()),
                 )
                 .content(move |_, _, cx| {
@@ -3902,6 +4501,7 @@ impl Review {
                     .label(format!("Batch ({drafts})"))
                     .disabled(
                         drafts == 0
+                            || self.copy_drafts_task.is_some()
                             || self.note_action_busy.is_some()
                             || self.composer.is_some()
                             || self.switching,
@@ -4215,6 +4815,18 @@ impl Review {
                                 let composer_editing_id = composer_editing_id.clone();
                                 let composer_detached_id = composer_detached_id.clone();
                                 let slot_border = theme.border;
+                                let hunk_bg = theme.muted.opacity(0.75);
+                                let hunk_fg = theme.foreground;
+                                let hunk_muted_fg = theme.muted_foreground;
+                                let hunk_hover = theme.accent;
+                                let hunk_context_watcher = cx.entity().downgrade();
+                                let hunk_context_global = self
+                                    .connection
+                                    .as_ref()
+                                    .is_some_and(|connection| connection.expanded_context);
+                                let hunk_context_pending = self.hunk_context_pending;
+                                let hunk_context_base = loaded.base_diff.clone();
+                                let hunk_context_keys = loaded.expanded_hunks.clone();
                                 move |ix, _, cx| {
                                     if ix == indexed.len() {
                                         if note_layout.detached.is_empty()
@@ -4262,6 +4874,83 @@ impl Review {
                                         symbol: symbol.as_ref(),
                                     };
                                     let mut code_row = paint::row(&main_diff, row_item, view, cx);
+                                    if let Row::Hunk { file, hunk } = row_item {
+                                        let key =
+                                            hunk_context_base.files.get(file).and_then(|entry| {
+                                                entry.hunks.get(hunk).map(|block| {
+                                                    hunk_context::hunk_key(entry, block)
+                                                })
+                                            });
+                                        let expanded = key
+                                            .as_ref()
+                                            .is_some_and(|key| hunk_context_keys.contains(key));
+                                        let pending = hunk_context_pending == Some((file, hunk));
+                                        let label = if hunk_context_global {
+                                            "20 context lines"
+                                        } else if pending {
+                                            "Loading…"
+                                        } else if expanded {
+                                            "Less context"
+                                        } else {
+                                            "More context"
+                                        };
+                                        let interactive = !hunk_context_global && !pending;
+                                        let watcher = hunk_context_watcher.clone();
+                                        let selector = format!("hunk-context-{file}-{hunk}");
+                                        let toggle_selector =
+                                            format!("hunk-context-toggle-{file}-{hunk}");
+                                        let button = div()
+                                            .id(selector.clone())
+                                            .debug_selector(move || selector.clone())
+                                            .text_xs()
+                                            .line_height(px(14.))
+                                            .px_1p5()
+                                            .rounded(px(4.))
+                                            .bg(hunk_bg)
+                                            .text_color(if interactive {
+                                                hunk_fg
+                                            } else {
+                                                hunk_muted_fg
+                                            })
+                                            .child(
+                                                div()
+                                                    .id(toggle_selector.clone())
+                                                    .debug_selector(move || toggle_selector.clone())
+                                                    .child(label),
+                                            );
+                                        let button = if interactive {
+                                            button
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(hunk_hover))
+                                                .on_click(move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if let Some(view) = watcher.upgrade() {
+                                                        view.update(cx, |view, cx| {
+                                                            view.toggle_hunk_context(
+                                                                file, hunk, cx,
+                                                            );
+                                                        });
+                                                    }
+                                                })
+                                        } else {
+                                            button
+                                        };
+                                        code_row = div()
+                                            .relative()
+                                            .w_full()
+                                            .child(code_row)
+                                            .child(
+                                                div()
+                                                    .absolute()
+                                                    .right_2()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(button),
+                                            )
+                                            .into_any_element();
+                                    }
                                     if let Some(marker) = &marker {
                                         code_row = marker.observe(ix, code_row);
                                     }
@@ -4452,7 +5141,39 @@ impl Review {
             .child(compare_popover)
             .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
             .child(view_popover)
-            .children(session_popover);
+            .when(
+                self.selected_session == SelectedSession::Manual && session_popover.is_some(),
+                |bar| {
+                    let entity = entity.clone();
+                    bar.child(
+                        Button::new("copy-all-drafts")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .debug_selector(|| "copy-all-drafts".into())
+                            .child(menus::glyph("icons/clipboard.svg"))
+                            .label(if self.copy_drafts_task.is_some() {
+                                "Copying…"
+                            } else {
+                                "Copy all"
+                            })
+                            .tooltip(format!("Copy all saved drafts to the clipboard ({drafts})"))
+                            .disabled(
+                                drafts == 0 || self.switching || self.copy_drafts_task.is_some(),
+                            )
+                            .on_click(move |_, _, cx| {
+                                entity.update(cx, |view, cx| view.copy_drafts(cx))
+                            }),
+                    )
+                },
+            )
+            .children(session_popover)
+            .child({
+                let entity = entity.clone();
+                menus::palette_button(cx).on_click(move |_, window, cx| {
+                    entity.update(cx, |view, cx| view.open_palette(window, cx));
+                })
+            });
 
         div()
             .size_full()
@@ -4819,6 +5540,55 @@ fn view_content(entity: &Entity<Review>, cx: &App) -> gpui::AnyElement {
     menus::view(entity, cx)
 }
 
+fn context_alt_matches_base(alt: &DiffResponse, base: &DiffResponse) -> bool {
+    alt.id == base.id && alt.revision == base.revision && alt.source == base.source
+}
+
+fn remap_position(
+    position: Option<Position>,
+    old_diff: &DiffResponse,
+    new_diff: &DiffResponse,
+) -> Option<Position> {
+    let position = position?;
+    let old_line = old_diff
+        .files
+        .get(position.file)?
+        .hunks
+        .get(position.hunk)?
+        .lines
+        .get(position.line)?;
+    let number = match position.side {
+        AnchorSide::Old => old_line.old_line,
+        AnchorSide::New => old_line.new_line,
+    }?;
+    let lines = &new_diff
+        .files
+        .get(position.file)?
+        .hunks
+        .get(position.hunk)?
+        .lines;
+    let line = lines.iter().position(|line| match position.side {
+        AnchorSide::Old => line.old_line == Some(number),
+        AnchorSide::New => line.new_line == Some(number),
+    })?;
+    Position::for_line(new_diff, position.file, position.hunk, line, position.side)
+}
+
+fn remap_selection(
+    selection: Option<Selection>,
+    old_diff: &DiffResponse,
+    new_diff: &DiffResponse,
+) -> Option<Selection> {
+    let selection = selection?;
+    let anchor = remap_position(Some(selection.anchor()), old_diff, new_diff)?;
+    let focus = remap_position(Some(selection.focus()), old_diff, new_diff)?;
+    if anchor == focus {
+        Some(Selection::single(anchor))
+    } else {
+        Selection::single(anchor).extend(focus)
+    }
+}
+
 fn row_for_position(rows: &[Row], position: Position) -> Option<usize> {
     rows.iter().position(|row| match (row, position.side) {
         (
@@ -4835,6 +5605,54 @@ fn row_for_position(rows: &[Row], position: Position) -> Option<usize> {
         ) => *file == position.file && *hunk == position.hunk && *right == Some(position.line),
         _ => false,
     })
+}
+
+/// Remap a scroll anchor after selective context edits: the hunk header text
+/// changes with its context range, while the hunk keeps its index in the same
+/// file. Fall back to the general cross-diff remap for merged/split layouts.
+fn remap_context_scroll_row(
+    old_diff: &DiffResponse,
+    old_row: Row,
+    origin: Option<rows::AnchorSide>,
+    new_diff: &DiffResponse,
+    new_rows: &[Row],
+) -> Option<usize> {
+    if let Row::Hunk { hunk, .. } = old_row {
+        let old_file = old_diff.files.get(old_row.file())?;
+        let new_file = new_diff
+            .files
+            .iter()
+            .position(|file| file.id == old_file.id)
+            .or_else(|| {
+                (!old_file.new_path.is_empty())
+                    .then(|| {
+                        new_diff
+                            .files
+                            .iter()
+                            .position(|file| file.new_path == old_file.new_path)
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                (!old_file.old_path.is_empty())
+                    .then(|| {
+                        new_diff
+                            .files
+                            .iter()
+                            .position(|file| file.old_path == old_file.old_path)
+                    })
+                    .flatten()
+            })?;
+        if let Some(ix) = new_rows.iter().position(|row| {
+            *row == Row::Hunk {
+                file: new_file,
+                hunk,
+            }
+        }) {
+            return Some(ix);
+        }
+    }
+    remap_scroll_row_across_diff(old_diff, old_row, origin, new_diff, new_rows)
 }
 
 fn remap_scroll_row_across_diff(
@@ -5033,57 +5851,81 @@ impl Render for Review {
         if let Some(bench) = &self.bench {
             return bench.render(cx).into_any_element();
         }
-        if self.phase == Phase::Loaded && self.loaded.is_some() {
+        let content: gpui::AnyElement = if self.phase == Phase::Loaded && self.loaded.is_some() {
             if let Some(tray) = &self.delivery {
-                return tray.render(cx).into_any_element();
-            }
-            // Focus newly opened composer, or return keyboard focus to the diff.
-            if self.pending_focus_composer {
-                self.pending_focus_composer = false;
-                if let Some(composer) = &self.composer {
-                    let entity = composer.entity.clone();
-                    entity.update(cx, |c, cx| c.focus_input(window, cx));
+                tray.render(cx).into_any_element()
+            } else {
+                // Focus newly opened composer, or return keyboard focus to the diff.
+                // Defer both while another overlay owns the keyboard.
+                if !self.setup_open && !self.palette_open {
+                    if self.pending_focus_composer {
+                        self.pending_focus_composer = false;
+                        if let Some(composer) = &self.composer {
+                            let entity = composer.entity.clone();
+                            entity.update(cx, |c, cx| c.focus_input(window, cx));
+                        }
+                    } else if self.pending_focus_diff {
+                        self.pending_focus_diff = false;
+                        self.diff_focus.focus(window, cx);
+                    }
                 }
-            } else if self.pending_focus_diff {
-                self.pending_focus_diff = false;
-                self.diff_focus.focus(window, cx);
-            }
-            let review = self.render_loaded(window, cx).into_any_element();
-            if !self.setup_open {
-                return review;
-            }
-            div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(
+                let review = self.render_loaded(window, cx).into_any_element();
+                if self.setup_open {
                     div()
-                        .flex_none()
-                        .p_3()
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(self.setup.clone())
+                        .size_full()
+                        .flex()
+                        .flex_col()
                         .child(
-                            Button::new("close-server-setup")
-                                .small()
-                                .label("Close setup")
-                                .debug_selector(|| "close-server-setup".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.setup_open = false;
-                                    if this.composer.is_some() {
-                                        this.pending_focus_composer = true;
-                                    } else {
-                                        this.pending_focus_diff = true;
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(div().flex_1().min_h_0().child(review))
-                .into_any_element()
+                            div()
+                                .flex_none()
+                                .p_3()
+                                .border_b_1()
+                                .border_color(cx.theme().border)
+                                .child(self.setup.clone())
+                                .child(
+                                    Button::new("close-server-setup")
+                                        .small()
+                                        .label("Close setup")
+                                        .debug_selector(|| "close-server-setup".into())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.setup_open = false;
+                                            if this.composer.is_some() {
+                                                this.pending_focus_composer = true;
+                                            } else {
+                                                this.pending_focus_diff = true;
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().flex_1().min_h_0().child(review))
+                        .into_any_element()
+                } else {
+                    review
+                }
+            }
         } else {
             self.render_link(cx).into_any_element()
-        }
+        };
+        let content = if self.palette_open {
+            let overlay = self.render_palette(cx);
+            div()
+                .size_full()
+                .child(content)
+                .child(overlay)
+                .into_any_element()
+        } else {
+            content
+        };
+        div()
+            .relative()
+            .size_full()
+            .on_action(cx.listener(Self::on_toggle_palette))
+            .on_action(cx.listener(Self::on_dismiss_palette))
+            .on_action(cx.listener(Self::on_close_window))
+            .on_action(cx.listener(Self::on_quit))
+            .child(content)
+            .into_any_element()
     }
 }
 
@@ -5771,6 +6613,10 @@ mod tests {
         assert!(count.right() <= px(350.), "{count:?}");
         let pane = cx.debug_bounds("code-pane").unwrap();
         let right = cx.debug_bounds("diff-row-2-new").unwrap();
+        let add = cx.debug_bounds("diff-add-2-new").unwrap();
+        assert!(add.left() - right.left() < px(10.));
+        assert!(add.size.width >= px(24.));
+        assert_eq!(add.size.height, paint::line_height());
         assert!(
             (right.left() - pane.center().x).abs() < px(2.),
             "{right:?} {pane:?}"
@@ -5786,6 +6632,7 @@ mod tests {
         };
         assert_eq!(wheel(cx, -4., -32.), 0.);
         assert_eq!(wheel(cx, -52., 0.), 52.);
+        assert_eq!(cx.debug_bounds("diff-add-2-new").unwrap(), add);
         assert_eq!(
             cx.debug_bounds("diff-row-2-new").unwrap().left(),
             right.left()
@@ -6248,13 +7095,21 @@ mod tests {
                 review.answer_id = None;
             })
         });
-        click_selector(cx, "view-picker", gpui::Modifiers::none());
-        click_selector(cx, "server-setup", gpui::Modifiers::none());
-        cx.update(|_, cx| {
+        click_selector(cx, "command-palette", gpui::Modifiers::none());
+        cx.simulate_input("SSH");
+        draw_window(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|window, cx| {
             let review = view.read(cx);
             assert!(review.setup_open);
             assert_eq!(review.phase, Phase::Loaded);
             assert!(review.composer.is_some());
+            assert!(
+                review.setup.read(cx).target_is_focused(window, cx),
+                "setup command focuses the install target during review"
+            );
         });
         click_selector(cx, "close-server-setup", gpui::Modifiers::none());
         cx.update(|_, cx| {
@@ -6283,6 +7138,313 @@ mod tests {
                     .unwrap();
                 assert_eq!(save.content.body, "keep this draft");
             })
+        });
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    fn context_hunk_fixture(source: &str, expanded: bool) -> String {
+        use diff_tool_native::wire::{
+            DiffFile, DiffHunk, DiffLine, DiffLineType, DiffResponse, DiffSource, DiffSummary,
+            FileStatus,
+        };
+        let source = match source {
+            "commit" => DiffSource::Commit,
+            "branch" => DiffSource::Branch,
+            "turn" => DiffSource::Turn,
+            _ => DiffSource::Worktree,
+        };
+        let line = |kind, text: String, old_line, new_line| DiffLine {
+            kind,
+            text,
+            old_line,
+            new_line,
+        };
+        let base_hunks = vec![
+            DiffHunk {
+                header: "@@ -7,7 +7,7 @@".into(),
+                old_start: 7,
+                new_start: 7,
+                lines: vec![
+                    line(DiffLineType::Context, "c7".into(), Some(7), Some(7)),
+                    line(DiffLineType::Context, "c8".into(), Some(8), Some(8)),
+                    line(DiffLineType::Context, "c9".into(), Some(9), Some(9)),
+                    line(DiffLineType::Delete, "old10".into(), Some(10), None),
+                    line(DiffLineType::Add, "new10".into(), None, Some(10)),
+                    line(DiffLineType::Context, "c11".into(), Some(11), Some(11)),
+                    line(DiffLineType::Context, "c12".into(), Some(12), Some(12)),
+                    line(DiffLineType::Context, "c13".into(), Some(13), Some(13)),
+                ],
+            },
+            DiffHunk {
+                header: "@@ -20,7 +20,7 @@".into(),
+                old_start: 20,
+                new_start: 20,
+                lines: vec![
+                    line(DiffLineType::Context, "c20".into(), Some(20), Some(20)),
+                    line(DiffLineType::Context, "c21".into(), Some(21), Some(21)),
+                    line(DiffLineType::Context, "c22".into(), Some(22), Some(22)),
+                    line(DiffLineType::Delete, "old23".into(), Some(23), None),
+                    line(DiffLineType::Add, "new23".into(), None, Some(23)),
+                    line(DiffLineType::Context, "c24".into(), Some(24), Some(24)),
+                    line(DiffLineType::Context, "c25".into(), Some(25), Some(25)),
+                    line(DiffLineType::Context, "c26".into(), Some(26), Some(26)),
+                ],
+            },
+        ];
+        let hunks = if expanded {
+            let mut lines = Vec::new();
+            for n in 1..=35 {
+                if n == 10 || n == 23 {
+                    lines.push(line(DiffLineType::Delete, format!("old{n}"), Some(n), None));
+                    lines.push(line(DiffLineType::Add, format!("new{n}"), None, Some(n)));
+                } else {
+                    lines.push(line(
+                        DiffLineType::Context,
+                        format!("c{n}"),
+                        Some(n),
+                        Some(n),
+                    ));
+                }
+            }
+            vec![DiffHunk {
+                header: "@@ -1,35 +1,35 @@".into(),
+                old_start: 1,
+                new_start: 1,
+                lines,
+            }]
+        } else {
+            base_hunks
+        };
+        let diff = DiffResponse {
+            previews: Default::default(),
+            id: "d-context".into(),
+            revision: "r-context".into(),
+            source,
+            label: "Context review".into(),
+            base: "HEAD".into(),
+            target: "worktree".into(),
+            files: vec![DiffFile {
+                id: "f1".into(),
+                submodule_path: None,
+                old_path: "a.ts".into(),
+                new_path: "a.ts".into(),
+                status: FileStatus::Modified,
+                additions: 2,
+                deletions: 2,
+                hunks,
+            }],
+            summary: DiffSummary {
+                files: 1,
+                additions: 2,
+                deletions: 2,
+            },
+        };
+        serde_json::to_string(&diff).unwrap()
+    }
+
+    #[test]
+    fn selective_context_keeps_top_hunk_row_by_index() {
+        let base: DiffResponse =
+            serde_json::from_str(&context_hunk_fixture("worktree", false)).unwrap();
+        let expanded: DiffResponse =
+            serde_json::from_str(&context_hunk_fixture("worktree", true)).unwrap();
+        let old_rows = rows::index_view(&base, false, None);
+        let new_rows = rows::index_view(&expanded, false, None);
+        let top = Row::Hunk { file: 0, hunk: 0 };
+        assert_eq!(old_rows[1], top);
+        assert_ne!(
+            base.files[0].hunks[0].header,
+            expanded.files[0].hunks[0].header
+        );
+        assert_eq!(
+            remap_context_scroll_row(&base, top, None, &expanded, &new_rows),
+            Some(1)
+        );
+    }
+
+    #[gpui::test]
+    fn selective_hunk_context_is_reversible_and_preserves_draft(cx: &mut gpui::TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        cx.update(gpui_kit::init);
+        let context_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let calls = context_calls.clone();
+        let url = service_with_diff_request(
+            move |source, request| {
+                let expanded = request.contains("context=20");
+                if expanded {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+                context_hunk_fixture(source, expanded)
+            },
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-selective-context-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        let base_hunks = cx.update(|_, cx| {
+            view.read(cx).loaded.as_ref().unwrap().base_diff.files[0]
+                .hunks
+                .clone()
+        });
+
+        // A dirty draft anchored in the first hunk must survive context edits.
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("keep this draft");
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert_eq!(
+                review
+                    .draft_model
+                    .content()
+                    .map(|content| content.body.as_str()),
+                Some("keep this draft")
+            );
+        });
+
+        click_selector(cx, "hunk-context-0-0", gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            let loaded = review.loaded.as_ref().unwrap();
+            let first = &loaded.diff.files[0].hunks[0];
+            let second = &loaded.diff.files[0].hunks[1];
+            assert_eq!(first.lines.len(), 20, "20 context around hunk 0");
+            assert_eq!(first.lines.first().unwrap().old_line, Some(1));
+            assert_eq!(first.lines.last().unwrap().old_line, Some(19));
+            assert_eq!(*second, base_hunks[1], "other hunk stays unchanged");
+            assert_eq!(loaded.diff.id, loaded.base_diff.id);
+            assert_eq!(loaded.diff.revision, loaded.base_diff.revision);
+            assert_eq!(loaded.diff.label, loaded.base_diff.label);
+            assert_eq!(
+                review
+                    .draft_model
+                    .content()
+                    .map(|content| content.body.as_str()),
+                Some("keep this draft")
+            );
+            assert!(review.composer.is_some());
+            assert_eq!(context_calls.load(Ordering::SeqCst), 1);
+        });
+
+        click_selector(cx, "hunk-context-0-0", gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            let loaded = review.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.files[0].hunks, base_hunks);
+            assert_eq!(context_calls.load(Ordering::SeqCst), 1, "cached collapse");
+            assert_eq!(
+                review
+                    .draft_model
+                    .content()
+                    .map(|content| content.body.as_str()),
+                Some("keep this draft")
+            );
+        });
+
+        // Re-expanding from the cached 20-context response needs no request.
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| review.toggle_hunk_context(0, 0, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert_eq!(context_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                review.loaded.as_ref().unwrap().diff.files[0].hunks[0]
+                    .lines
+                    .len(),
+                20
+            );
+        });
+
+        // Global 20-context still works and keeps the selective choices on return.
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| review.toggle_context(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert!(review.connection.as_ref().unwrap().expanded_context);
+            let loaded = review.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.files[0].hunks.len(), 1);
+            assert_eq!(loaded.diff.files[0].hunks[0].lines.len(), 37);
+            assert_eq!(
+                review
+                    .draft_model
+                    .content()
+                    .map(|content| content.body.as_str()),
+                Some("keep this draft")
+            );
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| review.toggle_context(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert!(!review.connection.as_ref().unwrap().expanded_context);
+            let loaded = review.loaded.as_ref().unwrap();
+            assert_eq!(loaded.diff.files[0].hunks[0].lines.len(), 20);
+            assert_eq!(loaded.diff.files[0].hunks[1], base_hunks[1]);
+            assert_eq!(
+                review
+                    .draft_model
+                    .content()
+                    .map(|content| content.body.as_str()),
+                Some("keep this draft")
+            );
+        });
+        let _ = std::fs::remove_file(state_path);
+    }
+
+    #[gpui::test]
+    fn selective_context_safely_handles_merged_expanded_hunks(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_diff_request(
+            |source, request| context_hunk_fixture(source, request.contains("context=20")),
+            None,
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-merged-context-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        let base = cx.update(|_, cx| {
+            view.read(cx).loaded.as_ref().unwrap().base_diff.files[0]
+                .hunks
+                .clone()
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |review, cx| review.toggle_hunk_context(0, 0, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            let loaded = review.loaded.as_ref().unwrap();
+            let first = &loaded.diff.files[0].hunks[0];
+            let second = &loaded.diff.files[0].hunks[1];
+            assert_eq!(first.lines.len(), 20);
+            assert_eq!(second, &base[1], "merged response must not absorb hunk 1");
+            let first_last = first.lines.last().unwrap().old_line.unwrap();
+            let second_first = second.lines.first().unwrap().old_line.unwrap();
+            assert_eq!(first_last + 1, second_first, "no overlap or gap");
         });
         let _ = std::fs::remove_file(state_path);
     }
@@ -8375,6 +9537,96 @@ mod tests {
     }
 
     #[gpui::test]
+    fn command_palette_setup_works_without_review(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        draw_window(cx);
+        cx.simulate_keystrokes(keys::PALETTE_KEYSTROKE);
+        draw_window(cx);
+        cx.update(|_, cx| assert!(view.read(cx).palette_open));
+        cx.simulate_input("SSH");
+        draw_window(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|window, cx| {
+            let review = view.read(cx);
+            assert!(!review.palette_open);
+            assert!(review.setup_open, "SSH search runs server setup");
+            assert_eq!(review.phase, Phase::Link);
+            assert!(
+                review.setup.read(cx).target_is_focused(window, cx),
+                "setup command focuses the install target on the link screen"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn command_palette_escape_dismisses_with_a_query(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        draw_window(cx);
+        cx.simulate_keystrokes(keys::PALETTE_KEYSTROKE);
+        draw_window(cx);
+        cx.simulate_input("wrap");
+        draw_window(cx);
+        cx.update(|_, cx| assert!(view.read(cx).palette_open));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert!(!view.read(cx).palette_open));
+    }
+
+    #[gpui::test]
+    fn command_palette_searches_and_runs_commands_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let url = service_with_gate(multi_diff, None);
+        let state_path = std::env::temp_dir().join(format!(
+            "diff-tool-native-palette-test-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &state_path);
+        click_selector(cx, "view-picker", gpui::Modifiers::none());
+        draw_window(cx);
+        assert!(cx.debug_bounds("view-context").is_some());
+        assert!(cx.debug_bounds("server-setup").is_none());
+        cx.simulate_keystrokes("escape");
+        draw_window(cx);
+        cx.simulate_keystrokes(keys::PALETTE_KEYSTROKE);
+        draw_window(cx);
+        cx.simulate_input("file");
+        draw_window(cx);
+        cx.simulate_keystrokes("down");
+        draw_window(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let review = view.read(cx);
+            assert!(!review.palette_open);
+            assert_eq!(review.loaded.as_ref().unwrap().selected_file, 1);
+        });
+        let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
     fn symbol_focus_is_scoped_to_live_lines_and_escape(cx: &mut gpui::TestAppContext) {
         cx.update(gpui_kit::init);
         let url = format!(
@@ -9278,7 +10530,35 @@ mod tests {
             cx.run_until_parked();
             draw_window(cx);
         };
+        click(cx, "copy-all-drafts");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "  code β\na\n"
+            );
+            assert_eq!(
+                view.read(cx).notes_notice.as_deref(),
+                Some("Copied 3 drafts to the clipboard.")
+            );
+            assert!(view.read(cx).delivery.is_none());
+        });
         click(cx, "batch");
+        click(cx, "include-0");
+        click(cx, "delivery-copy-selected");
+        cx.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().unwrap(),
+                "  code β\nb\n"
+            );
+            assert!(
+                view.read(cx)
+                    .notes
+                    .iter()
+                    .all(|n| n.status == NoteStatus::Draft)
+            );
+        });
+        assert!(state.lock().unwrap().sends.is_empty());
+        click(cx, "include-0");
         click(cx, "delivery-preview");
         assert!(cx.debug_bounds("delivery-send").is_none());
         click(cx, "delivery-copy");
