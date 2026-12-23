@@ -31,6 +31,7 @@ use diff_tool_native::{
     rows::{self, Row},
     selection::{self, Position, Selection},
     state::{self, UiState},
+    ui,
     wire::{
         AnchorSide, BootstrapResponse, CreateNoteRequest, DiffResponse, DiffSource, Note, NoteMode,
         NoteStatus, RefKind, RefSuggestion, Turn, TurnStatus, UpdateNoteRequest, Worktree,
@@ -4218,15 +4219,17 @@ impl Review {
                             .child(Label::new("Review link").text_sm())
                             .child(Input::new(&self.link).aria_label("Review link")),
                     )
-                    .child(
+                    .child(ui::pulse(
+                        "connect",
                         Button::new("connect")
                             .primary()
                             .label(if loading { "Connecting…" } else { "Open review" })
                             .disabled(loading)
                             .on_click(cx.listener(|this, _, window, cx| {
+                                ui::mark_press("connect");
                                 this.connect(window, cx);
                             })),
-                    )
+                    ))
                     .children(failed.map(|message| {
                         div().text_color(theme.danger).child(message)
                     }))
@@ -4331,13 +4334,7 @@ impl Review {
                                 return div().into_any_element();
                             };
                             let file = &diff.files[file_ix];
-                            let letter = match file.status {
-                                diff_tool_native::wire::FileStatus::Added => "A",
-                                diff_tool_native::wire::FileStatus::Deleted => "D",
-                                diff_tool_native::wire::FileStatus::Renamed => "R",
-                                diff_tool_native::wire::FileStatus::Binary => "B",
-                                diff_tool_native::wire::FileStatus::Modified => "M",
-                            };
+                            let letter = paint::status_letter(file.status);
                             let path = if file.new_path.is_empty() {
                                 file.old_path.as_str()
                             } else {
@@ -4415,37 +4412,46 @@ impl Review {
                                             )
                                         }),
                                 )
-                                .child(
-                                    Button::new(format!("rev-{file_ix}"))
-                                        .small()
-                                        .flex_none()
-                                        .min_w(px(64.))
-                                        .accessibility_label(format!(
-                                            "{} {path}",
-                                            if is_reviewed {
+                                .child({
+                                    let press_id = format!("rev-{file_ix}");
+                                    let press_for_click = press_id.clone();
+                                    ui::pulse(
+                                        &press_id,
+                                        Button::new(press_id.clone())
+                                            .small()
+                                            .flex_none()
+                                            .min_w(px(64.))
+                                            .accessibility_label(format!(
+                                                "{} {path}",
+                                                if is_reviewed {
+                                                    "Mark unviewed"
+                                                } else {
+                                                    "Mark viewed"
+                                                }
+                                            ))
+                                            .tooltip(if is_reviewed {
                                                 "Mark unviewed"
                                             } else {
                                                 "Mark viewed"
-                                            }
-                                        ))
-                                        .tooltip(if is_reviewed {
-                                            "Mark unviewed"
-                                        } else {
-                                            "Mark viewed"
-                                        })
-                                        .ghost()
-                                        .debug_selector(move || format!("review-count-{file_ix}"))
-                                        .label(if is_reviewed {
-                                            format!("✓ +{} −{}", file.additions, file.deletions)
-                                        } else {
-                                            format!("☐ +{} −{}", file.additions, file.deletions)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            toggle_target.update(cx, |view, cx| {
-                                                view.toggle_reviewed(&file_id, cx)
-                                            });
-                                        }),
-                                );
+                                            })
+                                            .ghost()
+                                            .debug_selector(move || {
+                                                format!("review-count-{file_ix}")
+                                            })
+                                            .label(format!(
+                                                "{} {} {}",
+                                                if is_reviewed { "✓" } else { "☐" },
+                                                ui::format_additions(file.additions),
+                                                ui::format_deletions(file.deletions)
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                ui::mark_press(&press_for_click);
+                                                toggle_target.update(cx, |view, cx| {
+                                                    view.toggle_reviewed(&file_id, cx)
+                                                });
+                                            }),
+                                    )
+                                });
                             if file_ix == selected_file {
                                 item.bg(rail_theme.primary.opacity(0.10)).into_any_element()
                             } else {
@@ -4471,15 +4477,20 @@ impl Review {
                 .py_2()
                 .border_r_1()
                 .border_color(theme.border)
-                .child(
+                .child(ui::pulse(
+                    "rail-toggle",
                     Button::new("rail-toggle")
+                        .ghost()
                         .small()
                         .label("»")
                         .accessibility_label("Expand file list")
                         .tooltip("Expand file list")
                         .debug_selector(|| "rail-expand".into())
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_rail(window, cx))),
-                )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            ui::mark_press("rail-toggle");
+                            this.toggle_rail(window, cx)
+                        })),
+                ))
                 .child(
                     div()
                         .text_xs()
@@ -4514,17 +4525,20 @@ impl Review {
                                 .text_color(theme.muted_foreground)
                                 .child(files_label),
                         )
-                        .child(
+                        .child(ui::pulse(
+                            "rail-toggle",
                             Button::new("rail-toggle")
+                                .ghost()
                                 .small()
                                 .label("«")
                                 .accessibility_label("Collapse file list")
                                 .tooltip("Collapse file list")
                                 .debug_selector(|| "rail-collapse".into())
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.toggle_rail(window, cx)),
-                                ),
-                        ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    ui::mark_press("rail-toggle");
+                                    this.toggle_rail(window, cx)
+                                })),
+                        )),
                 )
                 .child(
                     div()
@@ -4567,11 +4581,7 @@ impl Review {
             }
             _ => branch.to_owned(),
         };
-        let accent = if theme.mode.is_dark() {
-            gpui::rgb(0x86d5cb)
-        } else {
-            gpui::rgb(0x167971)
-        };
+        let accent = ui::accent(theme.mode.is_dark());
         let session_label = self
             .connection
             .as_ref()
@@ -4748,18 +4758,19 @@ impl Review {
                         .child(
                             div()
                                 .text_color(theme.success)
-                                .child(format!("+{}", summary.additions)),
+                                .child(ui::format_additions(summary.additions)),
                         )
                         .child(
                             div()
                                 .text_color(theme.danger)
-                                .child(format!("−{}", summary.deletions)),
+                                .child(ui::format_deletions(summary.deletions)),
                         ),
                 )
             })
             .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
             .when(!answers.is_empty() && !pane_open, |bar| {
-                bar.child(
+                bar.child(ui::pulse(
+                    "answers",
                     Button::new("answers")
                         .accessibility_label("Browse agent responses")
                         .small()
@@ -4774,19 +4785,23 @@ impl Review {
                                 .child(
                                     div()
                                         .px_1()
-                                        .rounded_md()
+                                        .rounded(theme.radius)
                                         .bg(accent.opacity(0.13))
                                         .child(answers.len().to_string()),
                                 ),
                         )
                         .debug_selector(|| "answers".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.step_answer(false, cx))),
-                )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            ui::mark_press("answers");
+                            this.step_answer(false, cx)
+                        })),
+                ))
             })
-            .child(crate::menus::pulse(
+            .child(ui::pulse(
                 "batch",
                 Button::new("batch")
                     .small()
+                    .outline()
                     .label(format!("Batch ({drafts})"))
                     .disabled(
                         drafts == 0
@@ -4797,19 +4812,20 @@ impl Review {
                     )
                     .debug_selector(|| "batch".into())
                     .on_click(cx.listener(|view, _, _, cx| {
-                        crate::menus::mark_press("batch");
+                        ui::mark_press("batch");
                         view.open_delivery(cx)
                     })),
             ))
-            .child(crate::menus::pulse(
+            .child(ui::pulse(
                 "copy-selection",
                 Button::new("copy-selection")
                     .small()
+                    .outline()
                     .label(if compact { "Copy" } else { "Copy selection" })
                     .disabled(!copy_enabled)
                     .debug_selector(|| "copy-selection".into())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        crate::menus::mark_press("copy-selection");
+                        ui::mark_press("copy-selection");
                         this.copy_selection(cx);
                     })),
             ))
@@ -4818,15 +4834,18 @@ impl Review {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child(ui::pulse(
+                        "prev-file",
                         Button::new("prev-file")
                             .small()
+                            .outline()
                             .label("Prev file")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                ui::mark_press("prev-file");
                                 this.previous_file(cx);
                                 this.diff_focus.focus(window, cx);
                             })),
-                    )
+                    ))
                     .children(
                         Kbd::binding_for_action(&keys::PreviousFile, Some(DIFF_CONTEXT), window)
                             .filter(|_| !compact)
@@ -4838,15 +4857,18 @@ impl Review {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child(ui::pulse(
+                        "next-file",
                         Button::new("next-file")
                             .small()
+                            .outline()
                             .label("Next file")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                ui::mark_press("next-file");
                                 this.next_file(cx);
                                 this.diff_focus.focus(window, cx);
                             })),
-                    )
+                    ))
                     .children(
                         Kbd::binding_for_action(&keys::NextFile, Some(DIFF_CONTEXT), window)
                             .filter(|_| !compact)
@@ -4858,15 +4880,18 @@ impl Review {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child(ui::pulse(
+                        "prev-hunk",
                         Button::new("prev-hunk")
                             .small()
+                            .outline()
                             .label("Prev hunk")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                ui::mark_press("prev-hunk");
                                 this.previous_hunk(cx);
                                 this.diff_focus.focus(window, cx);
                             })),
-                    )
+                    ))
                     .children(
                         Kbd::binding_for_action(&keys::PreviousHunk, Some(DIFF_CONTEXT), window)
                             .filter(|_| !compact)
@@ -4878,15 +4903,18 @@ impl Review {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
+                    .child(ui::pulse(
+                        "next-hunk",
                         Button::new("next-hunk")
                             .small()
+                            .outline()
                             .label("Next hunk")
                             .on_click(cx.listener(|this, _, window, cx| {
+                                ui::mark_press("next-hunk");
                                 this.next_hunk(cx);
                                 this.diff_focus.focus(window, cx);
                             })),
-                    )
+                    ))
                     .children(
                         Kbd::binding_for_action(&keys::NextHunk, Some(DIFF_CONTEXT), window)
                             .filter(|_| !compact)
@@ -4967,18 +4995,23 @@ impl Review {
                     if pane_open {
                         let id = note.id.clone();
                         let entity = entity.clone();
-                        return Button::new(format!("compact-note-{id}"))
-                            .small()
-                            .ghost()
-                            .label(format!(
-                                "{} · {}",
-                                notes_ui::mode_badge_label(note.mode),
-                                notes_ui::status_badge_label(note)
-                            ))
-                            .on_click(move |_, _, cx| {
-                                entity.update(cx, |v, cx| v.compact_note(&id, cx))
-                            })
-                            .into_any_element();
+                        let press_id = format!("compact-note-{id}");
+                        let press_for_click = press_id.clone();
+                        return ui::pulse(
+                            &press_id,
+                            Button::new(press_id.clone())
+                                .small()
+                                .ghost()
+                                .label(format!(
+                                    "{} · {}",
+                                    notes_ui::mode_badge_label(note.mode),
+                                    notes_ui::status_badge_label(note)
+                                ))
+                                .on_click(move |_, _, cx| {
+                                    ui::mark_press(&press_for_click);
+                                    entity.update(cx, |v, cx| v.compact_note(&id, cx))
+                                }),
+                        );
                     }
                     let session_refs: Vec<&diff_tool_native::wire::Session> =
                         permitted_sessions.iter().collect();
@@ -5054,29 +5087,35 @@ impl Review {
                     }
                     let id = note.id.clone();
                     let entity = entity.clone();
-                    let marker = Button::new(format!("open-review-{id}"))
-                        .small()
-                        .ghost()
-                        .label(if unread_ids.contains(&id) {
-                            "● New"
-                        } else {
-                            "Review"
-                        })
-                        .tooltip("Show in Review")
-                        .accessibility_label(format!(
-                            "Open {} in Review",
-                            notes_ui::format_anchor_label(&note.anchor)
-                        ))
-                        .debug_selector({
-                            let id = id.clone();
-                            move || format!("open-review-{id}")
-                        })
-                        .on_click(move |_, window, cx| {
-                            entity.update(cx, |v, cx| {
-                                v.toggle_review_pane(window, cx);
-                                v.compact_note(&id, cx);
+                    let marker_press_id = format!("open-review-{id}");
+                    let marker_press_for_click = marker_press_id.clone();
+                    let marker = ui::pulse(
+                        &marker_press_id,
+                        Button::new(marker_press_id.clone())
+                            .small()
+                            .ghost()
+                            .label(if unread_ids.contains(&id) {
+                                "● New"
+                            } else {
+                                "Review"
                             })
-                        });
+                            .tooltip("Show in Review")
+                            .accessibility_label(format!(
+                                "Open {} in Review",
+                                notes_ui::format_anchor_label(&note.anchor)
+                            ))
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("open-review-{id}")
+                            })
+                            .on_click(move |_, window, cx| {
+                                ui::mark_press(&marker_press_for_click);
+                                entity.update(cx, |v, cx| {
+                                    v.toggle_review_pane(window, cx);
+                                    v.compact_note(&id, cx);
+                                })
+                            }),
+                    );
                     if viewport - rail_width < 640. {
                         div()
                             .flex()
@@ -5297,11 +5336,13 @@ impl Review {
                                             format!("hunk-context-toggle-{file}-{hunk}");
                                         let button = div()
                                             .id(selector.clone())
+                                            .role(gpui::Role::Button)
+                                            .aria_label(label)
                                             .debug_selector(move || selector.clone())
                                             .text_xs()
                                             .line_height(px(14.))
                                             .px_1p5()
-                                            .rounded(px(4.))
+                                            .rounded(theme.radius)
                                             .bg(hunk_bg)
                                             .text_color(if interactive {
                                                 hunk_fg
@@ -5318,6 +5359,7 @@ impl Review {
                                             button
                                                 .cursor_pointer()
                                                 .hover(|style| style.bg(hunk_hover))
+                                                .active(|style| style.opacity(0.6))
                                                 .on_click(move |_, _, cx| {
                                                     cx.stop_propagation();
                                                     if let Some(view) = watcher.upgrade() {
@@ -5543,7 +5585,8 @@ impl Review {
                     }),
             )
             .when(!compact, |bar| {
-                bar.child(
+                bar.child(ui::pulse(
+                    "search-diff",
                     Button::new("search-diff")
                         .ghost()
                         .small()
@@ -5552,9 +5595,10 @@ impl Review {
                         .tooltip("Search in files")
                         .child(menus::glyph("icons/search.svg").text_color(theme.muted_foreground))
                         .on_click(cx.listener(|view, _, window, cx| {
+                            ui::mark_press("search-diff");
                             view.open_search(&keys::SearchDiff, window, cx)
                         })),
-                )
+                ))
             })
             .child(compare_popover)
             .child(view_popover)
@@ -5566,7 +5610,8 @@ impl Review {
                     && !compact,
                 |bar| {
                     let entity = entity.clone();
-                    bar.child(
+                    bar.child(ui::pulse(
+                        "copy-all-drafts",
                         Button::new("copy-all-drafts")
                             .ghost()
                             .small()
@@ -5582,16 +5627,21 @@ impl Review {
                                 drafts == 0 || self.switching || self.copy_drafts_task.is_some(),
                             )
                             .on_click(move |_, _, cx| {
+                                ui::mark_press("copy-all-drafts");
                                 entity.update(cx, |view, cx| view.copy_drafts(cx))
                             }),
-                    )
+                    ))
                 },
             )
             .child(div().mx_1().w(px(1.)).h(px(16.)).bg(theme.border))
-            .child(
+            .child(ui::pulse(
+                "review-toggle",
                 Button::new("review-toggle")
-                    .disabled(self.composer.is_some())
+                    .ghost()
                     .small()
+                    .h(px(28.))
+                    .when(pane_open || unread > 0, |b| b.bg(theme.muted.opacity(0.65)))
+                    .disabled(self.composer.is_some())
                     .debug_selector(|| "review-toggle".into())
                     .label(if unread > 0 {
                         format!("Review · {unread} new")
@@ -5599,13 +5649,20 @@ impl Review {
                         format!("Review ({})", pane_indices.len())
                     })
                     .tooltip("Questions, change requests and agent responses")
-                    .on_click(cx.listener(|v, _, w, cx| v.toggle_review_pane(w, cx))),
-            )
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        ui::mark_press("review-toggle");
+                        v.toggle_review_pane(w, cx)
+                    })),
+            ))
             .child({
                 let entity = entity.clone();
-                menus::palette_button(cx).on_click(move |_, window, cx| {
-                    entity.update(cx, |view, cx| view.open_palette(window, cx));
-                })
+                ui::pulse(
+                    "command-palette",
+                    menus::palette_button(cx).on_click(move |_, window, cx| {
+                        ui::mark_press("command-palette");
+                        entity.update(cx, |view, cx| view.open_palette(window, cx));
+                    }),
+                )
             });
 
         div()
@@ -5643,14 +5700,19 @@ impl Review {
                         strip = strip.child(item.child(message));
                     }
                     strip.when(self.pane.deleted.is_some(), |bar| {
-                        bar.child(
+                        bar.child(ui::pulse(
+                            "undo-delete",
                             Button::new("undo-delete")
                                 .small()
+                                .outline()
                                 .label("Undo delete")
                                 .debug_selector(|| "undo-delete".into())
                                 .disabled(self.note_action_busy.is_some() || self.switching)
-                                .on_click(cx.listener(|v, _, _, cx| v.undo_delete(cx))),
-                        )
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    ui::mark_press("undo-delete");
+                                    v.undo_delete(cx)
+                                })),
+                        ))
                     })
                 }),
             )
@@ -5767,42 +5829,46 @@ impl Review {
                                         .truncate()
                                         .text_color(theme.muted_foreground)
                                         .child(format!(
-                                            "{} of {}  ·  {}",
+                                            "{} of {} · {}",
                                             i + 1,
                                             answers.len(),
                                             notes_ui::format_anchor_label(&note.anchor)
                                         )),
                                 )
-                                .child(
+                                .child(ui::pulse(
+                                    "prev-answer",
                                     Button::new("prev-answer")
                                         .small()
                                         .ghost()
                                         .label("Previous")
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.step_answer(true, cx)
-                                            }),
-                                        ),
-                                )
-                                .child(
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            ui::mark_press("prev-answer");
+                                            this.step_answer(true, cx)
+                                        })),
+                                ))
+                                .child(ui::pulse(
+                                    "next-answer",
                                     Button::new("next-answer")
                                         .small()
                                         .ghost()
                                         .label("Next")
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            ui::mark_press("next-answer");
                                             this.step_answer(false, cx)
                                         })),
-                                )
-                                .child(
+                                ))
+                                .child(ui::pulse(
+                                    "close-answers",
                                     Button::new("close-answers")
                                         .small()
                                         .ghost()
                                         .label("Close")
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            ui::mark_press("close-answers");
                                             this.answer_id = None;
                                             cx.notify();
                                         })),
-                                ),
+                                )),
                         )
                         .child(
                             div()
@@ -6008,14 +6074,17 @@ fn worktree_choices(
                 .min_w_0();
             for (ix, (path, label, active, tooltip)) in entries.into_iter().enumerate() {
                 let selector = format!("worktree-{ix}");
-                list = list.child(
-                    menus::choice(selector, label, active)
+                let press_for_click = selector.clone();
+                list = list.child(ui::pulse(
+                    &selector,
+                    menus::choice(selector.clone(), label, active)
                         .tooltip(tooltip)
                         .disabled(review.switching || active)
                         .on_click({
                             let entity = entity.clone();
                             let path = path.clone();
                             move |_, window, cx| {
+                                ui::mark_press(&press_for_click);
                                 entity.update(cx, |this, cx| {
                                     this.reset_comparison(window, cx);
                                     this.switch_worktree(
@@ -6026,13 +6095,16 @@ fn worktree_choices(
                                 });
                             }
                         }),
-                );
+                ));
             }
             content = content.child(list);
         }
         None => {
-            content = content.child(
+            content = content.child(ui::pulse(
+                "worktrees",
                 Button::new("worktrees")
+                    .small()
+                    .outline()
                     .label(if review.worktrees_loading {
                         "Loading worktrees…"
                     } else {
@@ -6042,10 +6114,11 @@ fn worktree_choices(
                     .on_click({
                         let entity = entity.clone();
                         move |_, _, cx| {
+                            ui::mark_press("worktrees");
                             entity.update(cx, |this, cx| this.load_worktrees(cx));
                         }
                     }),
-            );
+            ));
         }
     }
     content.into_any_element()
@@ -6399,12 +6472,15 @@ impl Render for Review {
                                 .border_b_1()
                                 .border_color(cx.theme().border)
                                 .child(self.setup.clone())
-                                .child(
+                                .child(ui::pulse(
+                                    "close-server-setup",
                                     Button::new("close-server-setup")
                                         .small()
-                                        .label("Close setup")
+                                        .ghost()
+                                        .label("Close")
                                         .debug_selector(|| "close-server-setup".into())
                                         .on_click(cx.listener(|this, _, _, cx| {
+                                            ui::mark_press("close-server-setup");
                                             this.setup_open = false;
                                             if this.composer.is_some() {
                                                 this.pending_focus_composer = true;
@@ -6413,7 +6489,7 @@ impl Render for Review {
                                             }
                                             cx.notify();
                                         })),
-                                ),
+                                )),
                         )
                         .child(div().flex_1().min_h_0().child(review))
                         .into_any_element()
@@ -11314,10 +11390,6 @@ mod tests {
             assert!(v.selection.is_some());
         });
         assert!(cx.debug_bounds("review-jump-stale").is_none());
-        click(cx, "review-delete-b");
-        assert_eq!(state.lock().unwrap().notes.len(), 3);
-        click(cx, "review-keep-b");
-        click(cx, "review-delete-a");
         click(cx, "review-delete-a");
         assert_eq!(state.lock().unwrap().notes.len(), 2);
         click(cx, "undo-delete");

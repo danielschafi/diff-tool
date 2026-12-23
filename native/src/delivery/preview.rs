@@ -1,8 +1,10 @@
 use super::*;
 use diff_tool_native::api::SendFailure;
+use diff_tool_native::ui::{mark_press, pulse};
 use diff_tool_native::wire::{
     DeliveryDestination, DeliveryPreviewResponse as Preview, SendBatchRequest, SendNoteRequest,
 };
+use gpui_kit::component::Selectable as _;
 
 #[derive(Default)]
 pub(super) struct Tray {
@@ -404,22 +406,30 @@ impl Tray {
             }
             content = content.child(div().mt_3().child(p.payload.clone()));
             actions = actions
-                .child(
+                .child(pulse(
+                    "delivery-back",
                     Button::new("delivery-back")
-                        .label("Back")
+                        .small()
+                        .ghost()
+                        .label("← Back")
                         .on_click(cx.listener(|view, _, _, cx| {
+                            mark_press("delivery-back");
                             if let Some(tray) = &mut view.delivery {
                                 tray.preview = None;
                                 tray.message.clear();
                                 cx.notify();
                             }
                         })),
-                )
-                .child(
+                ))
+                .child(pulse(
+                    "delivery-copy",
                     Button::new("delivery-copy")
+                        .small()
+                        .outline()
                         .debug_selector(|| "delivery-copy".into())
                         .label("Copy")
                         .on_click(cx.listener(|view, _, _, cx| {
+                            mark_press("delivery-copy");
                             let Some(tray) = &mut view.delivery else {
                                 return;
                             };
@@ -429,17 +439,18 @@ impl Tray {
                             tray.message = copy_prompt(p, cx);
                             cx.notify();
                         })),
-                );
+                ));
             if direct {
-                actions = actions.child(crate::menus::pulse(
+                actions = actions.child(pulse(
                     "delivery-send",
                     Button::new("delivery-send")
+                        .small()
                         .debug_selector(|| "delivery-send".into())
                         .primary()
                         .disabled(self.busy)
                         .label(format!("Send ({})", self.ids.len()))
                         .on_click(cx.listener(|view, _, _, cx| {
-                            crate::menus::mark_press("delivery-send");
+                            mark_press("delivery-send");
                             view.request_delivery(true, cx)
                         })),
                 ));
@@ -448,14 +459,16 @@ impl Tray {
                 "Copy to your agent"
             }
         } else if self.finished {
-            actions = actions.child(crate::menus::pulse(
+            actions = actions.child(pulse(
                 "delivery-recheck",
                 Button::new("delivery-recheck")
+                    .small()
+                    .outline()
                     .debug_selector(|| "delivery-recheck".into())
                     .label("Recheck saved status")
                     .disabled(self.busy || self.ids.is_empty())
                     .on_click(cx.listener(|view, _, _, cx| {
-                        crate::menus::mark_press("delivery-recheck");
+                        mark_press("delivery-recheck");
                         view.request_recheck(cx)
                     })),
             ));
@@ -471,6 +484,8 @@ impl Tray {
                     .or(note.anchor.old_line)
                     .map(|line| format!("{}:{line}", note.anchor.path))
                     .unwrap_or_else(|| note.anchor.path.clone());
+                let include_press_id = format!("include-{index}");
+                let include_press_for_click = include_press_id.clone();
                 content = content.child(
                     div()
                         .flex()
@@ -478,13 +493,17 @@ impl Tray {
                         .py_2()
                         .border_b_1()
                         .border_color(theme.border)
-                        .child(
+                        .child(pulse(
+                            &include_press_id,
                             Button::new(("include", index))
                                 .debug_selector(move || format!("include-{index}"))
                                 .small()
+                                .outline()
+                                .selected(selected)
                                 .label(if selected { "✓ Included" } else { "Include" })
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |view, _, _, cx| {
+                                    mark_press(&include_press_for_click);
                                     let Some(tray) = &mut view.delivery else {
                                         return;
                                     };
@@ -499,7 +518,7 @@ impl Tray {
                                     }
                                     cx.notify();
                                 })),
-                        )
+                        ))
                         .child(div().flex_1().min_w_0().child(format!(
                             "{location} · {}{}\n{}",
                             note.session_id.as_deref().unwrap_or("Clipboard"),
@@ -513,17 +532,24 @@ impl Tray {
                 );
             }
             actions = actions
-                .child(
+                .child(pulse(
+                    "delivery-copy-selected",
                     Button::new("delivery-copy-selected")
+                        .small()
                         .debug_selector(|| "delivery-copy-selected".into())
                         .primary()
                         .label(format!("Copy selected ({})", self.ids.len()))
                         .disabled(self.busy || self.ids.is_empty())
-                        .on_click(cx.listener(|view, _, _, cx| view.copy_drafts(cx))),
-                )
-                .child(crate::menus::pulse(
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            mark_press("delivery-copy-selected");
+                            view.copy_drafts(cx)
+                        })),
+                ))
+                .child(pulse(
                     "delivery-preview",
                     Button::new("delivery-preview")
+                        .small()
+                        .outline()
                         .debug_selector(|| "delivery-preview".into())
                         .label(
                             if self.drafts.iter().any(|n| {
@@ -537,7 +563,7 @@ impl Tray {
                         )
                         .disabled(self.busy || self.ids.is_empty())
                         .on_click(cx.listener(|view, _, _, cx| {
-                            crate::menus::mark_press("delivery-preview");
+                            mark_press("delivery-preview");
                             view.request_delivery(false, cx)
                         })),
                 ));
@@ -554,12 +580,16 @@ impl Tray {
             .child(div().text_lg().child(title))
             .child(content)
             .child(
-                actions.child(
+                actions.child(pulse(
+                    "delivery-close",
                     Button::new("delivery-close")
+                        .small()
+                        .ghost()
                         .debug_selector(|| "delivery-close".into())
                         .label("Close")
                         .disabled(self.busy)
                         .on_click(cx.listener(|view, _, _, cx| {
+                            mark_press("delivery-close");
                             if view.delivery.as_ref().is_some_and(|t| t.busy) {
                                 return;
                             }
@@ -568,7 +598,7 @@ impl Tray {
                             view.sync_poll_scope(false, cx);
                             cx.notify();
                         })),
-                ),
+                )),
             )
     }
 }

@@ -1,3 +1,4 @@
+use diff_tool_native::ui::{mark_press, pulse};
 use diff_tool_native::wire::NoteMode;
 use gpui::prelude::*;
 use gpui::{
@@ -363,7 +364,8 @@ impl Render for Composer {
                                     .min_w_0()
                                     .flex_wrap()
                                     .gap_1()
-                                    .child(
+                                    .child(pulse(
+                                        "composer-request-change",
                                         Button::new("composer-request-change")
                                             .small()
                                             .outline()
@@ -371,10 +373,12 @@ impl Render for Composer {
                                             .selected(mode == Mode::Change)
                                             .disabled(saving)
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                mark_press("composer-request-change");
                                                 this.on_mode_click(&[0], window, cx);
                                             })),
-                                    )
-                                    .child(
+                                    ))
+                                    .child(pulse(
+                                        "composer-ask-clarification",
                                         Button::new("composer-ask-clarification")
                                             .small()
                                             .outline()
@@ -382,9 +386,10 @@ impl Render for Composer {
                                             .selected(mode == Mode::Ask)
                                             .disabled(saving)
                                             .on_click(cx.listener(|this, _, window, cx| {
+                                                mark_press("composer-ask-clarification");
                                                 this.on_mode_click(&[1], window, cx);
                                             })),
-                                    ),
+                                    )),
                             )
                             .children(self.anchor_label.as_ref().map(|label| {
                                 div()
@@ -443,15 +448,19 @@ impl Render for Composer {
                             .child(message),
                     )
                     .children(ambiguous.then(|| {
-                        Button::new("composer-reload-notes")
-                            .small()
-                            .outline()
-                            .label("Reload notes")
-                            .disabled(saving)
-                            .debug_selector(|| "composer-reload-notes".into())
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(ComposerEvent::ReloadNotes);
-                            }))
+                        pulse(
+                            "composer-reload-notes",
+                            Button::new("composer-reload-notes")
+                                .small()
+                                .outline()
+                                .label("Reload notes")
+                                .disabled(saving)
+                                .debug_selector(|| "composer-reload-notes".into())
+                                .on_click(cx.listener(|_, _, _, cx| {
+                                    mark_press("composer-reload-notes");
+                                    cx.emit(ComposerEvent::ReloadNotes);
+                                })),
+                        )
                     }))
             }))
             .children(self.confirm_discard.then(|| {
@@ -481,7 +490,8 @@ impl Render for Composer {
                             .flex_wrap()
                             .items_center()
                             .gap_1()
-                            .child(
+                            .child(pulse(
+                                "composer-keep-editing",
                                 Button::new("composer-keep-editing")
                                     .small()
                                     .outline()
@@ -489,13 +499,15 @@ impl Render for Composer {
                                     .disabled(saving)
                                     .debug_selector(|| "composer-keep-editing".into())
                                     .on_click(cx.listener(|this, _, window, cx| {
+                                        mark_press("composer-keep-editing");
                                         this.confirm_discard = false;
                                         this.focus_input(window, cx);
                                         cx.emit(ComposerEvent::KeepEditing);
                                         cx.notify();
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(pulse(
+                                "composer-discard",
                                 Button::new("composer-discard")
                                     .small()
                                     .danger()
@@ -503,9 +515,10 @@ impl Render for Composer {
                                     .disabled(saving)
                                     .debug_selector(|| "composer-discard".into())
                                     .on_click(cx.listener(|_, _, _, cx| {
+                                        mark_press("composer-discard");
                                         cx.emit(ComposerEvent::ConfirmDiscard);
                                     })),
-                            ),
+                            )),
                     )
             }))
             .child(
@@ -531,18 +544,23 @@ impl Render for Composer {
                             .items_center()
                             .gap_2()
                             .children(editing.then(|| {
-                                Button::new("composer-delete")
-                                    .small()
-                                    .ghost()
-                                    .danger()
-                                    .label("Delete")
-                                    .disabled(saving)
-                                    .debug_selector(|| "composer-delete".into())
-                                    .on_click(cx.listener(|_, _, _, cx| {
-                                        cx.emit(ComposerEvent::Delete);
-                                    }))
+                                pulse(
+                                    "composer-delete",
+                                    Button::new("composer-delete")
+                                        .small()
+                                        .ghost()
+                                        .danger()
+                                        .label("Delete")
+                                        .disabled(saving)
+                                        .debug_selector(|| "composer-delete".into())
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            mark_press("composer-delete");
+                                            cx.emit(ComposerEvent::Delete);
+                                        })),
+                                )
                             }))
-                            .child(
+                            .child(pulse(
+                                "composer-cancel",
                                 Button::new("composer-cancel")
                                     .small()
                                     .outline()
@@ -550,10 +568,12 @@ impl Render for Composer {
                                     .disabled(saving)
                                     .debug_selector(|| "composer-cancel".into())
                                     .on_click(cx.listener(|_, _, _, cx| {
+                                        mark_press("composer-cancel");
                                         cx.emit(ComposerEvent::Cancel);
                                     })),
-                            )
-                            .child(
+                            ))
+                            .child(pulse(
+                                "composer-save",
                                 Button::new("composer-save")
                                     .small()
                                     .primary()
@@ -561,9 +581,10 @@ impl Render for Composer {
                                     .disabled(saving || ambiguous || !has_text)
                                     .debug_selector(|| "composer-save".into())
                                     .on_click(cx.listener(|_, _, _, cx| {
+                                        mark_press("composer-save");
                                         cx.emit(ComposerEvent::SaveDraft);
                                     })),
-                            ),
+                            )),
                     ),
             )
     }

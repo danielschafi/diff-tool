@@ -1,36 +1,6 @@
 use super::*;
-use gpui::AnimationExt as _;
-use gpui_kit::component::{Theme, ThemeMode};
-
-thread_local! {
-    // Last pressed action and its press count. The UI is single-threaded.
-    static PRESS: std::cell::RefCell<(String, u64)> = const { std::cell::RefCell::new((String::new(), 0)) };
-}
-
-/// Record a press on `id` so `pulse` plays a short feedback animation.
-pub(super) fn mark_press(id: &str) {
-    PRESS.with(|press| {
-        let mut press = press.borrow_mut();
-        press.0 = id.to_owned();
-        press.1 += 1;
-    });
-}
-
-/// Wrap `el` in a 240 ms dip-and-recover animation right after `mark_press(id)`.
-pub(super) fn pulse(id: &str, el: impl IntoElement + 'static) -> gpui::AnyElement {
-    let (key, seq) = PRESS.with(|press| press.borrow().clone());
-    if seq == 0 || key != id {
-        return el.into_any_element();
-    }
-    div()
-        .child(el)
-        .with_animation(
-            gpui::SharedString::from(format!("press-{id}-{seq}")),
-            gpui::Animation::new(std::time::Duration::from_millis(240)),
-            |this, t| this.opacity(0.45 + 0.55 * t),
-        )
-        .into_any_element()
-}
+pub(super) use diff_tool_native::ui::{mark_press, pulse};
+use gpui_kit::component::{Selectable as _, Theme, ThemeMode};
 
 pub(super) fn set_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
     Theme::change(mode, Some(window), cx);
@@ -234,15 +204,23 @@ pub(super) fn sessions(
         .count();
     let copy_entity = entity.clone();
     let mut content = panel("delivery-picker-content")
-        .child(
+        .child(pulse(
+            "copy-drafts-menu",
             choice(
                 "copy-drafts-menu".into(),
-                format!("Copy all drafts ({drafts})"),
+                if review.copy_drafts_task.is_some() {
+                    "Copying…".into()
+                } else {
+                    format!("Copy all drafts ({drafts})")
+                },
                 false,
             )
             .disabled(drafts == 0 || review.switching || review.copy_drafts_task.is_some())
-            .on_click(move |_, _, cx| copy_entity.update(cx, |view, cx| view.copy_drafts(cx))),
-        )
+            .on_click(move |_, _, cx| {
+                mark_press("copy-drafts-menu");
+                copy_entity.update(cx, |view, cx| view.copy_drafts(cx));
+            }),
+        ))
         .child(heading("Destination for new drafts", cx));
     let mut destinations = vec![(
         SelectedSession::Manual,
@@ -390,18 +368,20 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
                     .items_center()
                     .gap_2()
                     .mb_2()
-                    .child(
+                    .child(pulse(
+                        "back-to-compare",
                         Button::new("back-to-compare")
                             .small()
                             .ghost()
                             .label("← Back")
                             .on_click(move |_, _, cx| {
+                                mark_press("back-to-compare");
                                 back.update(cx, |view, cx| {
                                     view.picking_ref = None;
                                     cx.notify();
                                 })
                             }),
-                    )
+                    ))
                     .child(title),
             )
             .child(Input::new(&review.ref_input).aria_label(title));
@@ -464,15 +444,18 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
                 &press_id,
                 div()
                     .id(("ref-chip", ix))
+                    .role(gpui::Role::Button)
+                    .aria_label(item.name.clone())
                     .debug_selector(move || format!("ref-chip-{ix}"))
                     .w_full()
                     .min_w_0()
                     .px_2()
                     .py_1p5()
                     .cursor_pointer()
-                    .rounded_md()
+                    .rounded(theme.radius)
                     .when(selected, |row| row.bg(theme.accent))
                     .hover(|s| s.bg(theme.accent))
+                    .active(|s| s.opacity(0.6))
                     .child(
                         div()
                             .flex()
@@ -520,7 +503,8 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
             } else {
                 "Compare changes"
             })
-            .child(
+            .child(pulse(
+                "switch-picker",
                 Button::new("switch-picker")
                     .small()
                     .ghost()
@@ -531,12 +515,13 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
                         "Switch worktree…"
                     })
                     .on_click(move |_, _, cx| {
+                        mark_press("switch-picker");
                         toggle.update(cx, |view, cx| {
                             view.show_worktrees = !view.show_worktrees;
                             cx.notify();
                         })
                     }),
-            ),
+            )),
     );
     if review.show_worktrees {
         return worktree_choices(entity, loaded, content, cx);
@@ -555,40 +540,47 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
         (DiffSource::Commit, "Commit"),
     ] {
         let entity = entity.clone();
+        let press_id = format!("compare-{name}");
+        let press_for_click = press_id.clone();
         modes = modes.child(
-            Button::new(name)
-                .small()
-                .flex_1()
-                .label(name)
-                .when(mode == source, |button| button.primary())
-                .debug_selector(move || format!("compare-{name}"))
-                .on_click(move |_, window, cx| {
-                    if mode == source {
-                        return;
-                    }
-                    entity.update(cx, |view, cx| {
-                        let drafts = &mut view.comparison_drafts;
-                        drafts.push((
-                            source,
-                            view.target_input.read(cx).value(),
-                            view.base_input.read(cx).value(),
-                        ));
-                        let (target, base) = drafts
-                            .iter()
-                            .position(|d| d.0 == mode)
-                            .map(|ix| {
-                                let (_, target, base) = drafts.swap_remove(ix);
-                                (target, base)
-                            })
-                            .unwrap_or_default();
-                        view.target_input
-                            .update(cx, |input, cx| input.set_value(target, window, cx));
-                        view.base_input
-                            .update(cx, |input, cx| input.set_value(base, window, cx));
-                        view.compare_source = Some(mode);
-                        cx.notify();
-                    })
-                }),
+            div().flex_1().min_w_0().child(pulse(
+                &press_id,
+                Button::new(name)
+                    .small()
+                    .outline()
+                    .w_full()
+                    .selected(mode == source)
+                    .label(name)
+                    .debug_selector(move || format!("compare-{name}"))
+                    .on_click(move |_, window, cx| {
+                        mark_press(&press_for_click);
+                        if mode == source {
+                            return;
+                        }
+                        entity.update(cx, |view, cx| {
+                            let drafts = &mut view.comparison_drafts;
+                            drafts.push((
+                                source,
+                                view.target_input.read(cx).value(),
+                                view.base_input.read(cx).value(),
+                            ));
+                            let (target, base) = drafts
+                                .iter()
+                                .position(|d| d.0 == mode)
+                                .map(|ix| {
+                                    let (_, target, base) = drafts.swap_remove(ix);
+                                    (target, base)
+                                })
+                                .unwrap_or_default();
+                            view.target_input
+                                .update(cx, |input, cx| input.set_value(target, window, cx));
+                            view.base_input
+                                .update(cx, |input, cx| input.set_value(base, window, cx));
+                            view.compare_source = Some(mode);
+                            cx.notify();
+                        })
+                    }),
+            )),
         );
     }
     content = content.child(modes);
@@ -605,12 +597,15 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
                         .min_w_0()
                         .child(Input::new(input).aria_label(title)),
                 )
-                .child(
+                .child(pulse(
+                    id,
                     Button::new(id)
                         .debug_selector(move || id.to_string())
                         .small()
+                        .outline()
                         .label("Choose…")
                         .on_click(move |_, window, cx| {
+                            mark_press(id);
                             entity.update(cx, |view, cx| {
                                 view.picking_ref = Some(role);
                                 view.ref_input
@@ -620,7 +615,7 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
                                 cx.notify();
                             })
                         }),
-                ),
+                )),
         )
     };
     if source != DiffSource::Worktree {
@@ -648,10 +643,11 @@ pub(super) fn comparison(entity: &Entity<Review>, window: &Window, cx: &App) -> 
             &review.base_input,
             "choose-base",
         ))
-        .child(crate::menus::pulse(
+        .child(pulse(
             "apply-comparison",
             Button::new("apply-comparison")
                 .debug_selector(|| "apply-comparison".into())
+                .small()
                 .primary()
                 .w_full()
                 .label("Apply comparison")

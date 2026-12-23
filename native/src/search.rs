@@ -1,4 +1,5 @@
 use super::*;
+use diff_tool_native::ui::{mark_press, pulse};
 
 #[derive(Default)]
 pub(super) struct Search {
@@ -196,27 +197,41 @@ impl Review {
                     .aria_label(label.clone())
                     .child(label),
             )
-            .child(
+            .child(pulse(
+                "search-prev",
                 Button::new("search-prev")
                     .disabled(disabled)
                     .small()
+                    .outline()
                     .label("Previous")
-                    .on_click(cx.listener(|view, _, _, cx| view.step_search(true, cx))),
-            )
-            .child(
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        mark_press("search-prev");
+                        view.step_search(true, cx);
+                    })),
+            ))
+            .child(pulse(
+                "search-next",
                 Button::new("search-next")
                     .disabled(disabled)
                     .small()
+                    .outline()
                     .label("Next")
-                    .on_click(cx.listener(|view, _, _, cx| view.step_search(false, cx))),
-            )
-            .child(
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        mark_press("search-next");
+                        view.step_search(false, cx);
+                    })),
+            ))
+            .child(pulse(
+                "search-close",
                 Button::new("search-close")
                     .small()
                     .ghost()
                     .label("Close")
-                    .on_click(cx.listener(|view, _, window, cx| view.close_search(window, cx))),
-            )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        mark_press("search-close");
+                        view.close_search(window, cx);
+                    })),
+            ))
             .into_any_element()
     }
 }

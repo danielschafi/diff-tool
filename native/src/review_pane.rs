@@ -1,6 +1,8 @@
 //! A second view of the current review's saved notes. All mutations use the
 //! same editor, delivery preview and server IDs as the inline view.
 use super::*;
+use diff_tool_native::ui::{mark_press, pulse};
+use gpui_kit::component::h_flex;
 
 pub(super) fn width(preferred: Option<u16>, available: f32) -> f32 {
     f32::from(preferred.unwrap_or(344)).clamp(300., (available - 500.).clamp(300., 640.))
@@ -13,7 +15,6 @@ pub(super) struct Pane {
     pub(super) deleted: Option<Note>,
     pub(super) resizing: bool,
     scroll: gpui::ScrollHandle,
-    confirm_delete: Option<String>,
     expanded_history: std::collections::HashSet<String>,
 }
 
@@ -131,7 +132,6 @@ impl Review {
 
     pub(super) fn toggle_review_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pane.open = !self.pane.open;
-        self.pane.confirm_delete = None;
         self.answer_id = None;
         if self.composer.is_none() {
             self.diff_focus.focus(window, cx);
@@ -168,7 +168,6 @@ impl Review {
         });
         self.read_reply(id, cx);
         self.pane.selected = Some(id.to_owned());
-        self.pane.confirm_delete = None;
         self.pane.open = wide;
         self.diff_focus.focus(window, cx);
         cx.notify();
@@ -199,7 +198,6 @@ impl Review {
             self.pane.expanded_history.insert(id.to_owned());
             self.read_reply(id, cx);
             self.pane.selected = Some(id.to_owned());
-            self.pane.confirm_delete = None;
             cx.notify();
         }
     }
@@ -242,6 +240,7 @@ impl Review {
                 NoteMode::Ask => n.answer.as_ref().or(n.reply.as_ref()),
                 NoteMode::Change => n.reply.as_ref().or(n.answer.as_ref()),
             };
+            let (mode_tag, status_tag) = notes_ui::render_note_badges(n, cx);
             let mut card = div()
                 .mb_2()
                 .w_full()
@@ -259,20 +258,21 @@ impl Review {
                     theme.border
                 })
                 .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!(
-                            "{} · {}",
-                            notes_ui::mode_badge_label(n.mode),
-                            notes_ui::status_badge_label(n)
-                        )),
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(mode_tag)
+                        .child(status_tag),
                 );
             if detached && reply.is_some() && !self.is_unread(n) {
                 let expanded = self.pane.expanded_history.contains(&id);
                 let history_id = id.clone();
-                card = card.child(
-                    Button::new(format!("earlier-{id}"))
+                let press_id = format!("earlier-{id}");
+                let press_for_click = press_id.clone();
+                card = card.child(pulse(
+                    &press_id,
+                    Button::new(press_id.clone())
                         .small()
                         .ghost()
                         .tooltip(label.clone())
@@ -286,12 +286,13 @@ impl Review {
                             format!("Earlier code · {label}")
                         }))
                         .on_click(cx.listener(move |v, _, _, cx| {
+                            mark_press(&press_for_click);
                             if !v.pane.expanded_history.remove(&history_id) {
                                 v.pane.expanded_history.insert(history_id.clone());
                             }
                             cx.notify();
                         })),
-                );
+                ));
                 if !expanded {
                     list = list.child(card.child(div().text_sm().truncate().child(n.body.clone())));
                     continue;
@@ -303,8 +304,17 @@ impl Review {
                     .when_some(n.anchor.original_text.as_ref(), |c, t| {
                         c.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .px_2()
+                                .py_1()
+                                .rounded(theme.radius)
+                                .bg(theme.muted.opacity(0.3))
+                                .border_1()
+                                .border_color(theme.border)
                                 .text_xs()
                                 .font_family(theme.mono_font_family.clone())
+                                .text_color(theme.muted_foreground)
                                 .child(t.clone()),
                         )
                     })
@@ -316,6 +326,8 @@ impl Review {
                     n.body,
                     reply.map_or("", String::as_str)
                 );
+                let go_press_id = format!("review-go-{}", n.id);
+                let go_press_for_click = go_press_id.clone();
                 card = card
                     .child(
                         div()
@@ -327,8 +339,9 @@ impl Review {
                             }))
                             .child(div().text_sm().child(n.body.clone())),
                     )
-                    .child(
-                        Button::new(format!("review-go-{}", n.id))
+                    .child(pulse(
+                        &go_press_id,
+                        Button::new(go_press_id.clone())
                             .small()
                             .ghost()
                             .accessibility_label(accessible)
@@ -342,15 +355,22 @@ impl Review {
                             )
                             .on_click({
                                 let id = n.id.clone();
-                                cx.listener(move |v, _, w, cx| v.jump_to_note(&id, wide, w, cx))
+                                cx.listener(move |v, _, w, cx| {
+                                    mark_press(&go_press_for_click);
+                                    v.jump_to_note(&id, wide, w, cx)
+                                })
                             }),
-                    );
+                    ));
             }
             if let Some(reply) = reply {
                 let id = n.id.clone();
                 let read_id = id.clone();
                 let hide_id = id.clone();
                 let unread = self.is_unread(n);
+                let read_press_id = format!("read-{read_id}");
+                let read_press_for_click = read_press_id.clone();
+                let hide_press_id = format!("hide-{hide_id}");
+                let hide_press_for_click = hide_press_id.clone();
                 let controls = div()
                     .flex()
                     .items_center()
@@ -374,8 +394,9 @@ impl Review {
                             .flex()
                             .gap_1()
                             .when(unread, |bar| {
-                                bar.child(
-                                    Button::new(format!("read-{read_id}"))
+                                bar.child(pulse(
+                                    &read_press_id,
+                                    Button::new(read_press_id.clone())
                                         .small()
                                         .ghost()
                                         .label("Mark read")
@@ -384,12 +405,14 @@ impl Review {
                                             move || format!("read-{id}")
                                         })
                                         .on_click(cx.listener(move |v, _, _, cx| {
+                                            mark_press(&read_press_for_click);
                                             v.read_reply(&read_id, cx)
                                         })),
-                                )
+                                ))
                             })
-                            .child(
-                                Button::new(format!("hide-{hide_id}"))
+                            .child(pulse(
+                                &hide_press_id,
+                                Button::new(hide_press_id.clone())
                                     .small()
                                     .ghost()
                                     .label("Hide")
@@ -397,10 +420,11 @@ impl Review {
                                         let id = hide_id.clone();
                                         move || format!("hide-{id}")
                                     })
-                                    .on_click(
-                                        cx.listener(move |v, _, _, cx| v.hide_reply(&hide_id, cx)),
-                                    ),
-                            ),
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        mark_press(&hide_press_for_click);
+                                        v.hide_reply(&hide_id, cx)
+                                    })),
+                            )),
                     );
                 card = card.child(
                     div()
@@ -429,69 +453,71 @@ impl Review {
                 let edit_id = id.clone();
                 let copy_id = id.clone();
                 let preview_id = id.clone();
-                let confirming = self.pane.confirm_delete.as_ref() == Some(&id);
-                let mut actions = div().flex().flex_wrap().gap_1();
-                if confirming {
-                    actions = actions.child(
-                        Button::new(format!("review-keep-{id}"))
+                let edit_press_id = format!("review-edit-{id}");
+                let edit_press_for_click = edit_press_id.clone();
+                let copy_press_id = format!("review-copy-{id}");
+                let copy_press_for_click = copy_press_id.clone();
+                let preview_press_id = format!("review-preview-{id}");
+                let preview_press_for_click = preview_press_id.clone();
+                let delete_press_id = format!("review-delete-{id}");
+                let delete_press_for_click = delete_press_id.clone();
+                let mut actions = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(pulse(
+                        &edit_press_id,
+                        Button::new(edit_press_id.clone())
                             .small()
-                            .label("Keep")
+                            .outline()
+                            .label("Edit")
+                            .disabled(busy)
                             .debug_selector({
                                 let id = id.clone();
-                                move || format!("review-keep-{id}")
+                                move || format!("review-edit-{id}")
                             })
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.pane.confirm_delete = None;
-                                cx.notify()
+                            .on_click(cx.listener(move |v, _, w, cx| {
+                                mark_press(&edit_press_for_click);
+                                if let Some(note) =
+                                    v.notes.iter().find(|n| n.id == edit_id).cloned()
+                                {
+                                    v.open_composer_for_edit(note, w, cx);
+                                }
                             })),
-                    );
-                } else {
-                    actions = actions
-                        .child(
-                            Button::new(format!("review-edit-{id}"))
-                                .small()
-                                .label("Edit")
-                                .disabled(busy)
-                                .debug_selector({
-                                    let id = id.clone();
-                                    move || format!("review-edit-{id}")
-                                })
-                                .on_click(cx.listener(move |v, _, w, cx| {
-                                    if let Some(note) =
-                                        v.notes.iter().find(|n| n.id == edit_id).cloned()
-                                    {
-                                        v.open_composer_for_edit(note, w, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new(format!("review-copy-{id}"))
-                                .small()
-                                .label("Copy")
-                                .disabled(busy || detached)
-                                .debug_selector({
-                                    let id = id.clone();
-                                    move || format!("review-copy-{id}")
-                                })
-                                .on_click(
-                                    cx.listener(move |v, _, _, cx| v.copy_one_draft(&copy_id, cx)),
-                                ),
-                        );
-                    if n.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
-                        actions = actions.child(
-                            Button::new(format!("review-preview-{id}"))
-                                .small()
-                                .label("Preview send")
-                                .disabled(busy || detached)
-                                .debug_selector({
-                                    let id = id.clone();
-                                    move || format!("review-preview-{id}")
-                                })
-                                .on_click(cx.listener(move |v, _, _, cx| {
-                                    v.preview_one_draft(&preview_id, cx)
-                                })),
-                        );
-                    }
+                    ))
+                    .child(pulse(
+                        &copy_press_id,
+                        Button::new(copy_press_id.clone())
+                            .small()
+                            .outline()
+                            .label("Copy")
+                            .disabled(busy || detached)
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("review-copy-{id}")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                mark_press(&copy_press_for_click);
+                                v.copy_one_draft(&copy_id, cx)
+                            })),
+                    ));
+                if n.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                    actions = actions.child(pulse(
+                        &preview_press_id,
+                        Button::new(preview_press_id.clone())
+                            .small()
+                            .outline()
+                            .label("Preview send")
+                            .disabled(busy || detached)
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("review-preview-{id}")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                mark_press(&preview_press_for_click);
+                                v.preview_one_draft(&preview_id, cx)
+                            })),
+                    ));
                 }
                 card =
                     card.child(div().text_xs().text_color(theme.muted_foreground).child(
@@ -506,27 +532,23 @@ impl Review {
                         },
                     ))
                     .child(
-                        actions.child(
-                            Button::new(format!("review-delete-{id}"))
+                        actions.child(pulse(
+                            &delete_press_id,
+                            Button::new(delete_press_id.clone())
                                 .small()
                                 .ghost()
                                 .danger()
                                 .disabled(busy)
-                                .label(if confirming { "Delete draft" } else { "Delete" })
+                                .label("Delete")
                                 .debug_selector({
                                     let id = id.clone();
                                     move || format!("review-delete-{id}")
                                 })
                                 .on_click(cx.listener(move |v, _, _, cx| {
-                                    if confirming {
-                                        v.pane.confirm_delete = None;
-                                        v.delete_note(id.clone(), cx)
-                                    } else {
-                                        v.pane.confirm_delete = Some(id.clone());
-                                        cx.notify()
-                                    }
+                                    mark_press(&delete_press_for_click);
+                                    v.delete_note(id.clone(), cx)
                                 })),
-                        ),
+                        )),
                     );
             }
             list = list.child(card);
@@ -559,22 +581,31 @@ impl Review {
                     .when(
                         !wide && self.notes.iter().any(|n| n.status == NoteStatus::Draft),
                         |bar| {
-                            bar.child(
+                            bar.child(pulse(
+                                "pane-batch",
                                 Button::new("pane-batch")
                                     .small()
+                                    .outline()
                                     .label("Batch")
                                     .disabled(busy)
-                                    .on_click(cx.listener(|v, _, _, cx| v.open_delivery(cx))),
-                            )
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        mark_press("pane-batch");
+                                        v.open_delivery(cx)
+                                    })),
+                            ))
                         },
                     )
-                    .child(
+                    .child(pulse(
+                        "review-close",
                         Button::new("review-close")
                             .small()
                             .ghost()
                             .label("Close")
-                            .on_click(cx.listener(|v, _, w, cx| v.toggle_review_pane(w, cx))),
-                    ),
+                            .on_click(cx.listener(|v, _, w, cx| {
+                                mark_press("review-close");
+                                v.toggle_review_pane(w, cx)
+                            })),
+                    )),
             )
             .when(
                 self.loaded
@@ -582,14 +613,18 @@ impl Review {
                     .and_then(|l| l.hidden(&self.store))
                     .is_some_and(|ids| !ids.is_empty()),
                 |pane| {
-                    pane.child(
+                    pane.child(pulse(
+                        "restore-hidden",
                         Button::new("restore-hidden")
                             .small()
                             .ghost()
                             .label("Restore hidden replies")
                             .debug_selector(|| "restore-hidden".into())
-                            .on_click(cx.listener(|v, _, _, cx| v.set_answers_hidden(false, cx))),
-                    )
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                mark_press("restore-hidden");
+                                v.set_answers_hidden(false, cx)
+                            })),
+                    ))
                 },
             )
             .child(list)

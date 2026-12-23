@@ -2,6 +2,8 @@
 
 The default window accepts a local review link. It reads from the service and stores review preferences and marks locally. Only `--benchmark` opens the synthetic review and test composer. Neither mode sends feedback.
 
+See [DESIGN.md](DESIGN.md) for the native UI design system, button hierarchy, motion rules, and formatting conventions.
+
 ## Clean release build
 
 Start with a fresh checkout of the GPUI branch and an empty `native/target`. Install Git and [rustup](https://rustup.rs/). Use the standard Cargo directories. No local `setup.sh`, Node installation or service is needed to build.

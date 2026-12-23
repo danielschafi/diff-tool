@@ -246,12 +246,9 @@ pub struct NoteCardProps<'a> {
     pub on_cancel_queued: Option<NoteCallback>,
 }
 
-/// Render a saved note card beneath a diff line or in `"Notes on earlier code"`.
-pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    let note = props.note;
-    let is_draft = note.status == NoteStatus::Draft;
-    let is_queued = note.status == NoteStatus::Queued;
+/// Render the canonical `(mode, status)` badge pair shared by inline note
+/// cards and the Review pane.
+pub fn render_note_badges(note: &Note, _cx: &App) -> (Tag, Tag) {
     let mode_tag = match note.mode {
         NoteMode::Change => Tag::secondary()
             .outline()
@@ -274,6 +271,16 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
             NoteStatus::Error => Tag::danger().small().child(status_label),
         }
     };
+    (mode_tag, status_tag)
+}
+
+/// Render a saved note card beneath a diff line or in `"Notes on earlier code"`.
+pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let note = props.note;
+    let is_draft = note.status == NoteStatus::Draft;
+    let is_queued = note.status == NoteStatus::Queued;
+    let (mode_tag, status_tag) = render_note_badges(note, cx);
 
     let mut header = h_flex()
         .w_full()
@@ -308,53 +315,77 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         let mut actions = h_flex().items_center().gap_1();
         if let Some(on_send) = props.on_send {
             let note_id = note.id.clone();
-            actions = actions.child(
-                Button::new(format!("note-send-{}", note.id))
+            let press_id = format!("note-send-{}", note.id);
+            let press_for_click = press_id.clone();
+            actions = actions.child(crate::ui::pulse(
+                &press_id,
+                Button::new(press_id.clone())
                     .small()
                     .outline()
                     .label(props.send_label.unwrap_or("Preview send"))
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-send-{note_id}"))
-                    .on_click(move |_, window, cx| on_send(window, cx)),
-            );
+                    .on_click(move |_, window, cx| {
+                        crate::ui::mark_press(&press_for_click);
+                        on_send(window, cx);
+                    }),
+            ));
         }
         if let Some(on_edit) = props.on_edit {
             let note_id = note.id.clone();
-            actions = actions.child(
-                Button::new(format!("note-edit-{}", note.id))
+            let press_id = format!("note-edit-{}", note.id);
+            let press_for_click = press_id.clone();
+            actions = actions.child(crate::ui::pulse(
+                &press_id,
+                Button::new(press_id.clone())
                     .small()
                     .outline()
                     .label("Edit")
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-edit-{note_id}"))
-                    .on_click(move |_, window, cx| on_edit(window, cx)),
-            );
+                    .on_click(move |_, window, cx| {
+                        crate::ui::mark_press(&press_for_click);
+                        on_edit(window, cx);
+                    }),
+            ));
         }
         if let Some(on_delete) = props.on_delete {
             let note_id = note.id.clone();
-            actions = actions.child(
-                Button::new(format!("note-delete-{}", note.id))
+            let press_id = format!("note-delete-{}", note.id);
+            let press_for_click = press_id.clone();
+            actions = actions.child(crate::ui::pulse(
+                &press_id,
+                Button::new(press_id.clone())
                     .small()
                     .ghost()
                     .danger()
                     .label("Delete")
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-delete-{note_id}"))
-                    .on_click(move |_, window, cx| on_delete(window, cx)),
-            );
+                    .on_click(move |_, window, cx| {
+                        crate::ui::mark_press(&press_for_click);
+                        on_delete(window, cx);
+                    }),
+            ));
         }
         header = header.child(actions);
     } else if is_queued && let Some(on_cancel) = props.on_cancel_queued {
         let note_id = note.id.clone();
-        header = header.child(
-            Button::new(format!("note-cancel-{}", note.id))
+        let press_id = format!("note-cancel-{}", note.id);
+        let press_for_click = press_id.clone();
+        header = header.child(crate::ui::pulse(
+            &press_id,
+            Button::new(press_id.clone())
                 .small()
                 .outline()
                 .label("Cancel queued send")
                 .disabled(props.busy)
                 .debug_selector(move || format!("note-cancel-{note_id}"))
-                .on_click(move |_, window, cx| on_cancel(window, cx)),
-        );
+                .on_click(move |_, window, cx| {
+                    crate::ui::mark_press(&press_for_click);
+                    on_cancel(window, cx);
+                }),
+        ));
     }
 
     let mut card = v_flex()
@@ -370,7 +401,7 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         .rounded(theme.radius)
         .border_1()
         .border_color(if props.active {
-            theme.success
+            theme.primary
         } else {
             theme.border
         })

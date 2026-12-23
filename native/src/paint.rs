@@ -76,7 +76,7 @@ pub fn row(diff: &DiffResponse, row: Row, view: RowView<'_>, cx: &App) -> AnyEle
 /// The browser spells out only A/D/R and falls back to "M" for every other
 /// status, so binary files are labelled "M" there too
 /// (client/src/App.tsx `statusLabel`).
-fn status_letter(status: FileStatus) -> &'static str {
+pub fn status_letter(status: FileStatus) -> &'static str {
     match status {
         FileStatus::Added => "A",
         FileStatus::Deleted => "D",
@@ -139,9 +139,9 @@ fn file_row(file: Option<&DiffFile>, highlights: Option<&Highlights>, cx: &App) 
         .child(path.to_string());
     header = header.child(path);
     let added = div().flex_none().text_color(theme.success);
-    header = header.child(added.child(format!("+{}", file.additions)));
+    header = header.child(added.child(crate::ui::format_additions(file.additions)));
     let removed = div().flex_none().text_color(theme.danger);
-    header = header.child(removed.child(format!("-{}", file.deletions)));
+    header = header.child(removed.child(crate::ui::format_deletions(file.deletions)));
     el = el.child(header);
     if let Some(images) = highlights.and_then(|h| h.previews.get(&file.id)) {
         el = el.child(
@@ -291,16 +291,19 @@ fn action_slot(
     slot.child(
         div()
             .id(selector.clone())
+            .role(gpui::Role::Button)
+            .aria_label("Add review note")
             .debug_selector(move || selector)
             .size_full()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
+            .rounded(theme.radius)
             .opacity(0.)
             .bg(theme.muted_foreground.opacity(0.22))
             .group_hover(COMMENT_GROUP, |s| s.opacity(1.))
             .hover(|s| s.opacity(1.).bg(theme.muted_foreground.opacity(0.35)))
+            .active(|s| s.opacity(0.6))
             .cursor_pointer()
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();

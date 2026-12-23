@@ -1,4 +1,5 @@
 //! Desktop-only installation. The review service never accepts setup requests.
+use diff_tool_native::ui::{mark_press, pulse};
 use gpui::{Context, Entity, Focusable as _, Render, Window, div, prelude::*, px};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _,
@@ -359,47 +360,67 @@ impl Setup {
                         div()
                             .flex()
                             .gap_1()
-                            .child(
+                            .child(pulse(
+                                "install-wsl",
                                 Button::new("install-wsl")
                                     .small()
+                                    .outline()
                                     .label("Install in WSL")
                                     .disabled(
                                         self.running
                                             || self.installer.is_none()
                                             || self.selected_distro.is_none(),
                                     )
-                                    .on_click(cx.listener(|s, _, _, cx| s.start(true, cx))),
-                            )
-                            .child(
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        mark_press("install-wsl");
+                                        s.start(true, cx);
+                                    })),
+                            ))
+                            .child(pulse(
+                                "refresh-wsl-distros",
                                 Button::new("refresh-wsl-distros")
                                     .small()
+                                    .outline()
                                     .label("Refresh")
                                     .disabled(self.running)
-                                    .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
-                            ),
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        mark_press("refresh-wsl-distros");
+                                        s.load_distros(cx);
+                                    })),
+                            )),
                     );
             }
             WslDistros::Empty => {
                 section = section
                     .child("No WSL distros found. Install a distro, then retry.")
-                    .child(
+                    .child(pulse(
+                        "retry-wsl-distros",
                         Button::new("retry-wsl-distros")
                             .small()
+                            .outline()
                             .label("Retry")
                             .disabled(self.running)
-                            .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
-                    );
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                mark_press("retry-wsl-distros");
+                                s.load_distros(cx);
+                            })),
+                    ));
             }
             WslDistros::Failed(error) => {
                 section = section
                     .child(format!("Could not list WSL distros: {error}"))
-                    .child(
+                    .child(pulse(
+                        "retry-wsl-distros",
                         Button::new("retry-wsl-distros")
                             .small()
+                            .outline()
                             .label("Retry")
                             .disabled(self.running)
-                            .on_click(cx.listener(|s, _, _, cx| s.load_distros(cx))),
-                    );
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                mark_press("retry-wsl-distros");
+                                s.load_distros(cx);
+                            })),
+                    ));
             }
         }
         section
@@ -428,13 +449,18 @@ impl Render for Setup {
                     .text_color(cx.theme().muted_foreground),
             )
             .child(Input::new(&self.target).aria_label("Installation target"))
-            .child(
+            .child(pulse(
+                "install-ssh",
                 Button::new("install-ssh")
                     .small()
+                    .outline()
                     .label("Install via SSH")
                     .disabled(self.running || self.installer.is_none())
-                    .on_click(cx.listener(|s, _, _, cx| s.start(false, cx))),
-            )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        mark_press("install-ssh");
+                        s.start(false, cx);
+                    })),
+            ))
             .children(wsl)
             .when(!self.status.is_empty(), |el| el.child(self.status.clone()))
     }

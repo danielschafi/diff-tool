@@ -197,7 +197,7 @@ impl Review {
             character: line.text[..range.start].encode_utf16().count(),
         };
         let label = format!(
-            "{}  ·  {}:{}",
+            "{} · {}:{}",
             &line.text[range.clone()],
             file.new_path,
             number + 1

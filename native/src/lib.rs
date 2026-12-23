@@ -7,4 +7,5 @@ pub mod review;
 pub mod rows;
 pub mod selection;
 pub mod state;
+pub mod ui;
 pub mod wire;
