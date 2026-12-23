@@ -91,7 +91,7 @@
             "createdAt": "$TIMESTAMP",
             "updatedAt": "$TIMESTAMP"
           },
-          "payload": "Diff Tool review feedback. Each item names a file and the exact lines it refers to. Handle each item on its own and respond with its ID.\n\n[Question $NOTE_ID] src/greeting.ts, new lines 2\nQuestion: Why trim only the name?\nSelected code:\n  return `Hello, ${name.trim()}.`;\nLine check: 2#e903951c (SHA-256 prefix of the selected code). If the lines moved, find the selected code in the current file; the ID and the selected code stay the reference.\nDiff revision: adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78\nAnswer with question ID $NOTE_ID: call the diff_tool_answer MCP tool, or the answer hook command.",
+          "payload": "Diff Tool review feedback. Each item names a file and the exact lines it refers to. Handle each item on its own and respond with its ID.\n\n[Question $NOTE_ID] src/greeting.ts, new lines 2\nQuestion: Why trim only the name?\nSelected code:\n  return `Hello, ${name.trim()}.`;\nLine check: 2#e903951c (SHA-256 prefix of the selected code). If the lines moved, find the selected code in the current file; the ID and the selected code stay the reference.\nDiff revision: adad8b56051ca36a3334f49e39fb4d5761dee57d095884cb1cb010cd53430c78\nAnswer with question ID $NOTE_ID: call the diff_tool_answer MCP tool, or run `diff-tool answer $NOTE_ID --text \"<your answer>\"`.",
           "delivered": false,
           "error": "Choose one agent session to send to"
         }

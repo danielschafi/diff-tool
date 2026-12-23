@@ -12,6 +12,7 @@ actions!(
     [
         CopySelection,
         FocusFileSearch,
+        SearchDiff,
         ReturnToDiff,
         MoveSelectionDown,
         MoveSelectionUp,
@@ -53,6 +54,10 @@ const COMMAND_CONTEXT: &str = "Command";
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(SEARCH_KEYSTROKE, FocusFileSearch, None),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-f", SearchDiff, None),
+        #[cfg(not(target_os = "macos"))]
+        KeyBinding::new("ctrl-shift-f", SearchDiff, None),
         KeyBinding::new(PALETTE_KEYSTROKE, TogglePalette, None),
         #[cfg(target_os = "macos")]
         KeyBinding::new("ctrl-shift-p", TogglePalette, None),

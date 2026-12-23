@@ -126,7 +126,17 @@ fn file_row(file: Option<&DiffFile>, highlights: Option<&Highlights>, cx: &App) 
         let module = div().flex_none().text_color(theme.muted_foreground);
         header = header.child(module.child(label));
     }
-    let path = div().flex_1().min_w_0().truncate().child(path.to_string());
+    let path = div()
+        .id(format!("file-title-{}", file.id))
+        .role(gpui::Role::Heading)
+        .aria_label(format!(
+            "{path}, {} additions, {} deletions",
+            file.additions, file.deletions
+        ))
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .child(path.to_string());
     header = header.child(path);
     let added = div().flex_none().text_color(theme.success);
     header = header.child(added.child(format!("+{}", file.additions)));
@@ -168,7 +178,10 @@ fn hunk_row(diff: &DiffResponse, file: usize, hunk: usize, cx: &App) -> AnyEleme
     let mut el = div().w_full().min_w_0().px_3().py_1().text_sm();
     el = el.bg(theme.muted.opacity(0.5)).truncate();
     el = el.font_family(theme.mono_font_family.clone());
-    el.child(block.header.clone())
+    el.id(format!("hunk-{file}-{hunk}"))
+        .role(gpui::Role::Label)
+        .aria_label(block.header.clone())
+        .child(block.header.clone())
         .text_color(theme.muted_foreground)
         .into_any_element()
 }
@@ -284,19 +297,36 @@ fn action_slot(
             .items_center()
             .justify_center()
             .rounded(px(4.))
-            .text_size(px(18.))
-            .font_weight(gpui::FontWeight::BOLD)
-            .text_color(gpui::transparent_black())
-            .group_hover(COMMENT_GROUP, |s| {
-                s.bg(theme.primary).text_color(theme.primary_foreground)
-            })
-            .hover(|s| s.bg(theme.primary_hover))
+            .opacity(0.)
+            .bg(theme.muted_foreground.opacity(0.22))
+            .group_hover(COMMENT_GROUP, |s| s.opacity(1.))
+            .hover(|s| s.opacity(1.).bg(theme.muted_foreground.opacity(0.35)))
             .cursor_pointer()
             .on_click(move |event, window, cx| {
                 cx.stop_propagation();
                 comment(position, event.modifiers().shift, window, cx);
             })
-            .child("+"),
+            .child(
+                div()
+                    .relative()
+                    .size(px(12.))
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(5.))
+                            .w_full()
+                            .h(px(2.))
+                            .bg(theme.foreground),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(5.))
+                            .h_full()
+                            .w(px(2.))
+                            .bg(theme.foreground),
+                    ),
+            ),
     )
     .into_any_element()
 }
@@ -331,11 +361,11 @@ fn code_cell(
                     ..Default::default()
                 };
                 StyledText::new(text).with_highlights(gpui::combine_highlights(
-                    code_styles(spans),
+                    code_styles(spans, cx.theme().mode.is_dark()),
                     [(range.clone(), highlight)],
                 ))
             } else {
-                StyledText::new(text).with_highlights(code_styles(spans))
+                StyledText::new(text).with_highlights(code_styles(spans, cx.theme().mode.is_dark()))
             };
         let layout = text.layout().clone();
         let moved = handler.on_move.clone();
@@ -360,7 +390,7 @@ fn code_cell(
             .into_any_element()
     } else if spans.is_some_and(|s| !s.is_empty()) {
         StyledText::new(text)
-            .with_highlights(code_styles(spans))
+            .with_highlights(code_styles(spans, cx.theme().mode.is_dark()))
             .into_any_element()
     } else {
         text.into_any_element()
@@ -389,15 +419,38 @@ fn fg_color((r, g, b): (u8, u8, u8)) -> Hsla {
     })
 }
 
+fn syntax_color(fg: (u8, u8, u8), dark: bool) -> Hsla {
+    let mut color = fg_color(fg);
+    // The light syntax theme includes pale colors that disappear against the
+    // added, removed and selected row tints. Preserve hue while darkening them.
+    if !dark {
+        color.l = color.l.min(0.25);
+    }
+    color
+}
+
 fn code_styles(
     spans: Option<&[Span]>,
+    dark: bool,
 ) -> impl Iterator<Item = (std::ops::Range<usize>, HighlightStyle)> {
-    spans.unwrap_or_default().iter().map(|s| {
+    spans.unwrap_or_default().iter().map(move |s| {
         (
             s.start..s.start + s.len,
-            HighlightStyle::color(fg_color(s.fg)),
+            HighlightStyle::color(syntax_color(s.fg, dark)),
         )
     })
+}
+
+fn accessible_line(line: &DiffLine, old_side: bool, selected: bool) -> String {
+    let side = match line.kind {
+        DiffLineType::Add => "Added",
+        DiffLineType::Delete => "Removed",
+        _ if old_side => "Old",
+        _ => "New",
+    };
+    let number = line_number(line, old_side).unwrap_or_default();
+    let state = if selected { "Selected, " } else { "" };
+    format!("{state}{side} line {number}, {}", line.text)
 }
 
 fn unified_line_row(
@@ -454,6 +507,13 @@ fn unified_line_row(
         .text_size(px(FONT_SIZE))
         .font_family(theme.mono_font_family.clone());
     let position = unified_position(diff, file, hunk, left, right);
+    if let Some(line) = line {
+        el = el.role(gpui::Role::Label).aria_label(accessible_line(
+            line,
+            line.kind == DiffLineType::Delete,
+            selected,
+        ));
+    }
     el = el.child(action_slot(
         position,
         view.comment,
@@ -642,6 +702,9 @@ fn split_cell(cell: SplitCell<'_>, cx: &App) -> AnyElement {
         el = el.border_r_1().border_color(theme.border);
     }
     if let Some(line) = line {
+        el = el
+            .role(gpui::Role::Label)
+            .aria_label(accessible_line(line, old_side, selected));
         let sign = div().flex_none().w(px(SIGN_WIDTH)).text_center();
         let sign = sign.text_color(marker_color);
         let code = code_cell(
@@ -674,6 +737,19 @@ fn meta_text(text: String, wrap: bool) -> AnyElement {
 mod tests {
     use super::*;
     use crate::wire::{DiffHunk, DiffResponse, DiffSource, DiffSummary, FileStatus};
+
+    #[test]
+    fn light_syntax_colors_are_darkened_without_changing_dark_mode() {
+        for fg in [(255, 255, 255), (180, 160, 70), (20, 60, 90)] {
+            let original = fg_color(fg);
+            let light = syntax_color(fg, false);
+            let dark = syntax_color(fg, true);
+            assert!(light.l <= 0.25);
+            assert_eq!(light.h, original.h);
+            assert_eq!(light.s, original.s);
+            assert_eq!(dark, original);
+        }
+    }
 
     fn line(kind: DiffLineType) -> DiffLine {
         DiffLine {

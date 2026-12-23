@@ -7,8 +7,9 @@ export interface HerdrTerminal {
   name?: string | null;
   title?: string;
   cwd: string;
+  foreground?: { argv?: string[]; cwd?: string; name?: string; pid?: number } | null;
   state: string;
-  status?: { state: string; [key: string]: unknown } | null;
+  status?: { state: string; app?: string; title?: string; msg?: string; [key: string]: unknown } | null;
   turn?: number;
   labels: Record<string, string>;
   [key: string]: unknown;
@@ -104,7 +105,30 @@ export class HerdrClient {
       text,
       if: 'idle',
       wait: false,
-    });
+    }, { timeoutMs: Math.max(this.timeoutMs, 20_000) });
+    if (!result || typeof result.turn !== 'number') {
+      throw new Error('Herdr returned an invalid terminal.send result');
+    }
+    return result;
+  }
+
+  /**
+   * Submit text to a terminal reported as idle or done. Uses `if: "idle"` for
+   * idle terminals; omits `if` for done terminals because Herdr rejects `done`
+   * under `if: "idle"` while still refusing `blocked` terminals (`force: false`).
+   */
+  async sendWhenReady(terminalId: string, text: string, statusState: string): Promise<HerdrSendResult> {
+    if (statusState === 'idle') return this.sendWhenIdle(terminalId, text);
+    if (statusState !== 'done') {
+      throw new HerdrRpcError({ code: -32000, message: `Terminal ${terminalId} is ${statusState}, not ready`, data: { kind: 'status_mismatch' } });
+    }
+    if (!terminalId.trim()) throw new Error('A terminal ID is required');
+    if (!text.trim()) throw new Error('Cannot send an empty message');
+    const result = await this.call<HerdrSendResult>('terminal.send', {
+      terminal: terminalId,
+      text,
+      wait: false,
+    }, { timeoutMs: Math.max(this.timeoutMs, 20_000) });
     if (!result || typeof result.turn !== 'number') {
       throw new Error('Herdr returned an invalid terminal.send result');
     }
@@ -112,17 +136,18 @@ export class HerdrClient {
   }
 
   /** Do not call events.subscribe on a shared client: plain mode becomes notification-only. */
-  async call<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+  async call<T>(method: string, params: Record<string, unknown> = {}, options?: { timeoutMs?: number }): Promise<T> {
     if (this.closed) throw new Error('Herdr client is closed');
     const child = this.ensureProcess();
     const id = this.nextId++;
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+    const timeoutMs = options?.timeoutMs ?? this.timeoutMs;
 
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Herdr ${method} timed out after ${this.timeoutMs} ms`));
-      }, this.timeoutMs);
+        reject(new Error(`Herdr ${method} timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
       this.pending.set(id, { resolve: resolve as (result: unknown) => void, reject, timer });
       child.stdin.write(payload, (error) => {
         if (error) this.rejectOne(id, error);

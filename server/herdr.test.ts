@@ -33,6 +33,7 @@ function expose(terminal) {
     name: terminal.name || terminal.address,
     title: terminal.title || terminal.address,
     cwd: terminal.cwd,
+    foreground: terminal.foreground || null,
     state: terminal.state || 'live',
     status: listState ? { state: listState } : null,
     labels: terminal.labels || {},
@@ -72,8 +73,8 @@ lines.on('line', (line) => {
   }
   if (request.method === 'terminal.send') {
     const params = request.params || {};
-    if (params.if !== 'idle' || params.wait !== false) {
-      fail(request.id, 'precondition', 'send requires if idle and wait false');
+    if (params.wait !== false) {
+      fail(request.id, 'precondition', 'send requires wait false');
       return;
     }
     const terminal = state.terminals.find((item) => item.address === params.terminal && item.listed !== false);
@@ -86,12 +87,16 @@ lines.on('line', (line) => {
       return;
     }
     const sendState = terminal.sendStatus || (terminal.status && terminal.status.state) || 'idle';
-    if (sendState !== 'idle') {
-      fail(request.id, 'status_mismatch', 'terminal is not idle', 'Try when idle');
+    if (params.if && sendState !== params.if) {
+      fail(request.id, 'status_mismatch', \`terminal is \${sendState}, not \${params.if}\`, 'Try when idle');
       return;
     }
-    appendFileSync(sendsFile, JSON.stringify({ terminal: params.terminal, text: params.text }) + '\\n');
-    const result = { turn: (terminal.turn || 3) + 1, status: 'idle', started: true, wait: null };
+    if (!params.if && sendState === 'blocked') {
+      fail(request.id, 'blocked', 'terminal is blocked');
+      return;
+    }
+    appendFileSync(sendsFile, JSON.stringify({ terminal: params.terminal, text: params.text, if: params.if ?? null }) + '\\n');
+    const result = { turn: (terminal.turn || 3) + 1, status: sendState, started: true, wait: null };
     const delay = state.sendDelayMs || 0;
     if (delay) setTimeout(() => reply(request.id, result), delay);
     else reply(request.id, result);
@@ -117,6 +122,7 @@ after(async () => {
 type TerminalState = {
   address: string;
   cwd: string;
+  foreground?: { cwd?: string; name?: string };
   status?: { state: string };
   listStatus?: string;
   sendStatus?: string;
@@ -131,7 +137,7 @@ type FakeState = {
   sendDelayMs?: number;
 };
 
-type SendRecord = { terminal: string; text: string };
+type SendRecord = { terminal: string; text: string; if?: string | null };
 
 function terminal(address: string, status = 'idle', overrides: Partial<TerminalState> = {}): TerminalState {
   return { address, cwd: repo, status: { state: status }, turn: 3, ...overrides };
@@ -141,7 +147,20 @@ async function writeState(state: FakeState): Promise<void> {
   await writeFile(stateFile, JSON.stringify(state));
 }
 
-async function readSends(): Promise<SendRecord[]> {
+async function readSends(): Promise<Array<{ terminal: string; text: string }>> {
+  try {
+    const raw = await readFile(sendsFile, 'utf8');
+    return raw.trim().split('\n').filter(Boolean).map(line => {
+      const parsed = JSON.parse(line) as SendRecord;
+      return { terminal: parsed.terminal, text: parsed.text };
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+async function readRawSends(): Promise<SendRecord[]> {
   try {
     const raw = await readFile(sendsFile, 'utf8');
     return raw.trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as SendRecord);
@@ -445,10 +464,28 @@ test('lists only in-repo terminals with a reported status', async () => {
     terminals: [
       terminal('t1'),
       terminal('t2', 'idle', { cwd: join(fixtureDir, 'elsewhere') }),
+      terminal('t4', 'done', { cwd: join(fixtureDir, 'elsewhere'), foreground: { cwd: repo, name: 'pi' } }),
       { address: 't3', cwd: repo, status: undefined },
     ],
   });
   const result = await herdrSessions(repo);
   assert.equal(result.available, true);
-  assert.deepEqual(result.sessions.map(session => session.address), ['t1']);
+  assert.deepEqual(result.sessions.map(session => session.address), ['t1', 't4']);
+});
+
+test('delivers immediately to a terminal in done state without if idle precondition', async () => {
+  const store = await freshStore({
+    terminals: [terminal('t-done', 'done', { cwd: join(fixtureDir, 'elsewhere'), foreground: { cwd: repo, name: 'codex' } })],
+  });
+  try {
+    const note = createNote(store, 't-done', 'Apply fix');
+    const result = await deliverNotes([note], store, repo);
+
+    assert.equal(result.delivered, true);
+    assert.equal(result.error, undefined);
+    assert.equal(store.getNote(note.id)?.status, 'sent');
+    assert.deepEqual(await readRawSends(), [{ terminal: 't-done', text: result.payload, if: null }]);
+  } finally {
+    store.close();
+  }
 });

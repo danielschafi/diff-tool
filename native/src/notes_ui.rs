@@ -1,7 +1,7 @@
 //! Helpers and GPUI renderers for inline notes, anchors, and detached note history.
 
 use crate::api::SelectedSession;
-use crate::review::markers::resolve_marker;
+use crate::review::markers::resolve_in_diff;
 use crate::rows::Row;
 use crate::selection::Selection;
 use crate::wire::{
@@ -58,6 +58,7 @@ pub struct NoteLayout {
     pub by_row: HashMap<usize, Vec<usize>>,
     pub detached: Vec<usize>,
     pub sides: HashMap<usize, AnchorSide>,
+    pub current_locations: HashMap<usize, String>,
     pub relocated_hints: HashMap<usize, String>,
 }
 
@@ -92,13 +93,51 @@ fn relocated_hint_for(
 
 /// Resolve each note's marker against the diff files and map it to its rendered
 /// row index in `rows`. Notes whose marker returns `None` go into `detached`.
-pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayout {
+pub fn place_notes(notes: &[Note], diff: &DiffResponse, rows: &[Row]) -> NoteLayout {
+    place_visible_notes(notes, diff, rows, None)
+}
+
+pub fn place_visible_notes(
+    notes: &[Note],
+    diff: &DiffResponse,
+    rows: &[Row],
+    hidden: Option<&std::collections::HashSet<String>>,
+) -> NoteLayout {
     let mut layout = NoteLayout::default();
     for (note_ix, note) in notes.iter().enumerate() {
-        let Some(marker) = resolve_marker(&note.anchor, files) else {
+        if is_hidden(note, hidden) {
+            continue;
+        }
+        let Some(marker) = resolve_in_diff(&note.anchor, diff) else {
             layout.detached.push(note_ix);
             continue;
         };
+        let file = &diff.files[marker.file];
+        let lines = &file.hunks[marker.hunk].lines;
+        let number = |index: usize| match marker.side {
+            AnchorSide::New => lines[index].new_line,
+            AnchorSide::Old => lines[index].old_line,
+        };
+        if let (Some(start), Some(end)) = (number(marker.start_row), number(marker.end_row)) {
+            let path = if file.new_path.is_empty() {
+                &file.old_path
+            } else {
+                &file.new_path
+            };
+            let range = if start == end {
+                start.to_string()
+            } else {
+                format!("{start}–{end}")
+            };
+            let side = if marker.side == AnchorSide::Old {
+                " · old"
+            } else {
+                ""
+            };
+            layout
+                .current_locations
+                .insert(note_ix, format!("{path}:{range}{side}"));
+        }
         if let Some(row_ix) = rows.iter().position(|row| match *row {
             Row::Line {
                 file,
@@ -117,7 +156,7 @@ pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayo
         }) {
             layout.by_row.entry(row_ix).or_default().push(note_ix);
             layout.sides.insert(note_ix, marker.side);
-            if let Some(hint) = relocated_hint_for(&note.anchor, &marker, files) {
+            if let Some(hint) = relocated_hint_for(&note.anchor, &marker, &diff.files) {
                 layout.relocated_hints.insert(note_ix, hint);
             }
         }
@@ -128,16 +167,21 @@ pub fn place_notes(notes: &[Note], files: &[DiffFile], rows: &[Row]) -> NoteLayo
 pub fn mode_badge_label(mode: NoteMode) -> &'static str {
     match mode {
         NoteMode::Change => "Request change",
-        NoteMode::Ask => "Ask clarification",
+        NoteMode::Ask => "Ask a question",
     }
 }
 
-fn has_agent_response(note: &Note) -> bool {
-    note.answer.is_some() || note.reply.is_some()
+pub fn is_hidden(note: &Note, hidden: Option<&std::collections::HashSet<String>>) -> bool {
+    is_resolved(note) && hidden.is_some_and(|ids| ids.contains(&note.id))
+}
+
+pub fn is_resolved(note: &Note) -> bool {
+    note.status == NoteStatus::Answered
+        || (note.status == NoteStatus::Sent && (note.answer.is_some() || note.reply.is_some()))
 }
 
 pub fn status_badge_label(note: &Note) -> &'static str {
-    if note.status == NoteStatus::Answered || has_agent_response(note) {
+    if is_resolved(note) {
         return "Answered";
     }
     match note.status {
@@ -193,7 +237,10 @@ pub struct NoteCardProps<'a> {
     pub target_label: Option<String>,
     pub relocated_hint: Option<String>,
     pub busy: bool,
+    pub active: bool,
     pub show_anchor_snippet: bool,
+    pub send_label: Option<&'static str>,
+    pub on_send: Option<NoteCallback>,
     pub on_edit: Option<NoteCallback>,
     pub on_delete: Option<NoteCallback>,
     pub on_cancel_queued: Option<NoteCallback>,
@@ -216,9 +263,8 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
             .child(mode_badge_label(note.mode)),
     };
     let status_label = status_badge_label(note);
-    let answered = note.status == NoteStatus::Answered || has_agent_response(note);
-    let status_tag = if answered {
-        Tag::success().small().child(status_label)
+    let status_tag = if is_resolved(note) {
+        Tag::success().outline().small().child(status_label)
     } else {
         match note.status {
             NoteStatus::Draft => Tag::secondary().small().child(status_label),
@@ -260,6 +306,18 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
 
     if is_draft {
         let mut actions = h_flex().items_center().gap_1();
+        if let Some(on_send) = props.on_send {
+            let note_id = note.id.clone();
+            actions = actions.child(
+                Button::new(format!("note-send-{}", note.id))
+                    .small()
+                    .outline()
+                    .label(props.send_label.unwrap_or("Preview send"))
+                    .disabled(props.busy)
+                    .debug_selector(move || format!("note-send-{note_id}"))
+                    .on_click(move |_, window, cx| on_send(window, cx)),
+            );
+        }
         if let Some(on_edit) = props.on_edit {
             let note_id = note.id.clone();
             actions = actions.child(
@@ -311,7 +369,11 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         .p_3()
         .rounded(theme.radius)
         .border_1()
-        .border_color(theme.border)
+        .border_color(if props.active {
+            theme.success
+        } else {
+            theme.border
+        })
         .bg(theme.muted.opacity(0.3))
         .text_color(theme.foreground)
         .child(header);
@@ -348,18 +410,23 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
         }
     }
 
-    card = card.child(div().w_full().min_w_0().text_sm().child(note.body.clone()));
+    card = card.child(
+        div()
+            .id(format!("note-body-{}", note.id))
+            .role(gpui::Role::Label)
+            .aria_label(note.body.clone())
+            .w_full()
+            .min_w_0()
+            .text_sm()
+            .child(note.body.clone()),
+    );
 
     let agent_reply = match note.mode {
         NoteMode::Ask => note.answer.as_deref().or(note.reply.as_deref()),
         NoteMode::Change => note.reply.as_deref().or(note.answer.as_deref()),
     };
     if let Some(reply) = agent_reply {
-        let reply_label = if note.mode == NoteMode::Ask {
-            "Agent answer"
-        } else {
-            "Agent reply"
-        };
+        let reply_label = "Agent response";
         let note_id = note.id.clone();
         card = card.child(
             v_flex()
@@ -376,7 +443,14 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                         .text_color(theme.muted_foreground)
                         .child(reply_label),
                 )
-                .child(div().text_sm().child(reply.to_string())),
+                .child(
+                    div()
+                        .id(format!("note-response-{}", note.id))
+                        .role(gpui::Role::Label)
+                        .aria_label(reply.to_string())
+                        .text_sm()
+                        .child(reply.to_string()),
+                ),
         );
     }
 
@@ -560,7 +634,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
-        let layout = place_notes(&[mapped_note, detached_note], &diff.files, &row_list);
+        let layout = place_notes(&[mapped_note, detached_note], &diff, &row_list);
         // Row 0 = File, 1 = Hunk, 2 = line 0, 3 = line 1, 4 = line 2 (end_row=2).
         assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
         assert_eq!(layout.detached, vec![1]);
@@ -599,7 +673,7 @@ mod tests {
         assert_eq!(status_badge_label(&relocated), "Answered");
 
         for row_list in [&unified, &split] {
-            let layout = place_notes(std::slice::from_ref(&relocated), &diff.files, row_list);
+            let layout = place_notes(std::slice::from_ref(&relocated), &diff, row_list);
             assert_eq!(layout.by_row.get(&4), Some(&vec![0]));
             assert_eq!(
                 layout.relocated_hints.get(&0).map(String::as_str),

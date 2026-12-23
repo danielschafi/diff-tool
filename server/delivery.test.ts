@@ -118,11 +118,11 @@ test('payload tells the agent the exact lines, selected code, and how to answer'
   assert.match(question, /Selected code:\nfirst\nsecond/);
   assert.match(question, new RegExp(`Line check: 12#${hash} `));
   assert.match(question, /Diff revision: abc123/);
-  assert.match(question, /Answer with question ID q1: call the diff_tool_answer MCP tool, or the answer hook command\.$/);
+  assert.match(question, /Answer with question ID q1: call the diff_tool_answer MCP tool, or run `diff-tool answer q1 --text "<your answer>"`\.$/);
 
   assert.ok(request.startsWith('[Change request r1] lib/old.ts, old lines 5-6 (shown as deleted)'));
   assert.match(request, /Review worktree: \/tmp\/review\. Use this folder for this item\./);
-  assert.match(request, /Report the result with request ID r1: call the diff_tool_reply MCP tool, or the reply hook command\.$/);
+  assert.match(request, /Report the result with request ID r1: call the diff_tool_reply MCP tool, or run `diff-tool reply r1 --text "<summary>"`\.$/);
 });
 
 test('pi notes keep the short noteId instruction', () => {
@@ -442,4 +442,53 @@ test('enqueueDispatch rejects stale snapshot atomically inside SQLite transactio
   );
   assert.equal(dispatchCount(), 0);
   assert.equal(store.getNote(created.id)?.status, 'draft');
+});
+
+test('manual preview and reverse responses preserve note identity and review scope across a commit', async t => {
+  const { api, repo, dispatchCount } = await startServerHarness(t);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  git('config', 'user.name', 'Review Test');
+  git('config', 'user.email', 'review@example.invalid');
+  await writeFile(join(repo, 'review-flow.ts'), 'const a = 1;\n');
+  git('add', 'review-flow.ts');
+  git('commit', '-qm', 'base');
+  await writeFile(join(repo, 'review-flow.ts'), 'const a = 2;\n');
+  const diff = await api<{ id: string }>('/api/diff?source=worktree');
+  assert.equal(diff.status, 200);
+  const reviewId = diff.data.id;
+  const [question, request] = await Promise.all([
+    api<{ note: Note }>('/api/notes', { body: { reviewId, mode: 'ask', sessionId: 't1', body: 'Why change a?', anchor: { path: 'review-flow.ts', newLine: 1 } } }),
+    api<{ note: Note }>('/api/notes', { body: { reviewId, mode: 'change', sessionId: 't2', body: 'Rename a', anchor: { path: 'review-flow.ts', newLine: 1 } } }),
+  ]);
+  assert.equal(question.status, 201);
+  assert.equal(request.status, 201);
+  const ids = [question.data.note.id, request.data.note.id];
+  const preview = await api<DeliveryPreviewResponse>('/api/notes/preview', { body: { ids } });
+  assert.equal(preview.status, 200);
+  assert.equal(preview.data.destination, 'copy');
+  assert.equal(preview.data.canSend, false);
+  assert.equal(preview.data.payload, feedbackPayload([question.data.note, request.data.note]));
+  for (const id of ids) assert.ok(preview.data.payload.includes(id));
+  assert.equal(dispatchCount(), 0);
+  git('add', 'review-flow.ts');
+  git('commit', '-qm', 'reviewed change');
+  await writeFile(join(repo, 'review-flow.ts'), 'const a = 3;\n');
+  const nextDiff = await api<{ id: string }>('/api/diff?source=worktree');
+  assert.equal(nextDiff.data.id, reviewId);
+  const edit = await api<{ note: Note }>(`/api/notes/${question.data.note.id}`, { method: 'PATCH', body: { body: 'Why did a change?' } });
+  assert.equal(edit.status, 200);
+  assert.equal(edit.data.note.id, ids[0]);
+  const reply = await api<{ note: Note }>('/api/replies', { body: { noteId: ids[1], reply: 'Renamed.' } });
+  const answer = await api<{ note: Note }>('/api/answers', { body: { noteId: ids[0], answer: 'It matches the new API.' } });
+  assert.equal(reply.status, 200);
+  assert.equal(answer.status, 200);
+  const listed = await api<{ notes: Note[] }>(`/api/notes?reviewId=${encodeURIComponent(reviewId)}`);
+  assert.deepEqual(listed.data.notes.map(n => n.id).sort(), [...ids].sort());
+  assert.equal(listed.data.notes.find(n => n.id === ids[0])?.answer, 'It matches the new API.');
+  assert.equal(listed.data.notes.find(n => n.id === ids[1])?.reply, 'Renamed.');
+  assert.equal(listed.data.notes.find(n => n.id === ids[0])?.sessionId, 't1');
+  assert.equal(listed.data.notes.find(n => n.id === ids[1])?.sessionId, 't2');
+  const unrelated = await api<{ notes: Note[] }>('/api/notes?reviewId=unrelated-review');
+  assert.deepEqual(unrelated.data.notes, []);
+  assert.equal(dispatchCount(), 0);
 });

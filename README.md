@@ -38,9 +38,21 @@ Select **More context** in a hunk header to show up to 20 unchanged lines on eac
 
 Select **Commands** or press **Ctrl+Shift+P** to search commands. On Mac, **⌘⇧P** also works. Use the arrow keys to select a command. Press **Enter** to run it or **Esc** to dismiss the menu.
 
+**Search in files** (**Ctrl+Shift+F** or **⌘⇧F**) searches all lines in the current diff, including removed lines. Press **Enter** to find the next matching line. Select **Previous** to go back. **Ctrl+F** or **⌘F** filters file names instead.
+
+Open the comparison menu (usually **Worktree**) to refresh **Captured turns** for the selected session. Choose a turn to inspect its changes. Use the separate recipient menu to choose where feedback goes. During live worktree updates, a file marked as reviewed keeps its checkmark while its patch stays the same. A changed patch needs another review.
+
+The **Review** button counts new replies. Select a linked reply to return to its code or use **Mark read** to stay in the pane. Drag the left edge of the pane to adjust its width. Use **Hide** on a reply to put it away locally. A changed reply appears again.
+
+Run **Hide answered threads** to hide answered questions and requests in the current review. Diff Tool remembers hidden threads locally across restarts. Drafts and unanswered requests stay visible. Run **Restore hidden threads** to show hidden threads for this repository again.
+
 On Mac, **⌘W** closes the window and **⌘Q** quits Diff Tool.
 
-**Copy all** copies all saved drafts in the current review as one prompt. For a subset, open **Batch**, select drafts, and choose **Copy selected**. Copying leaves the drafts unchanged and sends nothing.
+Select a line and press **C** to ask a question or request a change. **Save draft** keeps feedback local to the review until you explicitly copy or send it. Open **Review** to see your drafts and agent responses together. Select a question or its location to jump back to the code. On narrow windows the pane replaces the diff until you select a location or close it.
+
+Use **Edit**, **Delete** or **Copy** on an individual draft. Use **Undo delete** to restore the most recently deleted draft in this review. Copy the restored draft again before pasting it into a CLI because it has a new note ID. For a connected Pi target, **Preview send** lets you check the recipient and prompt before sending. For a manual workflow, paste the copied prompt into your agent's CLI. Replies appear under the originating note.
+
+**Copy all** copies saved drafts that match the current code as one prompt. Drafts without a reliable location stay under **Earlier code** and require explicit inclusion in **Batch**. For a subset, open **Batch**, select drafts, and choose **Copy selected**. Copying leaves the drafts unchanged and sends nothing.
 
 ## Review in WSL from Windows
 

@@ -2,9 +2,9 @@ use diff_tool_native::wire::NoteMode;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable as _, IntoElement, Render,
-    Subscription, Window, div, px,
+    Subscription, Window, div,
 };
-use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, InputEvent, OutdentInline, Textarea, TextareaState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::label::Label;
@@ -291,7 +291,7 @@ impl Render for Composer {
         } else if editing {
             "Save changes"
         } else {
-            "Add to batch"
+            "Save draft"
         };
 
         v_flex()
@@ -320,31 +320,37 @@ impl Render for Composer {
                     .gap_2()
                     .child(
                         h_flex()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
-                                ButtonGroup::new("composer-mode")
-                                    .outline()
-                                    .compact()
-                                    .small()
-                                    .flex_shrink_0()
+                                h_flex()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .gap_1()
                                     .child(
                                         Button::new("composer-request-change")
+                                            .small()
+                                            .outline()
                                             .label("Request change")
                                             .selected(mode == Mode::Change)
-                                            .disabled(saving),
+                                            .disabled(saving)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_mode_click(&[0], window, cx);
+                                            })),
                                     )
                                     .child(
                                         Button::new("composer-ask-clarification")
-                                            .label("Ask clarification")
+                                            .small()
+                                            .outline()
+                                            .label("Ask a question")
                                             .selected(mode == Mode::Ask)
-                                            .disabled(saving),
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, clicks: &Vec<usize>, window, cx| {
-                                            this.on_mode_click(clicks, window, cx)
-                                        },
-                                    )),
+                                            .disabled(saving)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.on_mode_click(&[1], window, cx);
+                                            })),
+                                    ),
                             )
                             .children(self.anchor_label.as_ref().map(|label| {
                                 div()
@@ -416,6 +422,7 @@ impl Render for Composer {
             }))
             .children(self.confirm_discard.then(|| {
                 h_flex()
+                    .flex_wrap()
                     .id("composer-discard-confirm")
                     .debug_selector(|| "composer-discard-confirm".into())
                     .w_full()
@@ -437,6 +444,7 @@ impl Render for Composer {
                     )
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1()
                             .child(
@@ -477,7 +485,7 @@ impl Render for Composer {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(120.))
+                            .min_w_0()
                             .truncate()
                             .text_xs()
                             .text_color(theme.muted_foreground)
@@ -485,7 +493,7 @@ impl Render for Composer {
                     )
                     .child(
                         h_flex()
-                            .flex_shrink_0()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .children(editing.then(|| {

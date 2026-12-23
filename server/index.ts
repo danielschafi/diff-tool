@@ -4,7 +4,8 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { feedbackPayload, previewDelivery, StalePreviewError, type DeliveryExpectations } from './delivery.js';
 import { findRepo, getDiff, listRefSuggestions, listWorktrees, reviewTree, repoInfo, retainTurnTree, snapshotWorktree } from './git.js';
-import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches } from './herdr.js';
+import { closeHerdr, deliverNotes, herdrSessions, retryQueuedDispatches, terminalCwd } from './herdr.js';
+import type { HerdrTerminal } from '../integrations/herdr/client.js';
 import { openStore, type Store } from './store.js';
 import { registerPi } from './pi.js';
 import { installGeneration } from '../shared/install-generation.js';
@@ -90,6 +91,15 @@ app.addHook('onRequest', async (request, reply) => {
 const pi = registerPi(app, repo, store);
 app.get('/api/health', async () => ({ ok: true, repo, pid: process.pid, pi: 1, ...(generation && { installGeneration: generation }) }));
 
+function herdrSessionName(session: HerdrTerminal): string {
+  if (session.name?.trim()) return session.name.trim();
+  const app = typeof session.status?.app === 'string' ? session.status.app.trim() : '';
+  const rawTitle = (session.title || (typeof session.status?.title === 'string' ? session.status.title : '')).trim();
+  const title = rawTitle.length > 36 ? `${rawTitle.slice(0, 35)}…` : rawTitle;
+  const label = [app, title].filter(Boolean).join(' · ');
+  return label ? `${label} (${session.address})` : session.address;
+}
+
 app.get('/api/bootstrap', async request => {
   const direct = pi.sessions(request);
   const herdr = direct.length ? { sessions: [], available: false } : await herdrSessions(repo);
@@ -98,9 +108,9 @@ app.get('/api/bootstrap', async request => {
     turns: store.listTurns().filter(turn => pi.canAccess(request, turn)),
     sessions: [...direct, ...herdr.sessions.map(session => ({
       id: session.address,
-      name: session.name || session.title || session.address,
+      name: herdrSessionName(session),
       status: session.status?.state || session.state,
-      cwd: session.cwd,
+      cwd: terminalCwd(session) || session.cwd,
     }))],
     herdrAvailable: herdr.available,
   };
