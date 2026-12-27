@@ -435,16 +435,16 @@ impl Review {
                         .child(
                             div()
                                 .id(format!("reply-{id}"))
-                                .role(gpui::Role::Label)
-                                .aria_label(format!("Agent response. {reply}"))
-                                .text_sm()
-                                .when(!detached, |el| {
-                                    el.cursor_pointer()
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.jump_to_note(&id, wide, w, cx)
-                                        }))
+                                .debug_selector({
+                                    let id = id.clone();
+                                    move || format!("reply-{id}")
                                 })
-                                .child(reply.clone()),
+                                .w_full()
+                                .min_w_0()
+                                .child(notes_ui::render_agent_response(
+                                    format!("review-response-{id}"),
+                                    reply,
+                                )),
                         ),
                 );
             }

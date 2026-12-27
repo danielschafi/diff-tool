@@ -8,9 +8,10 @@ use crate::wire::{
     Anchor, AnchorSide, DiffFile, DiffResponse, Note, NoteMode, NoteStatus, Session,
 };
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Window, div, px};
+use gpui::{AnyElement, App, StyleRefinement, Window, div, px, rems};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tag::Tag;
+use gpui_kit::component::text::{TextView, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -474,18 +475,44 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                         .text_color(theme.muted_foreground)
                         .child(reply_label),
                 )
-                .child(
-                    div()
-                        .id(format!("note-response-{}", note.id))
-                        .role(gpui::Role::Label)
-                        .aria_label(reply.to_string())
-                        .text_sm()
-                        .child(reply.to_string()),
-                ),
+                .child(render_agent_response(
+                    format!("note-response-{}", note.id),
+                    reply,
+                )),
         );
     }
 
     card.into_any_element()
+}
+
+/// Render an agent response as selectable Markdown in a compact card.
+pub fn render_agent_response(id: impl Into<gpui::ElementId>, text: &str) -> AnyElement {
+    TextView::markdown(id, text)
+        .style(
+            TextViewStyle::default()
+                .paragraph_gap(rems(0.5))
+                .code_block(StyleRefinement::default().px_2().py_2()),
+        )
+        .selectable(true)
+        .on_link_click(|destination, event, _window, cx| {
+            let activate = match event {
+                gpui::ClickEvent::Mouse(click) => matches!(
+                    click.up.button,
+                    gpui::MouseButton::Left | gpui::MouseButton::Middle
+                ),
+                gpui::ClickEvent::Keyboard(_) => true,
+                gpui::ClickEvent::Touch(click) => !click.long_press,
+            };
+            if activate
+                && (destination.starts_with("https://") || destination.starts_with("http://"))
+            {
+                cx.open_url(destination);
+            }
+        })
+        .text_sm()
+        .w_full()
+        .min_w_0()
+        .into_any_element()
 }
 
 /// Quiet `"Notes on earlier code"` section for notes whose anchor does not

@@ -5896,10 +5896,18 @@ impl Review {
                                                 .child("Agent response"),
                                         )
                                         .child(
-                                            note.answer
-                                                .clone()
-                                                .or_else(|| note.reply.clone())
-                                                .unwrap_or_default(),
+                                            div()
+                                                .debug_selector({
+                                                    let id = note.id.clone();
+                                                    move || format!("answer-response-{id}")
+                                                })
+                                                .child(notes_ui::render_agent_response(
+                                                    format!("answer-response-body-{}", note.id),
+                                                    note.answer
+                                                        .as_deref()
+                                                        .or(note.reply.as_deref())
+                                                        .unwrap_or_default(),
+                                                )),
                                         ),
                                 ),
                         ),
@@ -11284,6 +11292,68 @@ mod tests {
             assert!(r.diff_focus.is_focused(window));
         });
         let _ = std::fs::remove_file(&state_path);
+    }
+
+    #[gpui::test]
+    fn agent_responses_render_markdown_in_inline_cards_review_pane_and_answers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let answer = "## Summary\n\n- **Bold** item with `inline_code`\n- [Docs](https://example.com)\n\n```rust\nfn demo() {}\n```";
+        let note: Note = serde_json::from_value(serde_json::json!({
+            "id": "md-ask",
+            "reviewId": "d-Worktree",
+            "mode": "ask",
+            "body": "Explain the change.",
+            "anchor": {"path": "a.ts", "newLine": 2},
+            "status": "answered",
+            "answer": answer,
+            "createdAt": "t",
+            "updatedAt": "v"
+        }))
+        .unwrap();
+        let (url, _) = notes_service(vec![], vec![note]);
+        let path = std::env::temp_dir().join(format!("diff-md-render-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        cx.simulate_resize(size(px(1360.), px(980.)));
+        cx.simulate_accessibility_activation();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap();
+            assert!(tree.contains("Summary"), "{tree}");
+            assert!(tree.contains("Bold"), "{tree}");
+            assert!(tree.contains("inline_code"), "{tree}");
+            assert!(tree.contains("fn demo() {}"), "{tree}");
+            assert!(!tree.contains("**Bold**"), "{tree}");
+            assert!(!tree.contains("## Summary"), "{tree}");
+            assert!(!tree.contains("```rust"), "{tree}");
+        });
+        assert!(cx.debug_bounds("note-reply-md-ask").is_some());
+
+        click_selector(cx, "review-toggle", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        assert!(cx.debug_bounds("review-pane").is_some());
+        assert!(cx.debug_bounds("reply-md-ask").is_some());
+
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| v.step_answer(false, cx));
+        });
+        draw_window(cx);
+        assert!(cx.debug_bounds("answer-response-md-ask").is_some());
+        cx.update(|window, _| {
+            let tree = window.debug_a11y_tree_json().unwrap();
+            assert!(!tree.contains("**Bold**"), "{tree}");
+            assert!(!tree.contains("```rust"), "{tree}");
+        });
+        let _ = std::fs::remove_file(path);
     }
 
     #[gpui::test]
