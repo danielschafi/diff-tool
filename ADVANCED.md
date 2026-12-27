@@ -1,87 +1,105 @@
-# Diff Tool — advanced details
+# Diff Tool — advanced guide
 
-Quick start and agent setup live in the [README](README.md). This page keeps the operational detail.
+Quick start and controls live in [README.md](README.md). Each workflow below is split into setup and daily use.
 
-## What Pi captures
-
-In interactive Pi sessions the extension takes a local Git snapshot before and after each task. It includes staged, unstaged and non-ignored untracked files. Git writes objects to the repository without staging files in your index. Keep secrets out of tracked and untracked review files. Edits from other processes in the same worktree also appear in the comparison.
-
-Before the first `/diff-tool`, the extension remembers only the last task that changed files. It starts no browser or server. Opening a review saves that comparison and subsequent changed tasks for the session. If no capture exists, you see the working tree. Use `/diff-tool` again to open the latest changes. After you switch sessions or reload Pi, open a new link to reconnect.
-
-## Standalone command
-
-To use the shell command without Pi, run `npm ci`, `npm run build`, then `npm link` in this checkout. If you already built the Pi package, only run `npm link`.
-
-From the repository you want to review, run `diff-tool` in a shell or `!diff-tool` in Pi. The command prints the review URL and opens the native app. Use `diff-tool --no-open` for the URL alone. See [Review over SSH](README.md#review-over-ssh) for automatic forwarding.
+## Standalone CLI
 
 | Command | Review |
 | --- | --- |
 | `diff-tool` | Latest captured turn for the current Herdr terminal, otherwise the worktree |
-| `diff-tool all` | Worktree against HEAD |
-| `diff-tool last` | Latest capture for this terminal (local captures outside Herdr), otherwise the worktree |
-| `diff-tool branch` | Current branch against its merge base |
-| `diff-tool main` | Worktree against `main` or another Git ref |
+| `diff-tool all` | Worktree vs `HEAD` |
+| `diff-tool last` | Latest capture for this terminal, otherwise the worktree |
+| `diff-tool branch` | Current branch vs merge base |
+| `diff-tool main` | Worktree vs `main` (or any Git ref) |
+| `diff-tool --no-open` | Print the review URL without opening the app |
 
-The launcher reuses a server for the same worktree or starts one on a free local port. Servers started this way stop after 30 minutes without requests or queued feedback. The agent hooks find the port automatically. An explicit `DIFF_TOOL_URL` selects an existing server instead.
+- Reuses a server for the same worktree or starts one on a free local port.
+- Auto-stops after 30 minutes of inactivity.
+- Worktree snapshots use a temporary Git index; your real index stays untouched.
+- When `HC_TERMINAL_ID` is set, selects that terminal if it reports agent status in the same worktree; otherwise starts in copy mode.
 
-When `HC_TERMINAL_ID` is present, the browser selects that terminal if it reports agent status in the same worktree. Otherwise, the browser starts in copy mode. Opening a review does not start turn capture or send any feedback.
+## Review over SSH
 
-## Local symbol documentation (opt-in)
+Requires a trusted Linux or macOS host with Git, `tar`, npm registry access, and SSH key login (`ssh dev`). Replace `dev` with your alias or `user@host`. No Rust or display is needed on the host.
 
-Diff Tool starts no language server by default. Use only a trusted local worktree and an installed, trusted language server. The server can read project files and run its own plugins. Diff Tool does not sandbox it.
+### Setup (once, and after upgrading)
 
-For Python, activate your project environment. Point `executable` at your installed `pyright-langserver` outside the repository. Set `root` to the exact absolute worktree path, including the linked worktree name if applicable.
-
-```sh
-cd /Users/alex/projects/example
-DIFFTOOL_LSP='{"root":"/Users/alex/projects/example","executable":"/opt/homebrew/bin/pyright-langserver","args":["--stdio"],"language":"python","extension":"py"}' diff-tool all
-```
-
-Hover over `linspace` in `np.linspace` on a current worktree line. Or focus the diff and move between lines with the arrow keys. Press **F1** or **Shift+F1** to cycle through symbols on that line. Press **Escape** to close documentation.
-
-Diff Tool runs one short stdio session per lookup after a brief pause. It sends the local file only when the displayed line matches disk. It skips token-bearing reviews, historical sources, deletions, submodules, and files over 1 MiB. A missing server or a six-second timeout leaves the diff usable. Launch without `DIFFTOOL_LSP` to disable lookups.
-
-## Run the server manually
-
-Requires Node.js 24 and Git. From this checkout:
+1. From your desktop, install the server under `~/.local/share/diff-tool`:
 
 ```sh
-npm install
-npm run build
-DIFF_TOOL_REPO=/absolute/path/to/your/repo npm start
+diff-tool setup ssh dev
 ```
 
-Open `http://127.0.0.1:3000`. `DIFF_TOOL_REPO` defaults to the current directory when omitted. For development, use `DIFF_TOOL_REPO=/path/to/repo npm run dev`.
+   Setup asks before downloading missing Node.js 24 and npm (requires `curl` and `sha256sum` or `shasum`). If the host already has Node.js 24+ and npm, you can also search `SSH` in the command palette.
 
-The default server binds to `127.0.0.1`. To review a repository over SSH, start Diff Tool on that host, then forward its port from the laptop:
+2. Optional: configure agents on the host:
 
 ```sh
-ssh -L 3000:127.0.0.1:3000 user@host
+# Codex
+~/.local/bin/diff-tool setup codex
+
+# Pi (then run /reload in Pi)
+pi install ~/.local/share/diff-tool/node_modules/diff-tool
 ```
 
-Paste the forwarded review URL into the desktop app. If the local port differs, set `DIFF_TOOL_BROWSER_URL` to the forwarded URL for the agent hook's review link.
+### Daily use
 
-## Manual agent hook without MCP
-
-For Pi, use `/diff-tool` instead of these manual hooks. For another coding agent that runs shell commands, give it [the agent hook instructions](integrations/agent-hook/AGENT_INSTRUCTIONS.md). The agent runs the hook commands from the Git worktree that Diff Tool reviews. To link the turn to a Herdr Core terminal, use its address from `hc ls` as `SESSION_ID`. Without Herdr Core, omit `--session` and copy feedback from the browser into the agent chat:
+**From your desktop** (path is relative to remote `$HOME`, or absolute):
 
 ```sh
-node /absolute/path/to/diff-tool/bin/diff-tool.ts turn start --session SESSION_ID --label "Task name"
-# ...the agent changes code...
-node /absolute/path/to/diff-tool/bin/diff-tool.ts turn ready TURN_ID
+diff-tool ssh dev projects/my-app
+diff-tool ssh dev projects/my-app branch   # or last, or a Git ref
 ```
 
-`turn start` records the before state; `turn ready` records the after state and prints a review link. On a local graphical session it also tries to open the browser. The `answer` and `reply` hook commands accept a question or request ID and `--text`, `--file`, or stdin. They allow Diff Tool to place a structured answer under the correct code line. The server must be running before the agent calls the hooks. `DIFF_TOOL_URL` changes the hook's server address when it is not on port 3000.
+**From a remote shell or agent:**
 
-## MCP server notes
+1. On your desktop (keep open; press `Ctrl+C` to disconnect):
 
-`diff-tool mcp` runs the same operations as an MCP stdio server: `diff_tool_start`, `diff_tool_ready`, `diff_tool_answer`, `diff_tool_reply` and `diff_tool_open`. The server sends its own usage instructions to the agent during initialize, so no rules file is required. The first tool call finds the review server for the worktree, or starts one on a free local port. Set `DIFF_TOOL_URL` or `DIFF_TOOL_TOKEN` in the server environment when the service needs them.
+```sh
+diff-tool watch dev
+```
 
-`diff-tool setup codex` registers the server through `codex mcp add` and writes `~/.codex/config.toml`. `diff-tool setup antigravity` merges the server entry into `~/.gemini/config/mcp_config.json`, keeping existing servers, and marks the five tools eager so Antigravity registers them upfront. Both commands fall back to printed instructions when the client or its config is unavailable.
+2. On the host, run inside the repository:
 
-## Herdr direct delivery
+```sh
+~/.local/bin/diff-tool    # or /diff-tool in Pi
+```
 
-For direct delivery, run the agent in [Herdr Core](https://github.com/herdrdev/herdr-core) on the same host as Diff Tool. The standalone `herdr` command does not replace `hc`. For example, from the worktree you want to review:
+### Notes
+
+- Only one desktop can watch a remote account at a time.
+- Managed SSH servers require a private credential passed over SSH. The printed URL alone cannot open the review.
+- Stop any older, unauthenticated servers before using a shared host.
+
+## Review in WSL from Windows
+
+### Setup (once)
+
+1. Install Git, `tar`, Linux Node.js 24+, and npm inside the distribution.
+2. Open the Diff Tool command palette (`Ctrl+Shift+P`), search `WSL`, choose the distribution, and start setup. Windows starts the distribution if it is stopped.
+
+### Daily use
+
+From PowerShell, pass the Linux repository path and distribution name:
+
+```powershell
+diff-tool wsl /home/me/projects/my-app Ubuntu
+```
+
+## Herdr Core direct delivery
+
+### Setup (once)
+
+1. Install [Herdr Core](https://github.com/herdrdev/herdr-core) on the same host as Diff Tool. Ensure `hc` is on `PATH` (or set `DIFF_TOOL_HC_COMMAND`). The standalone `herdr` command does not replace `hc`.
+2. Register MCP for your agent so it can capture turns and post replies under your lines:
+
+```sh
+diff-tool setup codex         # or: diff-tool setup antigravity
+```
+
+### Daily use
+
+1. Start your agent inside `hc` from the repository you want to review:
 
 ```sh
 hc run --bg --name diff-review pi
@@ -89,34 +107,152 @@ hc ls
 hc attach diff-review
 ```
 
-In the browser, select that session before you send feedback. Diff Tool lists only terminals that report an agent status. It sends only when the selected terminal reports `idle`. You can cancel queued feedback while the terminal is busy. The agent still calls `answer` or `reply` to put the response under the right line.
+2. Open Diff Tool, select that session in the recipient menu, and click **Send** on drafts.
 
-If the server cannot find `hc`, set `DIFF_TOOL_HC_COMMAND` to the full path to the `hc` executable before you start Diff Tool.
+### Notes
 
-## Review sources
+- Only terminals reporting an agent status in the same worktree appear in the list.
+- Messages send only when the terminal reports `idle`; queued sends can be cancelled while it is busy.
+- Open `/api/sessions` on the running server to verify the live connection (`"available": true`).
 
-- **Worktree:** staged, unstaged, and non-ignored untracked files against HEAD or another ref. The snapshot uses a temporary Git index and leaves the real index unchanged.
-- **Commit:** a commit against its parent or another ref.
-- **Branch:** a branch against the merge base with a chosen base branch or another ref.
-- **Agent turn:** Pi captures the before and after states automatically. Other agents capture turns through the MCP tools or the `turn start` hook.
+## Pi extension
 
-For worktree, commit, and branch comparisons, open either ref field to choose a useful default or search local and remote branches, tags, and recent commits. You can also enter any Git ref or commit hash directly.
+### Setup (once)
 
-Pull requests and opening files in an editor are deferred. The current build also leaves isolated reviewer agents, question follow-ups, syntax highlighting, and lazy loading of very large diffs for later.
+```sh
+# Alpha (macOS / Linux)
+pi install ~/.local/opt/diff-tool
 
-## Publish a GitHub alpha
+# Alpha (Windows PowerShell)
+pi install "$env:LOCALAPPDATA\DiffTool\app"
 
-1. Merge the installer scripts into `main`. The GitHub CLI reads them from the default branch.
-2. Run **Alpha desktop packages** manually in GitHub Actions. This builds artifacts without publishing them.
-3. Test each artifact on its target desktop. Check local reviews, SSH reviews, and agent feedback.
-4. Tag the tested commit with `git tag v0.1.0-alpha.1`. Choose a new number for each release.
-5. Push that tag with `git push origin v0.1.0-alpha.1`.
+# Source checkout (after npm run install:local)
+pi install .
 
-The tag workflow publishes a GitHub prerelease only after all three platform builds succeed. Installers select the newest published alpha. They check the archive against its release checksum. This detects corruption, not a compromised release account.
+# Source checkout (build + install in one step)
+npm run install:pi
+```
 
-To test packaging locally, run `npm run build` and `npm run package:alpha` with an official standalone Node.js 24 binary. Homebrew Node can depend on libraries outside the archive.
+Run `/reload` once in any open Pi session. Keep the checkout in place for source installs.
 
-## Build an npm package
+### Daily use
+
+1. Ask Pi to make a change in a Git repository.
+2. Run `/diff-tool` (or `/diff-tool all`, `branch`, `main`).
+
+### Notes
+
+- Captures staged, unstaged, and non-ignored untracked files via Git snapshots without modifying your index.
+- Before the first `/diff-tool`, only the latest task that changed files is remembered; opening a review keeps subsequent changed tasks for that session.
+- After switching sessions or running `/reload`, run `/diff-tool` again to reconnect.
+- Edits from other processes in the same worktree appear in the diff. Keep secrets out of reviewed files.
+
+## MCP and manual hooks
+
+### MCP setup
+
+```sh
+diff-tool setup antigravity   # writes ~/.gemini/config/mcp_config.json + skill
+diff-tool setup codex         # runs codex mcp add (~/.codex/config.toml)
+diff-tool setup mcp           # prints stdio command for any other MCP client
+```
+
+`diff-tool mcp` exposes `diff_tool_start`, `diff_tool_ready`, `diff_tool_answer`, `diff_tool_reply`, and `diff_tool_open` over stdio. It sends usage instructions during `initialize` and starts or reuses the worktree server on the first tool call. Antigravity marks all five tools eager.
+
+### Manual hooks (no MCP)
+
+Give your agent [integrations/agent-hook/AGENT_INSTRUCTIONS.md](integrations/agent-hook/AGENT_INSTRUCTIONS.md). Run from the Git worktree (use the `hc ls` address for `--session`, or omit it for copy-paste mode):
+
+```sh
+node /absolute/path/to/diff-tool/bin/diff-tool.ts turn start --session SESSION_ID --label "Task name"
+# ...agent edits files...
+node /absolute/path/to/diff-tool/bin/diff-tool.ts turn ready TURN_ID
+```
+
+The `answer` and `reply` commands accept a note ID plus `--text`, `--file`, or stdin to place responses under the matching code line. The server must already be running.
+
+## Local symbol documentation (opt-in)
+
+No language server runs by default. Use only in a trusted local worktree with a trusted language server installed outside the repository. Diff Tool does not sandbox it.
+
+### Daily use
+
+Activate your project environment and pass `DIFFTOOL_LSP` with an exact absolute worktree `root`:
+
+```sh
+cd /Users/alex/projects/example
+DIFFTOOL_LSP='{"root":"/Users/alex/projects/example","executable":"/opt/homebrew/bin/pyright-langserver","args":["--stdio"],"language":"python","extension":"py"}' diff-tool all
+```
+
+Hover over a symbol on a current worktree line, or press `F1` / `Shift+F1` to cycle through symbols on the focused line. Press `Esc` to close.
+
+### Notes
+
+- Runs one short stdio session per lookup and sends the file only when the line matches disk.
+- Skips token-bearing reviews, historical sources, deletions, submodules, and files over 1 MiB.
+- Launch without `DIFFTOOL_LSP` to disable.
+
+## Source build and manual server
+
+### Install from source
+
+Requires Git, Node.js 24+ with npm, and [native compiler prerequisites](native/README.md).
+
+```sh
+npm run install:local
+```
+
+Prompts before installing Rust via rustup if Cargo is missing (noninteractive shells print manual steps). Links `diff-tool` into npm's global bin directory.
+
+If `diff-tool` still opens an older release on macOS or Linux, check `type -a diff-tool` (`~/.local/bin` can come before npm's link). Run `"$(npm prefix -g)/bin/diff-tool" all` to use the source build directly.
+
+### Run the server manually
+
+```sh
+npm install
+npm run build
+DIFF_TOOL_REPO=/absolute/path/to/repo npm start   # or: npm run dev
+```
+
+Open `http://127.0.0.1:3000`. For manual SSH port forwarding without managed SSH setup:
+
+```sh
+ssh -L 3000:127.0.0.1:3000 user@host
+```
+
+Paste the forwarded review URL into the app. Set `DIFF_TOOL_BROWSER_URL` if the local port differs.
+
+## Environment variables and security
+
+| Variable | Purpose |
+| --- | --- |
+| `DIFF_TOOL_URL` | Target an existing review server address |
+| `DIFF_TOOL_TOKEN` | Token required for mutations on protected servers |
+| `DIFF_TOOL_NATIVE_BIN` | Override the auto-detected native binary path |
+| `DIFF_TOOL_HC_COMMAND` | Full path to the Herdr Core `hc` executable |
+| `DIFF_TOOL_REPO` | Repository path when running the server manually |
+| `DIFF_TOOL_BROWSER_URL` | Forwarded URL used in hook review links |
+| `DIFFTOOL_LSP` | JSON config enabling opt-in local symbol lookups |
+
+- Treat review links as private credentials; they allow sending instructions to your agent session.
+
+## Release and packaging
+
+### Publish a GitHub alpha
+
+1. Ensure the installer scripts are merged into `main`.
+2. Run **Alpha desktop packages** manually in GitHub Actions to verify builds without publishing.
+3. Test each platform artifact (local reviews, SSH reviews, agent feedback).
+4. Tag and push the tested commit:
+
+```sh
+git tag v0.1.0-alpha.N
+git push origin v0.1.0-alpha.N
+```
+
+The tag workflow publishes a prerelease only after all three platform builds succeed. To test packaging locally, run `npm run build && npm run package:alpha` with a standalone Node.js 24 binary (Homebrew Node may reference external libraries).
+
+### Build an npm package
 
 ```sh
 npm ci
@@ -124,6 +260,4 @@ npm test
 npm pack
 ```
 
-`npm pack` builds the desktop app, server, CLI and Pi extension into one archive. To test without publishing, install the archive with `npm install -g ./diff-tool-0.1.0.tgz`. Then run `pi install` with the absolute path of the installed package directory. After publication, users can install the extension directly with `pi install npm:<published-package-name>`.
-
-The Herdr connector tests use a mock `hc`. With Herdr Core running, you can make sure that the live connection works by opening `/api/sessions`. A response with `"available": true` and no sessions means that no terminal matches the worktree.
+To test locally before publishing, run `npm install -g ./diff-tool-0.1.0.tgz` and then `pi install` with the installed package directory.

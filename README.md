@@ -1,14 +1,12 @@
 # Diff Tool · Alpha
 
-Review Git changes in the native desktop app. Select a line, ask a question, or request a change. Your coding agent receives the feedback and answers under that line.
+Review Git changes in a native desktop app and send line-level feedback to your coding agent.
 
-## Install or update the alpha
+## Install
 
-These commands need access to this private repository and a [published alpha](https://github.com/danielschafi/diff-tool/releases).
+Requires [GitHub CLI](https://cli.github.com/) with `gh auth login`. The installer verifies the SHA-256 checksum and bundles Node.js and the native app.
 
-Install [GitHub CLI](https://cli.github.com/) and run `gh auth login` once. The installer downloads the latest alpha, checks its SHA-256 checksum, and bundles Node.js and the native app. You do not need Cargo or a checkout.
-
-**macOS (Apple silicon) or Linux (x64, Ubuntu 24.04 with Wayland):**
+**macOS (Apple silicon) / Linux (x64, Ubuntu 24.04 Wayland):**
 
 ```sh
 gh api -H 'Accept: application/vnd.github.raw+json' repos/danielschafi/diff-tool/contents/scripts/install.sh | sh
@@ -20,126 +18,47 @@ gh api -H 'Accept: application/vnd.github.raw+json' repos/danielschafi/diff-tool
 gh api -H 'Accept: application/vnd.github.raw+json' repos/danielschafi/diff-tool/contents/scripts/install.ps1 | Out-String | Invoke-Expression
 ```
 
-The alpha is unsigned. Close Diff Tool before updating. If your shell cannot find `diff-tool`, follow the installer's PATH instructions.
+The alpha is unsigned. Close Diff Tool before updating. Check [releases](https://github.com/danielschafi/diff-tool/releases) for published builds, or build from source with `npm run install:local` (requires Git, Node.js 24+, and [native prerequisites](native/README.md)).
 
-Launch a review from any Git repository:
+## Usage
 
-```sh
-diff-tool
-```
-
-Use `diff-tool all` for all worktree changes, `branch` for the branch, or `main` to compare with `main`.
-
-## Review controls
-
-- **Command palette:** Press **Ctrl+Shift+P** (**⌘⇧P** on Mac) or select **Commands** to search actions, view options, and SSH or WSL setup.
-- **Search:** Press **Ctrl+F** (**⌘F**) to filter file names. Press **Ctrl+Shift+F** (**⌘⇧F**) to search all lines in the current diff.
-- **Comments and drafts:** Select a line and press **C** (or click **+** in the gutter) to ask a question or request a change. Save drafts locally, send directly to a connected Pi or Herdr Core target, or copy prompts (**Copy**, **Copy all**, **Batch**) to paste into an agent CLI.
-- **Review pane:** Open **Review** to view drafts and agent replies together and jump back to code.
-- **Comparisons and recipients:** Use the comparison menu in the top bar to switch comparisons or captured turns. Use the recipient menu to choose where feedback goes.
-
-## Review in WSL from Windows
-
-1. Install Git, `tar`, Linux Node.js 24+, and npm in the distribution.
-2. Open the command menu in Diff Tool and search for `WSL`.
-3. Choose the distribution and start setup. Windows starts the distribution if it is stopped.
-4. Open the review from PowerShell with the Linux repository path and distribution name:
-
-```powershell
-diff-tool wsl /home/me/projects/my-app Ubuntu
-```
-
-## Review over SSH
-
-Use a trusted Linux or macOS host with Git, `tar`, and SSH key login. Check `ssh dev` first. Replace `dev` with your SSH alias or `user@host`.
-
-To install the server from the app, search for `SSH` in the command menu. The host needs Node.js 24+ and npm for in-app setup.
-
-**From your desktop**, pass the remote repository path (relative to the remote home directory, or absolute):
+Run from any Git repository:
 
 ```sh
-diff-tool ssh dev projects/my-app
+diff-tool          # Latest captured turn, or worktree
+diff-tool all      # All worktree changes vs HEAD
+diff-tool branch   # Current branch vs merge base
+diff-tool main     # Worktree vs main (or any Git ref)
 ```
 
-Append `branch`, `last`, or a Git ref to change the comparison.
+For remote reviews, run `diff-tool ssh <host> <path>` or `diff-tool wsl <path> <distro>` (or search `SSH` / `WSL` in the command palette). See [ADVANCED.md](ADVANCED.md#review-over-ssh) for details.
 
-**From a remote shell or agent**, start the watcher on your desktop:
+## Controls
 
-```sh
-diff-tool setup ssh dev
-```
+| Action | Control |
+| --- | --- |
+| Command palette (all actions, view toggles, SSH/WSL setup) | `Ctrl+Shift+P` / `⌘⇧P` or **Commands** |
+| Filter file names | `Ctrl+F` / `⌘F` |
+| Search diff lines | `Ctrl+Shift+F` / `⌘⇧F` |
+| Comment on a line | Select line + `C`, or click `+` in gutter |
+| View drafts and replies | **Review** pane |
+| Send or copy feedback | **Send** (Pi / Herdr Core) or **Copy** / **Copy all** / **Batch** |
+| Switch comparison or recipient | Top-bar comparison and recipient menus |
 
-Run `~/.local/bin/diff-tool` inside the remote repository. For Codex, run `~/.local/bin/diff-tool setup codex` on the host. For Pi, run `pi install ~/.local/share/diff-tool/node_modules/diff-tool` on the host, then `/reload` and `/diff-tool` in Pi.
+## Agent setup
 
-Keep the desktop terminal open during reviews. Press Ctrl+C to disconnect. Use `diff-tool watch dev` to reconnect. Repeat `diff-tool setup ssh dev` after upgrading.
+Setup registers MCP or extension support so agents can capture turns, open `/diff-tool`, and reply under your lines.
 
-`diff-tool ssh` and `diff-tool setup ssh` install the server under `~/.local/share/diff-tool` on first use. Only one desktop can watch a remote account at a time. The host needs npm registry access. Setup asks before downloading missing Node.js 24 and npm (requires `curl` and `sha256sum` or `shasum`). The host needs neither Rust nor a display.
+| Agent | Setup |
+| --- | --- |
+| Antigravity | `diff-tool setup antigravity` (MCP + `/diff-tool` skill) |
+| Codex | `diff-tool setup codex` (MCP) |
+| Pi | `pi install ~/.local/opt/diff-tool` (macOS/Linux), `pi install "$env:LOCALAPPDATA\DiffTool\app"` (Windows), or `pi install .` from a built checkout, then `/reload` and `/diff-tool` |
+| Other MCP clients | `diff-tool setup mcp` |
+| No MCP | [Manual hook instructions](integrations/agent-hook/AGENT_INSTRUCTIONS.md) |
 
-Managed SSH servers require a private credential for every request. Diff Tool passes it to the desktop over SSH. The printed remote link alone cannot open the review. Stop any older, unauthenticated servers before using a shared host.
+**Pi** and agents running in [Herdr Core](https://github.com/herdrdev/herdr-core) receive feedback directly. Other agents use copy-paste prompts.
 
-## Build from source
+## More
 
-Install Git and Node.js 24+ with npm. See [native/README.md](native/README.md) for compiler prerequisites. From the checkout, run:
-
-```sh
-npm run install:local
-```
-
-The installer asks before downloading Rust through rustup if Cargo is missing. Noninteractive sessions print manual steps instead. The build links `diff-tool` into npm's global bin directory.
-
-If `diff-tool all` still opens an older version on macOS or Linux, run `type -a diff-tool`. A GitHub release in `~/.local/bin` can appear before npm's link. To run the source build without removing the release, run `"$(npm prefix -g)/bin/diff-tool" all` from the repository you want to review.
-
-## Antigravity
-
-After installation:
-
-```sh
-diff-tool setup antigravity
-```
-
-This writes the MCP server into `~/.gemini/config/mcp_config.json` and installs the `/diff-tool` skill at `~/.gemini/config/skills/diff-tool/SKILL.md`. Check registration with `agy mcp list`. Restart Antigravity or run `/mcp`, then use `/diff-tool` in any Git repository workspace. Review in the native app and paste the feedback into the chat.
-
-## Codex
-
-After installation:
-
-```sh
-diff-tool setup codex
-```
-
-This registers Diff Tool with the Codex CLI. Start a new Codex session in a Git repository and ask for a change. Codex captures the turn and posts the review link when the work is ready. Review in the native app, copy the feedback into the Codex chat, and Codex answers under the right line.
-
-## Pi
-
-For the alpha, run `pi install ~/.local/opt/diff-tool` on macOS or Linux. On Windows, run `pi install "$env:LOCALAPPDATA\DiffTool\app"` in PowerShell.
-
-For a source installation, if you already ran `npm run install:local`, run `pi install .` in the checkout. Otherwise, run `npm run install:pi` to build and register the extension in one step. Keep the checkout in place.
-
-Run `/reload` once in an open Pi session.
-
-1. Ask Pi to make a change in a Git repository.
-2. Type `/diff-tool`. Pi prints a private link and opens the native app.
-3. Add questions or change requests on lines and send them to Pi.
-4. Pi receives the feedback in the same conversation and replies under that line.
-
-Use `/diff-tool all` for all worktree changes, `branch` for the branch, or `/diff-tool main` to compare with `main`.
-
-## Other agents
-
-- **Any MCP client:** `diff-tool setup mcp` prints the server command to register.
-- **Agents without MCP:** use the [manual hook instructions](integrations/agent-hook/AGENT_INSTRUCTIONS.md).
-- **Direct delivery without copy-paste:** run the agent in [Herdr Core](https://github.com/herdrdev/herdr-core) on the same host. The app sends feedback straight to the terminal.
-
-## How feedback travels
-
-- **Pi and Herdr Core:** direct delivery to the session or terminal.
-- **Codex, Antigravity, and other MCP agents:** the app produces a copyable prompt. Paste it into the agent chat. The prompt names each item's file, exact lines, selected code, and ID, so the agent answers under the right line.
-
-## Notes
-
-- The review link lets the app send instructions to your agent session. Do not share it.
-- Pi snapshots the worktree before and after each task. The review shows that task's exact changes. Keep secrets out of reviewed files.
-- `DIFF_TOOL_TOKEN` protects mutations when the server requires a token.
-- `DIFF_TOOL_NATIVE_BIN` overrides the auto-detected native binary path.
-
-Details live in [ADVANCED.md](ADVANCED.md): standalone CLI, manual server, SSH, capture rules, Herdr, review sources, release build.
+See [ADVANCED.md](ADVANCED.md) for SSH, WSL, source build tips, Herdr Core, LSP symbol docs, security notes, environment variables, and release packaging.
