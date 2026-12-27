@@ -453,18 +453,41 @@ impl Review {
                 let edit_id = id.clone();
                 let copy_id = id.clone();
                 let preview_id = id.clone();
+                let send_id = id.clone();
                 let edit_press_id = format!("review-edit-{id}");
                 let edit_press_for_click = edit_press_id.clone();
                 let copy_press_id = format!("review-copy-{id}");
                 let copy_press_for_click = copy_press_id.clone();
                 let preview_press_id = format!("review-preview-{id}");
                 let preview_press_for_click = preview_press_id.clone();
+                let send_press_id = format!("review-send-{id}");
+                let send_press_for_click = send_press_id.clone();
                 let delete_press_id = format!("review-delete-{id}");
                 let delete_press_for_click = delete_press_id.clone();
-                let mut actions = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
+                let has_session = n
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty());
+                let mut actions = div().flex().flex_wrap().gap_1();
+                if has_session {
+                    actions = actions.child(pulse(
+                        &send_press_id,
+                        Button::new(send_press_id.clone())
+                            .small()
+                            .outline()
+                            .label("Send")
+                            .disabled(busy || detached)
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("review-send-{id}")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                mark_press(&send_press_for_click);
+                                v.send_one_draft(&send_id, cx);
+                            })),
+                    ));
+                }
+                actions = actions
                     .child(pulse(
                         &edit_press_id,
                         Button::new(edit_press_id.clone())
@@ -501,13 +524,13 @@ impl Review {
                                 v.copy_one_draft(&copy_id, cx)
                             })),
                     ));
-                if n.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
+                if has_session {
                     actions = actions.child(pulse(
                         &preview_press_id,
                         Button::new(preview_press_id.clone())
                             .small()
                             .outline()
-                            .label("Preview send")
+                            .label("Preview")
                             .disabled(busy || detached)
                             .debug_selector({
                                 let id = id.clone();

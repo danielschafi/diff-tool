@@ -88,6 +88,7 @@ pub enum ComposerEvent {
     BodyChanged(String),
     ModeChanged(NoteMode),
     SaveDraft,
+    Send,
     Cancel,
     ConfirmDiscard,
     KeepEditing,
@@ -107,6 +108,7 @@ pub struct Composer {
     error: Option<String>,
     ambiguous: bool,
     target_hint: Option<String>,
+    send_available: bool,
     confirm_discard: bool,
 }
 
@@ -140,6 +142,7 @@ impl Composer {
             error: None,
             ambiguous: false,
             target_hint: None,
+            send_available: false,
             confirm_discard: false,
         }
     }
@@ -249,6 +252,13 @@ impl Composer {
         cx.notify();
     }
 
+    pub fn set_send_available(&mut self, available: bool, cx: &mut Context<Self>) {
+        if self.send_available != available {
+            self.send_available = available;
+            cx.notify();
+        }
+    }
+
     pub fn confirm_discard(&self) -> bool {
         self.confirm_discard
     }
@@ -318,6 +328,7 @@ impl Render for Composer {
         let saving = self.saving;
         let ambiguous = self.ambiguous;
         let editing = self.editing_note_id.is_some();
+        let send_available = self.send_available;
         let has_text = !self.text.read(cx).value().trim().is_empty();
         let save_label = if saving {
             "Saving…"
@@ -326,6 +337,7 @@ impl Render for Composer {
         } else {
             "Save draft"
         };
+        let send_label = if editing { "Save & Send" } else { "Send" };
 
         v_flex()
             .id("composer")
@@ -572,19 +584,37 @@ impl Render for Composer {
                                         cx.emit(ComposerEvent::Cancel);
                                     })),
                             ))
-                            .child(pulse(
-                                "composer-save",
-                                Button::new("composer-save")
+                            .child(pulse("composer-save", {
+                                let button = Button::new("composer-save")
                                     .small()
-                                    .primary()
                                     .label(save_label)
                                     .disabled(saving || ambiguous || !has_text)
                                     .debug_selector(|| "composer-save".into())
                                     .on_click(cx.listener(|_, _, _, cx| {
                                         mark_press("composer-save");
                                         cx.emit(ComposerEvent::SaveDraft);
-                                    })),
-                            )),
+                                    }));
+                                if send_available {
+                                    button.outline()
+                                } else {
+                                    button.primary()
+                                }
+                            }))
+                            .children(send_available.then(|| {
+                                pulse(
+                                    "composer-send",
+                                    Button::new("composer-send")
+                                        .small()
+                                        .primary()
+                                        .label(send_label)
+                                        .disabled(saving || ambiguous || !has_text)
+                                        .debug_selector(|| "composer-send".into())
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            mark_press("composer-send");
+                                            cx.emit(ComposerEvent::Send);
+                                        })),
+                                )
+                            })),
                     ),
             )
     }

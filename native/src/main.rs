@@ -2435,22 +2435,16 @@ impl Review {
     }
 
     fn target_hint_text(&self) -> String {
-        let (Some(connection), Some(loaded)) = (&self.connection, &self.loaded) else {
-            return "Target: Copy prompt manually".to_string();
-        };
         match &self.selected_session {
-            SelectedSession::Session(id) => {
-                let name = connection
-                    .sessions(&loaded.bootstrap)
-                    .iter()
-                    .find(|s| &s.id == id)
-                    .and_then(|s| s.name.clone())
-                    .unwrap_or_else(|| id.clone());
-                format!("Target: {name}")
-            }
+            SelectedSession::Session(id) => self.session_target_hint(Some(id)),
             SelectedSession::Manual => "Target: Copy prompt manually".to_string(),
             SelectedSession::Unselected => {
-                if connection.sessions(&loaded.bootstrap).len() > 1 {
+                let multiple = self.connection.as_ref().is_some_and(|connection| {
+                    self.loaded
+                        .as_ref()
+                        .is_some_and(|loaded| connection.sessions(&loaded.bootstrap).len() > 1)
+                });
+                if multiple {
                     "Choose an agent session".to_string()
                 } else {
                     "Target: Copy prompt manually".to_string()
@@ -2459,16 +2453,68 @@ impl Review {
         }
     }
 
+    fn session_target_hint(&self, session_id: Option<&str>) -> String {
+        let Some(id) = session_id else {
+            return "Target: Copy prompt manually".to_string();
+        };
+        let name = self
+            .connection
+            .as_ref()
+            .and_then(|connection| {
+                let loaded = self.loaded.as_ref()?;
+                connection
+                    .sessions(&loaded.bootstrap)
+                    .iter()
+                    .find(|s| s.id == id)
+                    .and_then(|s| s.name.clone())
+            })
+            .unwrap_or_else(|| id.to_string());
+        format!("Target: {name}")
+    }
+
+    fn composer_target_hint(&self) -> String {
+        if let Some(editing_id) = self
+            .composer
+            .as_ref()
+            .and_then(|s| s.editing.as_ref())
+            .map(|e| e.id.clone())
+            && let Some(note) = self.notes.iter().find(|n| n.id == editing_id)
+        {
+            return self.session_target_hint(note.session_id.as_deref());
+        }
+        self.target_hint_text()
+    }
+
     fn sync_composer_target(&self, cx: &mut Context<Self>) {
+        let hint = self.composer_target_hint();
+        let required = self.target_required();
+        let editing_id = self
+            .composer
+            .as_ref()
+            .and_then(|s| s.editing.as_ref())
+            .map(|e| e.id.clone());
+        let send_available = if let Some(id) = editing_id {
+            self.notes
+                .iter()
+                .find(|n| n.id == id)
+                .and_then(|n| n.session_id.as_deref())
+                .is_some_and(|session| !session.is_empty())
+        } else {
+            self.target_session_id().is_some()
+        };
         let Some(session) = &self.composer else {
             return;
         };
-        let hint = self.target_hint_text();
-        let required = self.target_required();
         session.entity.update(cx, |composer, cx| {
             composer.set_target_hint(Some(hint), cx);
+            composer.set_send_available(send_available, cx);
             if !required
-                && composer.error() == Some("Choose an agent session or Clipboard before saving.")
+                && matches!(
+                    composer.error(),
+                    Some("Choose an agent session or Clipboard before saving.")
+                        | Some("Choose an agent session before sending.")
+                        | Some("No agent session is selected. Save the draft and copy it.")
+                )
             {
                 composer.set_error(None, cx);
             }
@@ -3120,6 +3166,15 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let editing_id = editing.as_ref().map(|e| e.id.clone());
+        let send_available = if let Some(id) = &editing_id {
+            self.notes
+                .iter()
+                .find(|n| &n.id == id)
+                .and_then(|n| n.session_id.as_deref())
+                .is_some_and(|session| !session.is_empty())
+        } else {
+            self.target_session_id().is_some()
+        };
         let entity = cx.new(|cx| {
             let mut c = Composer::new(window, cx);
             c.set_text(body, window, cx);
@@ -3127,6 +3182,7 @@ impl Review {
             c.set_anchor_label(Some(anchor_label), cx);
             c.set_editing_note_id(editing_id, cx);
             c.set_target_hint(Some(target_hint), cx);
+            c.set_send_available(send_available, cx);
             c.set_saving(saving, cx);
             c.set_ambiguous(ambiguous, cx);
             c
@@ -3150,7 +3206,10 @@ impl Review {
                     this.remeasure_composer_row();
                 }
                 ComposerEvent::SaveDraft => {
-                    this.save_composer(window, cx);
+                    this.save_composer(false, window, cx);
+                }
+                ComposerEvent::Send => {
+                    this.save_composer(true, window, cx);
                 }
                 ComposerEvent::Cancel => {
                     this.cancel_composer(window, cx);
@@ -3287,7 +3346,7 @@ impl Review {
             ComposerAnchorTarget::DetachedNote(note.id.clone())
         };
         let anchor_label = notes_ui::format_anchor_label(&note.anchor);
-        let target_hint = self.target_hint_text();
+        let target_hint = self.session_target_hint(note.session_id.as_deref());
         let editing = EditingDraft {
             id: note.id.clone(),
             original_body: note.body.clone(),
@@ -3360,7 +3419,7 @@ impl Review {
         }
     }
 
-    fn save_composer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn save_composer(&mut self, send: bool, _window: &mut Window, cx: &mut Context<Self>) {
         let (Some(connection), Some(loaded), Some(session)) = (
             self.connection.clone(),
             self.loaded.as_ref(),
@@ -3404,15 +3463,25 @@ impl Review {
                     }
                     match result {
                         Ok(updated) => {
+                            let updated_id = updated.id.clone();
                             if let Some(slot) = view.notes.iter_mut().find(|n| n.id == updated.id) {
                                 *slot = updated;
                             } else {
                                 view.notes.push(updated);
                             }
-                            view.notes_notice = Some("Draft updated".to_string());
                             view.close_composer_internal(cx);
                             view.sync_list_for_notes();
                             view.pending_focus_diff = true;
+                            if send {
+                                if !view.send_one_draft(&updated_id, cx) {
+                                    view.notes_notice = Some(
+                                        "Draft updated · Not sent (another action is in progress)."
+                                            .to_string(),
+                                    );
+                                }
+                            } else {
+                                view.notes_notice = Some("Draft updated".to_string());
+                            }
                         }
                         Err(err) => {
                             if let Some(session) = &view.composer {
@@ -3432,9 +3501,21 @@ impl Review {
         }
 
         if self.target_required() {
+            let message = if send {
+                "Choose an agent session before sending."
+            } else {
+                "Choose an agent session or Clipboard before saving."
+            };
+            entity.update(cx, |c, cx| {
+                c.set_error(Some(message.to_string()), cx);
+            });
+            self.remeasure_composer_row();
+            return;
+        }
+        if send && self.target_session_id().is_none() {
             entity.update(cx, |c, cx| {
                 c.set_error(
-                    Some("Choose an agent session or Clipboard before saving.".to_string()),
+                    Some("No agent session is selected. Save the draft and copy it.".to_string()),
                     cx,
                 );
             });
@@ -3501,10 +3582,19 @@ impl Review {
                         if view.pane.open {
                             view.compact_note(&created_id,cx);
                         }
-                        view.notes_notice = Some("Draft saved · Not sent".to_string());
                         view.close_composer_internal(cx);
                         view.sync_list_for_notes();
                         view.pending_focus_diff = true;
+                        if send {
+                            if !view.send_one_draft(&created_id, cx) {
+                                view.notes_notice = Some(
+                                    "Draft saved · Not sent (another action is in progress)."
+                                        .to_string(),
+                                );
+                            }
+                        } else {
+                            view.notes_notice = Some("Draft saved · Not sent".to_string());
+                        }
                     }
                     Err(err) => {
                         let ambiguous = Self::is_ambiguous_transport_error(&err);
@@ -5023,22 +5113,32 @@ impl Review {
                     let relocated_hint = note_layout.relocated_hints.get(&note_ix).cloned();
                     let busy = busy_note_id.as_deref() == Some(note.id.as_str());
                     let has_session = note.session_id.as_deref().is_some_and(|s| !s.is_empty());
-                    let send_label = (note.status == NoteStatus::Draft && !show_anchor_snippet)
-                        .then_some(if has_session { "Preview send" } else { "Copy" });
-                    let on_send =
-                        (note.status == NoteStatus::Draft && !show_anchor_snippet).then(|| {
-                            let entity = entity.clone();
-                            let note_id = note.id.clone();
-                            Rc::new(move |_window: &mut Window, cx: &mut App| {
-                                entity.update(cx, |view, cx| {
-                                    if has_session {
-                                        view.preview_one_draft(&note_id, cx);
-                                    } else {
-                                        view.copy_one_draft(&note_id, cx);
-                                    }
-                                });
-                            }) as notes_ui::NoteCallback
-                        });
+                    let draft_actions = note.status == NoteStatus::Draft && !show_anchor_snippet;
+                    let send_label =
+                        draft_actions.then_some(if has_session { "Send" } else { "Copy" });
+                    let on_send = draft_actions.then(|| {
+                        let entity = entity.clone();
+                        let note_id = note.id.clone();
+                        Rc::new(move |_window: &mut Window, cx: &mut App| {
+                            entity.update(cx, |view, cx| {
+                                if has_session {
+                                    view.send_one_draft(&note_id, cx);
+                                } else {
+                                    view.copy_one_draft(&note_id, cx);
+                                }
+                            });
+                        }) as notes_ui::NoteCallback
+                    });
+                    let preview_label = (draft_actions && has_session).then_some("Preview");
+                    let on_preview = (draft_actions && has_session).then(|| {
+                        let entity = entity.clone();
+                        let note_id = note.id.clone();
+                        Rc::new(move |_window: &mut Window, cx: &mut App| {
+                            entity.update(cx, |view, cx| {
+                                view.preview_one_draft(&note_id, cx);
+                            });
+                        }) as notes_ui::NoteCallback
+                    });
                     let on_edit = (note.status == NoteStatus::Draft).then(|| {
                         let entity = entity.clone();
                         let note = note.clone();
@@ -5076,6 +5176,8 @@ impl Review {
                             show_anchor_snippet,
                             send_label,
                             on_send,
+                            preview_label,
+                            on_preview,
                             on_edit,
                             on_delete,
                             on_cancel_queued,
@@ -10914,6 +11016,7 @@ mod tests {
         fail_next_notes_get: Option<(u16, String)>,
         preview_destination: Option<String>,
         omit_batch_note: bool,
+        complete_single_send: bool,
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> (String, Vec<u8>) {
@@ -11071,9 +11174,34 @@ mod tests {
                         guard.notes[0].body = "changed".into();
                         (409, "Conflict", r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into())
                     } else if path.ends_with("/send") {
-                        guard.notes[0].status = NoteStatus::Sent;
-                        drop(stream);
-                        continue;
+                        let complete = guard.complete_single_send;
+                        let note_id = path
+                            .strip_prefix("/api/notes/")
+                            .and_then(|rest| rest.strip_suffix("/send"))
+                            .unwrap_or("");
+                        if let Some(note) = guard.notes.iter_mut().find(|n| n.id == note_id) {
+                            note.status = NoteStatus::Sent;
+                            if complete {
+                                let note = note.clone();
+                                let payload = format!("  code β\n{}\n", note.body);
+                                (
+                                    200,
+                                    "OK",
+                                    serde_json::to_string(&diff_tool_native::wire::SendResponse {
+                                        note,
+                                        payload,
+                                        delivered: true,
+                                        error: None,
+                                    })
+                                    .unwrap(),
+                                )
+                            } else {
+                                drop(stream);
+                                continue;
+                            }
+                        } else {
+                            (404, "Not Found", r#"{"error":"Note not found"}"#.into())
+                        }
                     } else {
                         guard.notes[0].status = NoteStatus::Answered;
                         guard.notes[0].answer = Some("first".into());
@@ -11831,6 +11959,231 @@ mod tests {
     }
 
     #[gpui::test]
+    fn composer_send_saves_and_sends_one_draft_without_batch(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let sessions = vec![diff_tool_native::wire::Session {
+            id: "herdr:a".into(),
+            name: Some("Agent A".into()),
+            status: Some("idle".into()),
+            cwd: None,
+        }];
+        let (url, state) = notes_service(sessions, vec![]);
+        state.lock().unwrap().complete_single_send = true;
+        state.lock().unwrap().preview_destination = Some("herdr".into());
+        let path = std::env::temp_dir().join(format!(
+            "diff-direct-send-composer-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("Send this question directly");
+        draw_window(cx);
+        assert!(cx.debug_bounds("composer-send").is_some());
+
+        click_selector(cx, "composer-send", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert!(r.delivery.is_none());
+            assert_eq!(r.notes.len(), 1);
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            assert_eq!(r.notes_notice.as_deref(), Some("Sent"));
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.created_requests.len(), 1);
+        assert_eq!(guard.sends.len(), 1);
+        assert_eq!(guard.sends[0]["expectedSessionId"], "herdr:a");
+        assert!(guard.sends[0]["expectedVersion"].is_string());
+        assert!(
+            guard.sends[0]["expectedPayload"]
+                .as_str()
+                .unwrap()
+                .contains("Send this question directly")
+        );
+        drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn note_card_send_sends_one_draft_without_opening_batch(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        }))
+        .unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        state.lock().unwrap().complete_single_send = true;
+        let path =
+            std::env::temp_dir().join(format!("diff-direct-send-card-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+
+        assert!(cx.debug_bounds("note-send-a").is_some());
+        assert!(cx.debug_bounds("note-preview-a").is_some());
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.delivery.is_none());
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            assert_eq!(r.notes_notice.as_deref(), Some("Sent"));
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.sends.len(), 1);
+        assert_eq!(guard.sends[0]["expectedSessionId"], "pi:a");
+        assert_eq!(guard.sends[0]["expectedVersion"], "v");
+        assert_eq!(guard.sends[0]["expectedPayload"], "  code β\na\n");
+        drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn direct_send_unknown_status_opens_recheck_without_offering_resend(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        }))
+        .unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        let path = std::env::temp_dir().join(format!(
+            "diff-direct-send-unknown-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        state.lock().unwrap().fail_next_notes_get = Some((500, "status down".into()));
+
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+            assert!(r.notes_notice.is_none());
+            let tray = r.delivery.as_ref().expect("status tray opens");
+            assert!(tray.finished);
+            assert!(tray.message.contains("could not be loaded"));
+        });
+        assert!(cx.debug_bounds("delivery-recheck").is_some());
+        assert!(cx.debug_bounds("delivery-send").is_none());
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+
+        click_selector(cx, "delivery-recheck", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            let tray = r.delivery.as_ref().expect("status tray stays open");
+            assert!(tray.message.contains("Saved status"));
+        });
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn editing_draft_uses_its_own_session_for_hint_and_save_and_send(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let sessions = vec![
+            diff_tool_native::wire::Session {
+                id: "herdr:a".into(),
+                name: Some("Agent A".into()),
+                status: Some("idle".into()),
+                cwd: None,
+            },
+            diff_tool_native::wire::Session {
+                id: "herdr:b".into(),
+                name: Some("Agent B".into()),
+                status: Some("idle".into()),
+                cwd: None,
+            },
+        ];
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"herdr:a","status":"draft","createdAt":"t","updatedAt":"v"
+        }))
+        .unwrap();
+        let (url, state) = notes_service(sessions, vec![draft]);
+        state.lock().unwrap().complete_single_send = true;
+        state.lock().unwrap().preview_destination = Some("herdr".into());
+        let path =
+            std::env::temp_dir().join(format!("diff-direct-send-edit-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select_session(SelectedSession::Manual, false, cx)
+            });
+        });
+        draw_window(cx);
+        click_selector(cx, "note-edit-a", gpui::Modifiers::none());
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            let composer = r.composer.as_ref().unwrap().entity.read(cx);
+            assert_eq!(composer.target_hint(), Some("Target: Agent A"));
+        });
+        assert!(cx.debug_bounds("composer-send").is_some());
+
+        click_selector(cx, "composer-send", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert!(r.delivery.is_none());
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.sends.len(), 1);
+        assert_eq!(guard.sends[0]["expectedSessionId"], "herdr:a");
+        drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
     fn creates_edits_deletes_and_handles_sessions_errors_and_switching(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -11906,6 +12259,7 @@ mod tests {
         cx.simulate_keystrokes("c");
         cx.simulate_input("Split this helper");
         draw_window(cx);
+        assert!(cx.debug_bounds("composer-send").is_none());
 
         // Trying to save while target_required keeps typed text and shows hint.
         click_selector(cx, "composer-save", gpui::Modifiers::none());

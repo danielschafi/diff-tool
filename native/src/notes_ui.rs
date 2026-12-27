@@ -240,8 +240,10 @@ pub struct NoteCardProps<'a> {
     pub busy: bool,
     pub active: bool,
     pub show_anchor_snippet: bool,
-    pub send_label: Option<&'static str>,
+    pub send_label: Option<&'a str>,
     pub on_send: Option<NoteCallback>,
+    pub preview_label: Option<&'a str>,
+    pub on_preview: Option<NoteCallback>,
     pub on_edit: Option<NoteCallback>,
     pub on_delete: Option<NoteCallback>,
     pub on_cancel_queued: Option<NoteCallback>,
@@ -323,12 +325,30 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                 Button::new(press_id.clone())
                     .small()
                     .outline()
-                    .label(props.send_label.unwrap_or("Preview send"))
+                    .label(props.send_label.unwrap_or("Send"))
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-send-{note_id}"))
                     .on_click(move |_, window, cx| {
                         crate::ui::mark_press(&press_for_click);
                         on_send(window, cx);
+                    }),
+            ));
+        }
+        if let Some(on_preview) = props.on_preview {
+            let note_id = note.id.clone();
+            let press_id = format!("note-preview-{}", note.id);
+            let press_for_click = press_id.clone();
+            actions = actions.child(crate::ui::pulse(
+                &press_id,
+                Button::new(press_id.clone())
+                    .small()
+                    .outline()
+                    .label(props.preview_label.unwrap_or("Preview"))
+                    .disabled(props.busy)
+                    .debug_selector(move || format!("note-preview-{note_id}"))
+                    .on_click(move |_, window, cx| {
+                        crate::ui::mark_press(&press_for_click);
+                        on_preview(window, cx);
                     }),
             ));
         }

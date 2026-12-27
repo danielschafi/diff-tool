@@ -221,7 +221,7 @@ fn capture_review(narrow: bool) {
         std::env::set_var("DIFF_TOOL_NATIVE_STATE_DIR", &state_dir);
     }
 
-    let url = tests::stage_c_service();
+    let url = format!("{}?session=pi:main", tests::stage_c_service());
     let mut cx = make_headless_cx();
     let mut review_entity = None;
     let window = cx

@@ -119,6 +119,16 @@ fn copy_prompt(p: &Preview, cx: &mut App) -> String {
     }
 }
 
+fn send_status_label(note: &Note) -> &'static str {
+    match note.status {
+        NoteStatus::Draft => "Not sent",
+        NoteStatus::Queued => "Queued for delivery",
+        NoteStatus::Sent => "Sent",
+        NoteStatus::Answered => "Answered",
+        NoteStatus::Error => "Send failed",
+    }
+}
+
 impl Review {
     pub(super) fn copy_one_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.delivery.is_some() || self.switching || self.copy_drafts_task.is_some() {
@@ -152,6 +162,124 @@ impl Review {
             ..Tray::default()
         });
         self.request_delivery(false, cx);
+    }
+
+    /// Send one draft straight to its session without opening the Batch view.
+    /// Returns false when another action currently blocks the send.
+    pub(super) fn send_one_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        if self.delivery.is_some()
+            || self.switching
+            || self.copy_drafts_task.is_some()
+            || self.note_action_busy.is_some()
+        {
+            return false;
+        }
+        let Some(connection) = self.connection.clone() else {
+            return false;
+        };
+        let Some(loaded) = self.loaded.as_ref() else {
+            return false;
+        };
+        let Some(note) = self
+            .notes
+            .iter()
+            .find(|n| n.id == id && n.status == NoteStatus::Draft)
+            .cloned()
+        else {
+            return false;
+        };
+        if note
+            .session_id
+            .as_deref()
+            .is_none_or(|session| session.is_empty())
+        {
+            return false;
+        }
+        let review = loaded.diff.id.clone();
+        let generation = self.generation;
+        let note_id = note.id;
+        self.pause_polling();
+        self.note_action_busy = Some(note_id.clone());
+        self.notes_notice = Some("Sending…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let send_id = note_id.clone();
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let ids = std::slice::from_ref(&send_id);
+                    let p = preview(&connection, ids)?;
+                    if !can_send(&p) {
+                        return Err(p
+                            .error
+                            .unwrap_or_else(|| "This draft cannot be sent.".into()));
+                    }
+                    Ok(deliver(&connection, ids, &p, &review))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.generation != generation {
+                    return;
+                }
+                if view.note_action_busy.as_deref() == Some(note_id.as_str()) {
+                    view.note_action_busy = None;
+                }
+                match outcome {
+                    Ok(Outcome::Sent { saved, message })
+                        if saved.iter().any(|n| n.id == note_id) =>
+                    {
+                        reconcile(&mut view.notes, std::slice::from_ref(&note_id), &saved);
+                        let status = view
+                            .notes
+                            .iter()
+                            .find(|n| n.id == note_id)
+                            .map(send_status_label)
+                            .unwrap_or("Status unknown");
+                        let message = message.trim();
+                        view.notes_notice = Some(if message.is_empty() {
+                            status.to_string()
+                        } else {
+                            format!("{message} · {status}")
+                        });
+                        view.sync_poll_scope(false, cx);
+                        view.sync_list_for_notes();
+                    }
+                    Ok(Outcome::Sent { message, .. }) => {
+                        view.notes_notice = None;
+                        view.delivery = Some(Tray {
+                            ids: vec![note_id],
+                            message,
+                            finished: true,
+                            ..Tray::default()
+                        });
+                    }
+                    Ok(Outcome::Preview(Ok(fresh), _)) => {
+                        for fresh_note in &fresh.notes {
+                            if let Some(slot) =
+                                view.notes.iter_mut().find(|n| n.id == fresh_note.id)
+                            {
+                                slot.clone_from(fresh_note);
+                            }
+                        }
+                        view.notes_notice =
+                            Some("Draft changed. Check it and press Send again.".into());
+                        view.sync_poll_scope(false, cx);
+                        view.sync_list_for_notes();
+                    }
+                    Ok(Outcome::Preview(Err(error), _)) => {
+                        view.notes_notice = Some(format!("Preview unavailable: {error}"));
+                        view.sync_poll_scope(false, cx);
+                    }
+                    Err(error) => {
+                        view.notes_notice = Some(format!("Could not send draft: {error}"));
+                        view.sync_poll_scope(false, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        true
     }
 
     pub(super) fn copy_drafts(&mut self, cx: &mut Context<Self>) {
