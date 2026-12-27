@@ -96,7 +96,7 @@ impl Review {
             anchor: note.anchor,
         };
         let generation = (self.generation, self.notes_generation);
-        self.note_action_busy = Some(note.id);
+        self.note_action_busy = Some((note.id, NoteActionKind::UndoingDelete));
         self.notes_notice = Some("Restoring draft…".into());
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -121,6 +121,7 @@ impl Review {
                         view.notes_notice = None;
                         view.notes_error =
                             Some(format!("Check Review before retrying the restore. {err}"));
+                        view.notes_error_from_load = false;
                         view.reload_notes_and_reconcile(cx);
                     }
                 }
@@ -229,6 +230,7 @@ impl Review {
         for &i in indices {
             let n = &self.notes[i];
             let detached = layout.detached.contains(&i);
+            let sending = self.is_sending_note(&n.id);
             let selected = self.pane.selected.as_ref() == Some(&n.id);
             let label = layout
                 .current_locations
@@ -464,10 +466,7 @@ impl Review {
                 let send_press_for_click = send_press_id.clone();
                 let delete_press_id = format!("review-delete-{id}");
                 let delete_press_for_click = delete_press_id.clone();
-                let has_session = n
-                    .session_id
-                    .as_deref()
-                    .is_some_and(|session| !session.is_empty());
+                let has_session = note_has_session(n);
                 let mut actions = div().flex().flex_wrap().gap_1();
                 if has_session {
                     actions = actions.child(pulse(
@@ -475,7 +474,9 @@ impl Review {
                         Button::new(send_press_id.clone())
                             .small()
                             .outline()
-                            .label("Send")
+                            .label(if sending { "Sending…" } else { "Send" })
+                            .accessibility_label(format!("Send draft at {label}"))
+                            .tooltip("Send this draft to its agent session")
                             .disabled(busy || detached)
                             .debug_selector({
                                 let id = id.clone();
@@ -486,6 +487,24 @@ impl Review {
                                 v.send_one_draft(&send_id, cx);
                             })),
                     ));
+                    actions = actions.child(pulse(
+                        &preview_press_id,
+                        Button::new(preview_press_id.clone())
+                            .small()
+                            .outline()
+                            .label("Preview")
+                            .accessibility_label(format!("Preview prompt for draft at {label}"))
+                            .tooltip("Preview the prompt before sending")
+                            .disabled(busy || detached)
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("review-preview-{id}")
+                            })
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                mark_press(&preview_press_for_click);
+                                v.preview_one_draft(&preview_id, cx)
+                            })),
+                    ));
                 }
                 actions = actions
                     .child(pulse(
@@ -494,6 +513,7 @@ impl Review {
                             .small()
                             .outline()
                             .label("Edit")
+                            .accessibility_label(format!("Edit draft at {label}"))
                             .disabled(busy)
                             .debug_selector({
                                 let id = id.clone();
@@ -514,6 +534,7 @@ impl Review {
                             .small()
                             .outline()
                             .label("Copy")
+                            .accessibility_label(format!("Copy draft at {label}"))
                             .disabled(busy || detached)
                             .debug_selector({
                                 let id = id.clone();
@@ -524,24 +545,6 @@ impl Review {
                                 v.copy_one_draft(&copy_id, cx)
                             })),
                     ));
-                if has_session {
-                    actions = actions.child(pulse(
-                        &preview_press_id,
-                        Button::new(preview_press_id.clone())
-                            .small()
-                            .outline()
-                            .label("Preview")
-                            .disabled(busy || detached)
-                            .debug_selector({
-                                let id = id.clone();
-                                move || format!("review-preview-{id}")
-                            })
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                mark_press(&preview_press_for_click);
-                                v.preview_one_draft(&preview_id, cx)
-                            })),
-                    ));
-                }
                 card =
                     card.child(div().text_xs().text_color(theme.muted_foreground).child(
                         if detached {

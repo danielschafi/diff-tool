@@ -316,16 +316,25 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
 
     if is_draft {
         let mut actions = h_flex().items_center().gap_1();
+        let anchor = format_anchor_label(&note.anchor);
         if let Some(on_send) = props.on_send {
             let note_id = note.id.clone();
             let press_id = format!("note-send-{}", note.id);
             let press_for_click = press_id.clone();
+            let send_action = props.send_label.unwrap_or("Send");
+            let send_tooltip = if send_action == "Copy" {
+                "Copy this draft to the clipboard"
+            } else {
+                "Send this draft to its agent session"
+            };
             actions = actions.child(crate::ui::pulse(
                 &press_id,
                 Button::new(press_id.clone())
                     .small()
                     .outline()
-                    .label(props.send_label.unwrap_or("Send"))
+                    .label(send_action)
+                    .accessibility_label(format!("{send_action} draft at {anchor}"))
+                    .tooltip(send_tooltip)
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-send-{note_id}"))
                     .on_click(move |_, window, cx| {
@@ -344,6 +353,8 @@ pub fn render_note_card(props: NoteCardProps<'_>, cx: &App) -> AnyElement {
                     .small()
                     .outline()
                     .label(props.preview_label.unwrap_or("Preview"))
+                    .accessibility_label(format!("Preview prompt for draft at {anchor}"))
+                    .tooltip("Preview the prompt before sending")
                     .disabled(props.busy)
                     .debug_selector(move || format!("note-preview-{note_id}"))
                     .on_click(move |_, window, cx| {

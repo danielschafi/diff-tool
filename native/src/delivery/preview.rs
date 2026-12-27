@@ -46,7 +46,17 @@ fn preview(connection: &Connection, ids: &[String]) -> Result<Preview, String> {
 
 enum Outcome {
     Preview(Result<Preview, String>, bool),
-    Sent { saved: Vec<Note>, message: String },
+    Sent {
+        saved: Vec<Note>,
+        error: Option<String>,
+    },
+    SendFailed {
+        saved: Vec<Note>,
+        message: String,
+    },
+    StatusUnknown {
+        message: String,
+    },
 }
 
 fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -> Outcome {
@@ -62,7 +72,7 @@ fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -
     match result {
         Ok((notes, error)) => Outcome::Sent {
             saved: notes,
-            message: error.unwrap_or_default(),
+            error,
         },
         Err(error) => {
             let reason = match error {
@@ -73,12 +83,11 @@ fn deliver(connection: &Connection, ids: &[String], p: &Preview, review: &str) -
             // A denial does not tell us the current saved status. Read it once,
             // just as for a dropped response, without retrying the send.
             match connection.notes(review) {
-                Ok(saved) => Outcome::Sent {
+                Ok(saved) => Outcome::SendFailed {
                     saved,
-                    message: format!("{reason}. Saved status below; no retry was made."),
+                    message: reason,
                 },
-                Err(fetch_err) => Outcome::Sent {
-                    saved: Vec::new(),
+                Err(fetch_err) => Outcome::StatusUnknown {
                     message: format!(
                         "{reason}. Saved status could not be loaded ({fetch_err}). Recheck saved status without resending."
                     ),
@@ -131,7 +140,11 @@ fn send_status_label(note: &Note) -> &'static str {
 
 impl Review {
     pub(super) fn copy_one_draft(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.delivery.is_some() || self.switching || self.copy_drafts_task.is_some() {
+        if self.delivery.is_some()
+            || self.switching
+            || self.copy_drafts_task.is_some()
+            || self.note_action_busy.is_some()
+        {
             return;
         }
         if self
@@ -144,7 +157,7 @@ impl Review {
     }
 
     pub(super) fn preview_one_draft(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.delivery.is_some() {
+        if self.delivery.is_some() || self.switching || self.note_action_busy.is_some() {
             return;
         }
         let Some(note) = self
@@ -164,8 +177,130 @@ impl Review {
         self.request_delivery(false, cx);
     }
 
+    fn resume_send_polling(&mut self, cx: &mut Context<Self>) {
+        if self.delivery.is_none() {
+            self.sync_poll_scope(true, cx);
+        }
+    }
+
+    fn set_send_error(&mut self, message: Option<String>) {
+        self.notes_error = message;
+        self.notes_error_from_load = false;
+    }
+
+    fn show_direct_send_status_tray(&mut self, note_id: &str, message: String) {
+        self.notes_notice = None;
+        self.set_send_error(None);
+        self.delivery = Some(Tray {
+            ids: vec![note_id.to_owned()],
+            message,
+            finished: true,
+            ..Tray::default()
+        });
+    }
+
+    fn apply_direct_send_outcome(
+        &mut self,
+        note_id: &str,
+        outcome: Result<Outcome, String>,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(Outcome::Sent { saved, error }) => {
+                if saved.iter().any(|n| n.id == note_id) {
+                    reconcile(&mut self.notes, &[note_id.to_owned()], &saved);
+                    let note = self.notes.iter().find(|n| n.id == note_id);
+                    let status = note.map(send_status_label).unwrap_or("Status unknown");
+                    let message = error.unwrap_or_default();
+                    let message = message.trim();
+                    let combined = if message.is_empty() {
+                        status.to_string()
+                    } else {
+                        format!("{message} · {status}")
+                    };
+                    let focus_diff = note.is_some_and(|n| n.status != NoteStatus::Draft);
+                    if message.is_empty() && !matches!(status, "Not sent" | "Send failed") {
+                        self.notes_notice = Some(combined);
+                        self.set_send_error(None);
+                    } else {
+                        self.set_send_error(Some(combined));
+                        self.notes_notice = None;
+                    }
+                    self.pending_focus_diff = focus_diff;
+                    self.resume_send_polling(cx);
+                    self.sync_list_for_notes();
+                } else {
+                    self.show_direct_send_status_tray(
+                        note_id,
+                        "Send finished, but the saved status was not returned.".into(),
+                    );
+                }
+            }
+            Ok(Outcome::SendFailed { saved, message }) => {
+                if saved.iter().any(|n| n.id == note_id) {
+                    reconcile(&mut self.notes, &[note_id.to_owned()], &saved);
+                    let note = self.notes.iter().find(|n| n.id == note_id);
+                    let status = note.map(send_status_label).unwrap_or("Status unknown");
+                    let combined = format!("{message} · {status}");
+                    let focus_diff = note.is_some_and(|n| n.status != NoteStatus::Draft);
+                    if matches!(status, "Not sent" | "Send failed") {
+                        self.set_send_error(Some(combined));
+                        self.notes_notice = None;
+                    } else {
+                        self.notes_notice = Some(combined);
+                        self.set_send_error(None);
+                    }
+                    self.pending_focus_diff = focus_diff;
+                    self.resume_send_polling(cx);
+                    self.sync_list_for_notes();
+                } else {
+                    self.show_direct_send_status_tray(note_id, message);
+                }
+            }
+            Ok(Outcome::StatusUnknown { message }) => {
+                self.show_direct_send_status_tray(note_id, message);
+            }
+            Ok(Outcome::Preview(Ok(fresh), _)) => {
+                let updated = fresh.notes.iter().find(|n| n.id == note_id).cloned();
+                for fresh_note in &fresh.notes {
+                    if let Some(slot) = self.notes.iter_mut().find(|n| n.id == fresh_note.id) {
+                        slot.clone_from(fresh_note);
+                    }
+                }
+                if can_send(&fresh) {
+                    self.notes_notice =
+                        Some("Draft changed. Check it and press Send again.".into());
+                    self.set_send_error(None);
+                } else if let Some(error) = fresh.error.as_deref() {
+                    self.set_send_error(Some(format!("Draft changed · {error}")));
+                    self.notes_notice = None;
+                } else {
+                    let status = updated
+                        .as_ref()
+                        .map(send_status_label)
+                        .unwrap_or("Status unknown");
+                    self.notes_notice = Some(format!("Draft changed · {status}"));
+                    self.set_send_error(None);
+                }
+                self.pending_focus_diff = updated.is_some_and(|n| n.status != NoteStatus::Draft);
+                self.resume_send_polling(cx);
+                self.sync_list_for_notes();
+            }
+            Ok(Outcome::Preview(Err(error), _)) => {
+                self.set_send_error(Some(format!("Not sent: preview refresh failed ({error})")));
+                self.notes_notice = None;
+                self.resume_send_polling(cx);
+            }
+            Err(error) => {
+                self.set_send_error(Some(format!("Could not send draft: {error}")));
+                self.notes_notice = None;
+                self.resume_send_polling(cx);
+            }
+        }
+    }
+
     /// Send one draft straight to its session without opening the Batch view.
-    /// Returns false when another action currently blocks the send.
+    /// Returns false when another action blocks or the draft cannot be sent.
     pub(super) fn send_one_draft(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
         if self.delivery.is_some()
             || self.switching
@@ -188,19 +323,17 @@ impl Review {
         else {
             return false;
         };
-        if note
-            .session_id
-            .as_deref()
-            .is_none_or(|session| session.is_empty())
-        {
+        if !note_has_session(&note) || resolve_in_diff(&note.anchor, &loaded.diff).is_none() {
             return false;
         }
         let review = loaded.diff.id.clone();
         let generation = self.generation;
+        let notes_generation = self.notes_generation;
         let note_id = note.id;
         self.pause_polling();
-        self.note_action_busy = Some(note_id.clone());
+        self.note_action_busy = Some((note_id.clone(), NoteActionKind::Sending));
         self.notes_notice = Some("Sending…".into());
+        self.notes_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let send_id = note_id.clone();
@@ -218,63 +351,29 @@ impl Review {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if view.generation != generation {
+                if view.generation != generation || view.notes_generation != notes_generation {
+                    if matches!(
+                        &view.note_action_busy,
+                        Some((busy_id, NoteActionKind::Sending)) if busy_id == &note_id
+                    ) {
+                        view.note_action_busy = None;
+                        if view.notes_notice.as_deref() == Some("Sending…") {
+                            view.notes_notice = None;
+                        }
+                    }
+                    if view.generation == generation {
+                        view.sync_poll_scope(false, cx);
+                    }
+                    cx.notify();
                     return;
                 }
-                if view.note_action_busy.as_deref() == Some(note_id.as_str()) {
+                if matches!(
+                    &view.note_action_busy,
+                    Some((busy_id, NoteActionKind::Sending)) if busy_id == &note_id
+                ) {
                     view.note_action_busy = None;
                 }
-                match outcome {
-                    Ok(Outcome::Sent { saved, message })
-                        if saved.iter().any(|n| n.id == note_id) =>
-                    {
-                        reconcile(&mut view.notes, std::slice::from_ref(&note_id), &saved);
-                        let status = view
-                            .notes
-                            .iter()
-                            .find(|n| n.id == note_id)
-                            .map(send_status_label)
-                            .unwrap_or("Status unknown");
-                        let message = message.trim();
-                        view.notes_notice = Some(if message.is_empty() {
-                            status.to_string()
-                        } else {
-                            format!("{message} · {status}")
-                        });
-                        view.sync_poll_scope(false, cx);
-                        view.sync_list_for_notes();
-                    }
-                    Ok(Outcome::Sent { message, .. }) => {
-                        view.notes_notice = None;
-                        view.delivery = Some(Tray {
-                            ids: vec![note_id],
-                            message,
-                            finished: true,
-                            ..Tray::default()
-                        });
-                    }
-                    Ok(Outcome::Preview(Ok(fresh), _)) => {
-                        for fresh_note in &fresh.notes {
-                            if let Some(slot) =
-                                view.notes.iter_mut().find(|n| n.id == fresh_note.id)
-                            {
-                                slot.clone_from(fresh_note);
-                            }
-                        }
-                        view.notes_notice =
-                            Some("Draft changed. Check it and press Send again.".into());
-                        view.sync_poll_scope(false, cx);
-                        view.sync_list_for_notes();
-                    }
-                    Ok(Outcome::Preview(Err(error), _)) => {
-                        view.notes_notice = Some(format!("Preview unavailable: {error}"));
-                        view.sync_poll_scope(false, cx);
-                    }
-                    Err(error) => {
-                        view.notes_notice = Some(format!("Could not send draft: {error}"));
-                        view.sync_poll_scope(false, cx);
-                    }
-                }
+                view.apply_direct_send_outcome(&note_id, outcome, cx);
                 cx.notify();
             });
         })
@@ -283,7 +382,7 @@ impl Review {
     }
 
     pub(super) fn copy_drafts(&mut self, cx: &mut Context<Self>) {
-        if self.copy_drafts_task.is_some() || self.switching {
+        if self.copy_drafts_task.is_some() || self.switching || self.note_action_busy.is_some() {
             return;
         }
         let batch = self.delivery.is_some();
@@ -359,6 +458,9 @@ impl Review {
     }
 
     pub(super) fn open_delivery(&mut self, cx: &mut Context<Self>) {
+        if self.note_action_busy.is_some() {
+            return;
+        }
         let drafts: Vec<_> = self
             .notes
             .iter()
@@ -437,11 +539,34 @@ impl Review {
                     Outcome::Preview(Err(e), _) => {
                         tray.message = format!("Preview unavailable: {e}")
                     }
-                    Outcome::Sent { saved, message } => {
+                    Outcome::Sent { saved, error } => {
+                        let statuses = reconcile(&mut view.notes, &tray.ids, &saved);
+                        let error = error.unwrap_or_default();
+                        let error = error.trim();
+                        tray.message = if error.is_empty() {
+                            statuses
+                        } else {
+                            format!("{error}\n{statuses}")
+                        };
+                        tray.finished = true;
+                        view.notes_notice = None;
+                        view.notes_error = None;
+                        view.sync_list_for_notes();
+                    }
+                    Outcome::SendFailed { saved, message } => {
                         let statuses = reconcile(&mut view.notes, &tray.ids, &saved);
                         tray.message = format!("{message}\n{statuses}");
                         tray.finished = true;
                         view.notes_notice = None;
+                        view.notes_error = None;
+                        view.sync_list_for_notes();
+                    }
+                    Outcome::StatusUnknown { message } => {
+                        let statuses = reconcile(&mut view.notes, &tray.ids, &[]);
+                        tray.message = format!("{message}\n{statuses}");
+                        tray.finished = true;
+                        view.notes_notice = None;
+                        view.notes_error = None;
                         view.sync_list_for_notes();
                     }
                 }

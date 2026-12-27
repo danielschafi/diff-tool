@@ -192,6 +192,20 @@ fn is_dark(appearance: gpui::WindowAppearance) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteActionKind {
+    Sending,
+    Deleting,
+    Cancelling,
+    UndoingDelete,
+}
+
+fn note_has_session(note: &Note) -> bool {
+    note.session_id
+        .as_deref()
+        .is_some_and(|session| !session.is_empty())
+}
+
 /// A row that shows only one diff side pins that side of the pair it becomes.
 fn anchor_side_of(row: &Row) -> Option<rows::AnchorSide> {
     match row {
@@ -337,10 +351,12 @@ struct Review {
     notes_generation: u64,
     notes_task: Option<Task<()>>,
     notes_error: Option<String>,
+    notes_error_from_load: bool,
     delivery: Option<delivery::Tray>,
     notes_notice: Option<String>,
     copy_drafts_task: Option<Task<()>>,
-    note_action_busy: Option<String>,
+    note_action_busy: Option<(String, NoteActionKind)>,
+    pending_composer_send: bool,
     draft_model: DraftModel,
     composer: Option<ComposerSession>,
     pending_action: Option<PendingDraftAction>,
@@ -683,10 +699,12 @@ impl Review {
             notes_generation: 0,
             notes_task: None,
             notes_error: None,
+            notes_error_from_load: false,
             delivery: None,
             notes_notice: None,
             copy_drafts_task: None,
             note_action_busy: None,
+            pending_composer_send: false,
             draft_model: DraftModel::default(),
             composer: None,
             pending_action: None,
@@ -841,6 +859,12 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         if self.connection.is_none() || self.switching {
+            return;
+        }
+        if self.composer_is_busy(cx) || self.note_action_busy.is_some() {
+            self.pending_session = None;
+            self.switch_error = Some("Wait for the note operation before switching.".into());
+            cx.notify();
             return;
         }
         if !self.guard_dirty_before_action(
@@ -1116,6 +1140,7 @@ impl Review {
         self.selection = remap_selection(self.selection, &old_diff, &displayed);
         self.keyboard_cursor = remap_position(self.keyboard_cursor, &old_diff, &displayed);
         self.resync_composer_target(&displayed);
+        self.sync_composer_target(cx);
         cx.notify();
     }
 
@@ -1459,6 +1484,11 @@ impl Review {
 
     fn switch_worktree(&mut self, worktree: Option<String>, dark: bool, cx: &mut Context<Self>) {
         if self.connection.is_none() || self.switching {
+            return;
+        }
+        if self.composer_is_busy(cx) || self.note_action_busy.is_some() {
+            self.switch_error = Some("Wait for the note operation before switching.".into());
+            cx.notify();
             return;
         }
         if !self.guard_dirty_before_action(
@@ -2409,10 +2439,12 @@ impl Review {
         self.hunk_target = None;
         self.answer_id = None;
         self.notes_error = None;
+        self.notes_error_from_load = false;
         self.delivery = None;
         self.scroll_x = 0.;
         self.notes_notice = None;
         self.note_action_busy = None;
+        self.pending_composer_send = false;
         self.composer = None;
         self.pending_action = None;
         self.pending_focus_composer = false;
@@ -2432,6 +2464,33 @@ impl Review {
         };
         self.selected_session == SelectedSession::Unselected
             && connection.sessions(&loaded.bootstrap).len() > 1
+    }
+
+    fn note_can_send(&self, note: &Note) -> bool {
+        note.status == NoteStatus::Draft
+            && note_has_session(note)
+            && self
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| resolve_in_diff(&note.anchor, &loaded.diff).is_some())
+    }
+
+    fn send_available_for(&self, editing_id: Option<&str>) -> bool {
+        match editing_id {
+            Some(id) => self
+                .notes
+                .iter()
+                .find(|note| note.id == id)
+                .is_some_and(|note| self.note_can_send(note)),
+            None => self.target_session_id().is_some(),
+        }
+    }
+
+    fn is_sending_note(&self, id: &str) -> bool {
+        matches!(
+            &self.note_action_busy,
+            Some((busy_id, NoteActionKind::Sending)) if busy_id == id
+        )
     }
 
     fn target_hint_text(&self) -> String {
@@ -2493,29 +2552,14 @@ impl Review {
             .as_ref()
             .and_then(|s| s.editing.as_ref())
             .map(|e| e.id.clone());
-        let send_available = if let Some(id) = editing_id {
-            self.notes
-                .iter()
-                .find(|n| n.id == id)
-                .and_then(|n| n.session_id.as_deref())
-                .is_some_and(|session| !session.is_empty())
-        } else {
-            self.target_session_id().is_some()
-        };
+        let send_available = self.send_available_for(editing_id.as_deref());
         let Some(session) = &self.composer else {
             return;
         };
         session.entity.update(cx, |composer, cx| {
             composer.set_target_hint(Some(hint), cx);
             composer.set_send_available(send_available, cx);
-            if !required
-                && matches!(
-                    composer.error(),
-                    Some("Choose an agent session or Clipboard before saving.")
-                        | Some("Choose an agent session before sending.")
-                        | Some("No agent session is selected. Save the draft and copy it.")
-                )
-            {
+            if !required && composer.has_target_error() {
                 composer.set_error(None, cx);
             }
         });
@@ -2716,7 +2760,12 @@ impl Review {
                 match result {
                     Ok(notes) => {
                         let cleared_poll_err = view.poll_notes_error.take().is_some();
-                        let cleared_load_err = view.notes_error.take().is_some();
+                        let cleared_load_err = if view.notes_error_from_load {
+                            view.notes_error_from_load = false;
+                            view.notes_error.take().is_some()
+                        } else {
+                            false
+                        };
                         let changed = view.notes != notes;
                         if changed {
                             view.notes = notes;
@@ -3063,6 +3112,7 @@ impl Review {
         let notes_gen = self.notes_generation;
         let load_gen = self.generation;
         self.notes_error = None;
+        self.notes_error_from_load = false;
         self.notes_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3078,10 +3128,12 @@ impl Review {
                         view.notes = notes;
                         view.reveal_changed_replies(cx);
                         view.notes_error = None;
+                        view.notes_error_from_load = false;
                         view.sync_list_for_notes();
                     }
                     Err(err) => {
                         view.notes_error = Some(err);
+                        view.notes_error_from_load = true;
                     }
                 }
                 cx.notify();
@@ -3140,6 +3192,7 @@ impl Review {
         self.composer = None;
         self.pending_action = None;
         self.pending_focus_composer = false;
+        self.pending_composer_send = false;
         if let Some(loaded) = &self.loaded {
             if let Some(ix) = prev_row {
                 loaded.list.remeasure_items(ix..ix + 1);
@@ -3166,15 +3219,7 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let editing_id = editing.as_ref().map(|e| e.id.clone());
-        let send_available = if let Some(id) = &editing_id {
-            self.notes
-                .iter()
-                .find(|n| &n.id == id)
-                .and_then(|n| n.session_id.as_deref())
-                .is_some_and(|session| !session.is_empty())
-        } else {
-            self.target_session_id().is_some()
-        };
+        let send_available = self.send_available_for(editing_id.as_deref());
         let entity = cx.new(|cx| {
             let mut c = Composer::new(window, cx);
             c.set_text(body, window, cx);
@@ -3438,6 +3483,7 @@ impl Review {
             return;
         }
         let mode = entity.read(cx).note_mode();
+        self.pending_composer_send = send;
 
         if let Some(editing) = &session.editing {
             let note_id = editing.id.clone();
@@ -3449,6 +3495,7 @@ impl Review {
             let notes_gen = self.notes_generation;
             entity.update(cx, |c, cx| {
                 c.set_saving(true, cx);
+                c.set_sending(send, cx);
                 c.set_error(None, cx);
                 c.set_confirm_discard(false, cx);
             });
@@ -3474,10 +3521,8 @@ impl Review {
                             view.pending_focus_diff = true;
                             if send {
                                 if !view.send_one_draft(&updated_id, cx) {
-                                    view.notes_notice = Some(
-                                        "Draft updated · Not sent (another action is in progress)."
-                                            .to_string(),
-                                    );
+                                    view.notes_notice =
+                                        Some("Draft updated · Not sent".to_string());
                                 }
                             } else {
                                 view.notes_notice = Some("Draft updated".to_string());
@@ -3506,18 +3551,16 @@ impl Review {
             } else {
                 "Choose an agent session or Clipboard before saving."
             };
-            entity.update(cx, |c, cx| {
-                c.set_error(Some(message.to_string()), cx);
-            });
+            entity.update(cx, |c, cx| c.set_target_error(message, cx));
             self.remeasure_composer_row();
             return;
         }
         if send && self.target_session_id().is_none() {
             entity.update(cx, |c, cx| {
-                c.set_error(
-                    Some("No agent session is selected. Save the draft and copy it.".to_string()),
+                c.set_target_error(
+                    "No agent session is selected. Save the draft and copy it.",
                     cx,
-                );
+                )
             });
             self.remeasure_composer_row();
             return;
@@ -3559,6 +3602,7 @@ impl Review {
         let notes_gen = self.notes_generation;
         entity.update(cx, |c, cx| {
             c.set_saving(true, cx);
+            c.set_sending(send, cx);
             c.set_error(None, cx);
             c.set_ambiguous(false, cx);
             c.set_confirm_discard(false, cx);
@@ -3587,10 +3631,7 @@ impl Review {
                         view.pending_focus_diff = true;
                         if send {
                             if !view.send_one_draft(&created_id, cx) {
-                                view.notes_notice = Some(
-                                    "Draft saved · Not sent (another action is in progress)."
-                                        .to_string(),
-                                );
+                                view.notes_notice = Some("Draft saved · Not sent".to_string());
                             }
                         } else {
                             view.notes_notice = Some("Draft saved · Not sent".to_string());
@@ -3665,7 +3706,7 @@ impl Review {
                 c.set_error(None, cx);
             });
         }
-        self.note_action_busy = Some(note_id.clone());
+        self.note_action_busy = Some((note_id.clone(), NoteActionKind::Deleting));
         self.notes_error = None;
         let load_gen = self.generation;
         let notes_gen = self.notes_generation;
@@ -3709,6 +3750,7 @@ impl Review {
                             view.remeasure_composer_row();
                         } else {
                             view.notes_error = Some(msg);
+                            view.notes_error_from_load = false;
                         }
                     }
                     Err(err) => {
@@ -3722,6 +3764,7 @@ impl Review {
                             view.remeasure_composer_row();
                         } else {
                             view.notes_error = Some(err);
+                            view.notes_error_from_load = false;
                         }
                     }
                 }
@@ -3738,7 +3781,7 @@ impl Review {
         if self.note_action_busy.is_some() {
             return;
         }
-        self.note_action_busy = Some(note_id.clone());
+        self.note_action_busy = Some((note_id.clone(), NoteActionKind::Cancelling));
         self.notes_error = None;
         let load_gen = self.generation;
         let notes_gen = self.notes_generation;
@@ -3765,6 +3808,7 @@ impl Review {
                     }
                     Err(err) => {
                         view.notes_error = Some(err);
+                        view.notes_error_from_load = false;
                     }
                 }
                 cx.notify();
@@ -3800,26 +3844,39 @@ impl Review {
                 }
                 match result {
                     Ok(notes) => {
-                        let matched = expected.as_ref().is_some_and(|exp| {
+                        let matched_id = expected.as_ref().and_then(|exp| {
                             let expected_body = exp.body.trim();
-                            notes.iter().any(|n| {
-                                n.review_id == exp.review_id
-                                    && n.mode == exp.mode
-                                    && n.body.trim() == expected_body
-                                    && n.anchor.path == exp.anchor.path
-                                    && n.anchor.old_line == exp.anchor.old_line
-                                    && n.anchor.new_line == exp.anchor.new_line
-                                    && n.anchor.side == exp.anchor.side
-                            })
+                            notes
+                                .iter()
+                                .find(|n| {
+                                    n.review_id == exp.review_id
+                                        && n.mode == exp.mode
+                                        && n.body.trim() == expected_body
+                                        && n.anchor.path == exp.anchor.path
+                                        && n.anchor.old_line == exp.anchor.old_line
+                                        && n.anchor.new_line == exp.anchor.new_line
+                                        && n.anchor.side == exp.anchor.side
+                                })
+                                .map(|n| n.id.clone())
                         });
                         view.notes = notes;
                             view.reveal_changed_replies(cx);
                         view.notes_error = None;
-                        if matched {
+                        view.notes_error_from_load = false;
+                        if let Some(matched_id) = matched_id {
+                            let send_intent = view.pending_composer_send;
                             let _ = view.draft_model.finish_save(save_id, SaveOutcome::Saved);
-                            view.notes_notice = Some("Draft was saved".to_string());
                             view.close_composer_internal(cx);
                             view.pending_focus_diff = true;
+                            if send_intent {
+                                if !view.send_one_draft(&matched_id, cx) {
+                                    view.notes_notice =
+                                        Some("Draft was saved · Not sent".to_string());
+                                }
+                            } else {
+                                view.notes_notice =
+                                    Some("Draft was saved · Not sent".to_string());
+                            }
                         } else {
                             let _ = view.draft_model.finish_save(save_id, SaveOutcome::NotSaved);
                             if let Some(session) = &view.composer {
@@ -5041,7 +5098,7 @@ impl Review {
                 .unwrap_or_default(),
         );
         let active_session = self.selected_session.clone();
-        let busy_note_id = self.note_action_busy.clone();
+        let busy_action = self.note_action_busy.clone();
         let composer_entity = self.composer.as_ref().map(|s| s.entity.clone());
         let composer_editing_id = self
             .composer
@@ -5079,7 +5136,7 @@ impl Review {
             let note_layout = note_layout.clone();
             let permitted_sessions = permitted_sessions.clone();
             let active_session = active_session.clone();
-            let busy_note_id = busy_note_id.clone();
+            let busy_action = busy_action.clone();
             Rc::new(
                 move |note_ix: usize, note: &Note, show_anchor_snippet: bool, cx: &App| {
                     if pane_open {
@@ -5111,11 +5168,18 @@ impl Review {
                         &session_refs,
                     );
                     let relocated_hint = note_layout.relocated_hints.get(&note_ix).cloned();
-                    let busy = busy_note_id.as_deref() == Some(note.id.as_str());
-                    let has_session = note.session_id.as_deref().is_some_and(|s| !s.is_empty());
+                    let busy = busy_action.is_some();
+                    let sending = matches!(
+                        &busy_action,
+                        Some((id, NoteActionKind::Sending)) if id == &note.id
+                    );
+                    let has_session = note_has_session(note);
                     let draft_actions = note.status == NoteStatus::Draft && !show_anchor_snippet;
-                    let send_label =
-                        draft_actions.then_some(if has_session { "Send" } else { "Copy" });
+                    let send_label = draft_actions.then_some(if has_session {
+                        if sending { "Sending…" } else { "Send" }
+                    } else {
+                        "Copy"
+                    });
                     let on_send = draft_actions.then(|| {
                         let entity = entity.clone();
                         let note_id = note.id.clone();
@@ -5726,7 +5790,10 @@ impl Review {
                             })
                             .tooltip("Copy matched drafts. Review earlier code in Batch.")
                             .disabled(
-                                drafts == 0 || self.switching || self.copy_drafts_task.is_some(),
+                                drafts == 0
+                                    || self.switching
+                                    || self.copy_drafts_task.is_some()
+                                    || self.note_action_busy.is_some(),
                             )
                             .on_click(move |_, _, cx| {
                                 ui::mark_press("copy-all-drafts");
@@ -5785,6 +5852,8 @@ impl Review {
             .children(
                 (!status_items.is_empty() || self.pane.deleted.is_some()).then(|| {
                     let mut strip = div()
+                        .id("status-strip")
+                        .role(gpui::Role::Status)
                         .flex_none()
                         .flex()
                         .flex_wrap()
@@ -11006,6 +11075,8 @@ mod tests {
     struct MockNotesState {
         notes: Vec<Note>,
         sends: Vec<serde_json::Value>,
+        send_paths: Vec<String>,
+        preview_requests: Vec<serde_json::Value>,
         stale_once: bool,
         deny_send: bool,
         created_requests: Vec<serde_json::Value>,
@@ -11130,7 +11201,8 @@ mod tests {
                 } else if path == "/api/notes/preview" {
                     let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
                     let ids = body["ids"].as_array().unwrap();
-                    let guard = shared.lock().unwrap();
+                    let mut guard = shared.lock().unwrap();
+                    guard.preview_requests.push(body.clone());
                     let notes: Vec<_> = guard
                         .notes
                         .iter()
@@ -11163,55 +11235,130 @@ mod tests {
                     )
                 } else if path == "/api/notes/send-batch" || path.ends_with("/send") {
                     let mut guard = shared.lock().unwrap();
-                    guard
-                        .sends
-                        .push(serde_json::from_slice(&body_bytes).unwrap());
+                    let request_json: serde_json::Value =
+                        serde_json::from_slice(&body_bytes).unwrap();
+                    guard.sends.push(request_json.clone());
+                    guard.send_paths.push(path.to_string());
                     if guard.deny_send {
                         // Misleading prose must not override the HTTP status.
                         (403, "Forbidden", r#"{"error":"Preview is stale"}"#.into())
-                    } else if guard.stale_once {
-                        guard.stale_once = false;
-                        guard.notes[0].body = "changed".into();
-                        (409, "Conflict", r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into())
-                    } else if path.ends_with("/send") {
-                        let complete = guard.complete_single_send;
-                        let note_id = path
+                    } else {
+                        let single_id = path
                             .strip_prefix("/api/notes/")
-                            .and_then(|rest| rest.strip_suffix("/send"))
-                            .unwrap_or("");
-                        if let Some(note) = guard.notes.iter_mut().find(|n| n.id == note_id) {
-                            note.status = NoteStatus::Sent;
-                            if complete {
-                                let note = note.clone();
-                                let payload = format!("  code β\n{}\n", note.body);
-                                (
-                                    200,
-                                    "OK",
-                                    serde_json::to_string(&diff_tool_native::wire::SendResponse {
-                                        note,
-                                        payload,
-                                        delivered: true,
-                                        error: None,
-                                    })
-                                    .unwrap(),
-                                )
+                            .and_then(|rest| rest.strip_suffix("/send"));
+                        let ids: Vec<String> = if let Some(id) = single_id {
+                            vec![id.to_string()]
+                        } else {
+                            request_json["ids"]
+                                .as_array()
+                                .map(|ids| {
+                                    ids.iter()
+                                        .filter_map(|id| id.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        };
+                        let notes: Vec<Note> = guard
+                            .notes
+                            .iter()
+                            .filter(|n| ids.contains(&n.id))
+                            .cloned()
+                            .collect();
+                        let versions: std::collections::BTreeMap<String, String> = notes
+                            .iter()
+                            .map(|n| (n.id.clone(), n.updated_at.clone()))
+                            .collect();
+                        let destination = guard
+                            .preview_destination
+                            .clone()
+                            .unwrap_or_else(|| "pi".into());
+                        let expected_session = if destination == "herdr" {
+                            "herdr:a"
+                        } else {
+                            "pi:a"
+                        };
+                        let expected_payload = notes
+                            .first()
+                            .map(|n| format!("  code β\n{}\n", n.body))
+                            .unwrap_or_default();
+                        let session_ok = request_json
+                            .get("expectedSessionId")
+                            .is_none_or(|v| v.as_str() == Some(expected_session));
+                        let payload_ok = request_json
+                            .get("expectedPayload")
+                            .is_none_or(|v| v.as_str() == Some(expected_payload.as_str()));
+                        let versions_ok = if single_id.is_some() {
+                            request_json.get("expectedVersion").is_none_or(|v| {
+                                notes.len() == 1 && v.as_str() == Some(notes[0].updated_at.as_str())
+                            })
+                        } else {
+                            request_json.get("expectedVersions").is_none_or(|v| {
+                                v.as_object().is_some_and(|obj| {
+                                    obj.len() == versions.len()
+                                        && versions.iter().all(|(id, version)| {
+                                            obj.get(id).and_then(|v| v.as_str())
+                                                == Some(version.as_str())
+                                        })
+                                })
+                            })
+                        };
+                        if !(session_ok && payload_ok && versions_ok) {
+                            (
+                                409,
+                                "Conflict",
+                                r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into(),
+                            )
+                        } else if guard.stale_once {
+                            guard.stale_once = false;
+                            guard.notes[0].body = "changed".into();
+                            guard.notes[0].updated_at = "v2".into();
+                            (
+                                409,
+                                "Conflict",
+                                r#"{"stale":true,"error":"Preview is stale; refresh preview before sending"}"#.into(),
+                            )
+                        } else if let Some(note_id) = single_id {
+                            let complete = guard.complete_single_send;
+                            if let Some(note) = guard.notes.iter_mut().find(|n| n.id == note_id) {
+                                note.status = NoteStatus::Sent;
+                                if complete {
+                                    let note = note.clone();
+                                    let payload = format!("  code β\n{}\n", note.body);
+                                    (
+                                        200,
+                                        "OK",
+                                        serde_json::to_string(
+                                            &diff_tool_native::wire::SendResponse {
+                                                note,
+                                                payload,
+                                                delivered: true,
+                                                error: None,
+                                            },
+                                        )
+                                        .unwrap(),
+                                    )
+                                } else {
+                                    drop(stream);
+                                    continue;
+                                }
                             } else {
-                                drop(stream);
-                                continue;
+                                (404, "Not Found", r#"{"error":"Note not found"}"#.into())
                             }
                         } else {
-                            (404, "Not Found", r#"{"error":"Note not found"}"#.into())
+                            guard.notes[0].status = NoteStatus::Answered;
+                            guard.notes[0].answer = Some("first".into());
+                            guard.notes[1].status = NoteStatus::Error;
+                            let notes = if guard.omit_batch_note {
+                                vec![guard.notes[1].clone()]
+                            } else {
+                                vec![guard.notes[1].clone(), guard.notes[0].clone()]
+                            };
+                            (
+                                200,
+                                "OK",
+                                serde_json::json!({"notes":notes,"delivered":false,"error":"partial", "payload":"batch"}).to_string(),
+                            )
                         }
-                    } else {
-                        guard.notes[0].status = NoteStatus::Answered;
-                        guard.notes[0].answer = Some("first".into());
-                        guard.notes[1].status = NoteStatus::Error;
-                        let notes = if guard.omit_batch_note {
-                            vec![guard.notes[1].clone()]
-                        } else {
-                            vec![guard.notes[1].clone(), guard.notes[0].clone()]
-                        };
-                        (200, "OK", serde_json::json!({"notes":notes,"delivered":false,"error":"partial", "payload":"batch"}).to_string())
                     }
                 } else if path == "/api/notes" && method == "POST" {
                     let mut guard = shared.lock().unwrap();
@@ -11295,6 +11442,7 @@ mod tests {
                             if let Some(mode) = req.mode {
                                 note.mode = mode;
                             }
+                            note.updated_at = format!("{}:edit", note.updated_at);
                             (
                                 200,
                                 "OK",
@@ -12164,6 +12312,14 @@ mod tests {
             assert_eq!(composer.target_hint(), Some("Target: Agent A"));
         });
         assert!(cx.debug_bounds("composer-send").is_some());
+        cx.update(|window, cx| {
+            let composer = view.read(cx).composer.as_ref().unwrap().entity.clone();
+            composer.update(cx, |composer, cx| {
+                composer.set_text("Edited question", window, cx);
+                composer.set_mode(ComposerMode::Change, window, cx);
+            });
+        });
+        draw_window(cx);
 
         click_selector(cx, "composer-send", gpui::Modifiers::none());
         cx.run_until_parked();
@@ -12174,12 +12330,366 @@ mod tests {
             let r = view.read(cx);
             assert!(r.composer.is_none());
             assert!(r.delivery.is_none());
-            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            let note = &r.notes[0];
+            assert_eq!(note.status, NoteStatus::Sent);
+            assert_eq!(note.body, "Edited question");
+            assert_eq!(note.mode, NoteMode::Change);
         });
         let guard = state.lock().unwrap();
         assert_eq!(guard.sends.len(), 1);
         assert_eq!(guard.sends[0]["expectedSessionId"], "herdr:a");
+        assert!(
+            guard.sends[0]["expectedVersion"]
+                .as_str()
+                .unwrap()
+                .ends_with(":edit")
+        );
+        assert!(
+            guard.sends[0]["expectedPayload"]
+                .as_str()
+                .unwrap()
+                .contains("Edited question")
+        );
+        assert_eq!(
+            guard.preview_requests.last().unwrap()["ids"],
+            serde_json::json!(["a"])
+        );
         drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn direct_send_only_sends_the_selected_draft(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let drafts = ["a", "b"].map(|id| {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "reviewId": "d-Worktree",
+                "mode": "ask",
+                "body": id,
+                "anchor": {"path": "a.ts", "newLine": if id == "a" { 2 } else { 3 }},
+                "sessionId": "pi:a",
+                "status": "draft",
+                "createdAt": "t",
+                "updatedAt": "v"
+            }))
+            .unwrap()
+        });
+        let (url, state) = notes_service(vec![], drafts.to_vec());
+        state.lock().unwrap().complete_single_send = true;
+        let path = std::env::temp_dir().join(format!(
+            "diff-direct-send-selective-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+
+        assert!(cx.debug_bounds("note-send-a").is_some());
+        assert!(cx.debug_bounds("note-send-b").is_some());
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.delivery.is_none());
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            assert_eq!(r.notes[1].status, NoteStatus::Draft);
+            assert_eq!(r.note_action_busy, None);
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.send_paths, vec!["/api/notes/a/send"]);
+        assert_eq!(guard.sends.len(), 1);
+        assert_eq!(
+            guard.preview_requests.last().unwrap()["ids"],
+            serde_json::json!(["a"])
+        );
+        assert_eq!(guard.sends[0]["expectedPayload"], "  code β\na\n");
+        drop(guard);
+        assert!(cx.debug_bounds("note-send-b").is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn review_pane_send_uses_single_draft_endpoint(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        }))
+        .unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        state.lock().unwrap().complete_single_send = true;
+        let path =
+            std::env::temp_dir().join(format!("diff-review-pane-send-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+
+        click_selector(cx, "review-toggle", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        assert!(cx.debug_bounds("review-send-a").is_some());
+        click_selector(cx, "review-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.delivery.is_none());
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            assert_eq!(r.notes_notice.as_deref(), Some("Sent"));
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.send_paths, vec!["/api/notes/a/send"]);
+        assert_eq!(
+            guard.preview_requests.last().unwrap()["ids"],
+            serde_json::json!(["a"])
+        );
+        drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn direct_send_denial_stale_and_unsendable_paths_are_reported(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let make_draft = || {
+            serde_json::from_value(serde_json::json!({
+                "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"a.ts","newLine":2},
+                "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+            }))
+            .unwrap()
+        };
+        let (url, state) = notes_service(vec![], vec![make_draft()]);
+        state.lock().unwrap().deny_send = true;
+        let path = std::env::temp_dir().join(format!(
+            "diff-direct-send-denied-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+            assert!(r.delivery.is_none());
+            let error = r.notes_error.as_deref().expect("denial error");
+            assert!(error.starts_with("Send denied (HTTP 403)"));
+            assert!(error.ends_with("Not sent"));
+            assert!(r.notes_notice.is_none());
+        });
+        assert_eq!(state.lock().unwrap().sends.len(), 1);
+
+        // Stale send refreshes the draft and sends again on a second click.
+        {
+            let mut guard = state.lock().unwrap();
+            guard.deny_send = false;
+            guard.stale_once = true;
+            guard.complete_single_send = true;
+        }
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].body, "changed");
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+            assert!(r.delivery.is_none());
+            assert!(r.notes_notice.as_deref().unwrap().contains("Draft changed"));
+        });
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+        });
+        assert_eq!(state.lock().unwrap().sends.len(), 3);
+
+        // A preview whose destination cannot send reports no send attempt.
+        let (url, state) = notes_service(vec![], vec![make_draft()]);
+        state.lock().unwrap().preview_destination = Some("copy".into());
+        let path = std::env::temp_dir().join(format!(
+            "diff-direct-send-unsendable-{}.json",
+            std::process::id()
+        ));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        click_selector(cx, "note-send-a", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.notes_error.as_deref().unwrap().contains("cannot be sent"));
+            assert_eq!(r.notes[0].status, NoteStatus::Draft);
+            assert!(r.delivery.is_none());
+        });
+        assert!(state.lock().unwrap().sends.is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn ambiguous_send_reconcile_keeps_send_intent(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let sessions = vec![diff_tool_native::wire::Session {
+            id: "herdr:a".into(),
+            name: Some("Agent A".into()),
+            status: Some("idle".into()),
+            cwd: None,
+        }];
+        let (url, state) = notes_service(sessions, vec![]);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.complete_single_send = true;
+            guard.preview_destination = Some("herdr".into());
+        }
+        let path =
+            std::env::temp_dir().join(format!("diff-ambiguous-send-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        click_selector(cx, "diff-add-2", gpui::Modifiers::none());
+        cx.simulate_input("Reconciled send");
+        draw_window(cx);
+        {
+            let mut guard = state.lock().unwrap();
+            guard.drop_next_post = true;
+            guard.reconcile_post_on_drop = true;
+        }
+        click_selector(cx, "composer-send", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.as_ref().unwrap().entity.read(cx).ambiguous());
+            assert!(r.notes.is_empty());
+        });
+        click_selector(cx, "composer-reload-notes", gpui::Modifiers::none());
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.run_until_parked();
+        draw_window(cx);
+        cx.update(|_, cx| {
+            let r = view.read(cx);
+            assert!(r.composer.is_none());
+            assert_eq!(r.notes.len(), 1);
+            assert_eq!(r.notes[0].status, NoteStatus::Sent);
+            assert_eq!(r.notes[0].body, "Reconciled send");
+            assert!(r.delivery.is_none());
+        });
+        let guard = state.lock().unwrap();
+        assert_eq!(guard.sends.len(), 1);
+        assert_eq!(guard.send_paths, vec!["/api/notes/note-1/send"]);
+        drop(guard);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn detached_draft_edit_has_no_send_action(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let draft = serde_json::from_value(serde_json::json!({
+            "id":"a","reviewId":"d-Worktree","mode":"ask","body":"a","anchor":{"path":"missing.ts","newLine":2},
+            "sessionId":"pi:a","status":"draft","createdAt":"t","updatedAt":"v"
+        }))
+        .unwrap();
+        let (url, state) = notes_service(vec![], vec![draft]);
+        state.lock().unwrap().complete_single_send = true;
+        let path =
+            std::env::temp_dir().join(format!("diff-detached-edit-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        draw_window(cx);
+        assert!(cx.debug_bounds("note-send-a").is_none());
+        cx.update(|window, cx| {
+            let note = view.read(cx).notes[0].clone();
+            view.update(cx, |view, cx| view.open_composer_for_edit(note, window, cx));
+        });
+        draw_window(cx);
+        assert!(cx.debug_bounds("composer-save").is_some());
+        assert!(cx.debug_bounds("composer-send").is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[gpui::test]
+    fn switching_is_blocked_while_a_note_action_is_busy(cx: &mut gpui::TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (url, _) = notes_service(vec![], vec![]);
+        let path =
+            std::env::temp_dir().join(format!("diff-switch-blocked-{}.json", std::process::id()));
+        let mut view = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let review = cx.new(|cx| Review::new(window, cx, None));
+            view = Some(review.clone());
+            Root::new(review, window, cx)
+        });
+        let view = view.unwrap();
+        connect_review_with(cx, view.clone(), &url, &path);
+        cx.update(|window, cx| {
+            let dark = is_dark(window.appearance());
+            view.update(cx, |view, cx| {
+                view.note_action_busy = Some(("a".into(), NoteActionKind::Sending));
+                view.switch_to(DiffSource::Commit, None, None, None, dark, cx);
+                assert!(!view.switching);
+                assert!(
+                    !view
+                        .loaded
+                        .as_ref()
+                        .unwrap()
+                        .diff
+                        .source
+                        .eq(&DiffSource::Commit)
+                );
+                assert!(
+                    view.switch_error
+                        .as_deref()
+                        .unwrap()
+                        .contains("Wait for the note operation")
+                );
+            });
+        });
         let _ = std::fs::remove_file(path);
     }
 

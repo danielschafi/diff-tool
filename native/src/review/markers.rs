@@ -364,4 +364,48 @@ mod tests {
         other.old_path = "other.rs".into();
         assert_eq!(resolve(&anchor(New, "same", 4, None), &[other]), None);
     }
+    #[test]
+    fn unrelated_line_changes_keep_other_notes_pinned() {
+        let diff = |revision: &str, lines: Vec<DiffLine>| DiffResponse {
+            id: String::new(),
+            revision: revision.into(),
+            source: crate::wire::DiffSource::Worktree,
+            label: String::new(),
+            base: String::new(),
+            target: String::new(),
+            previews: Default::default(),
+            files: vec![file("before.rs", FileStatus::Modified, vec![hunk(lines)])],
+            summary: crate::wire::DiffSummary {
+                files: 1,
+                additions: 3,
+                deletions: 0,
+            },
+        };
+
+        let keep = anchor(New, "keep", 1, None);
+        let edit = anchor(New, "edit", 2, None);
+
+        // A change elsewhere pushes the pinned line down a row: it still resolves by text.
+        let shifted = diff(
+            "current-revision",
+            vec![
+                line(Add, "inserted", None, Some(1)),
+                line(Add, "keep", None, Some(2)),
+            ],
+        );
+        let marker = resolve_in_diff(&keep, &shifted).unwrap();
+        assert_eq!(marker.start_row, 1);
+        assert_eq!(marker.end_row, 1);
+
+        // Only a note whose own line changed becomes detached.
+        let changed = diff(
+            "current-revision",
+            vec![
+                line(Add, "keep", None, Some(1)),
+                line(Add, "edit changed", None, Some(2)),
+            ],
+        );
+        assert!(resolve_in_diff(&keep, &changed).is_some());
+        assert_eq!(resolve_in_diff(&edit, &changed), None);
+    }
 }

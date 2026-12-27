@@ -105,7 +105,9 @@ pub struct Composer {
     anchor_label: Option<String>,
     editing_note_id: Option<String>,
     saving: bool,
+    sending: bool,
     error: Option<String>,
+    target_error: bool,
     ambiguous: bool,
     target_hint: Option<String>,
     send_available: bool,
@@ -139,7 +141,9 @@ impl Composer {
             anchor_label: None,
             editing_note_id: None,
             saving: false,
+            sending: false,
             error: None,
+            target_error: false,
             ambiguous: false,
             target_hint: None,
             send_available: false,
@@ -219,7 +223,17 @@ impl Composer {
 
     pub fn set_saving(&mut self, saving: bool, cx: &mut Context<Self>) {
         self.saving = saving;
+        if !saving {
+            self.sending = false;
+        }
         cx.notify();
+    }
+
+    pub fn set_sending(&mut self, sending: bool, cx: &mut Context<Self>) {
+        if self.sending != sending {
+            self.sending = sending;
+            cx.notify();
+        }
     }
 
     #[allow(dead_code)]
@@ -229,7 +243,18 @@ impl Composer {
 
     pub fn set_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         self.error = error;
+        self.target_error = false;
         cx.notify();
+    }
+
+    pub fn set_target_error(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.error = Some(message.to_string());
+        self.target_error = true;
+        cx.notify();
+    }
+
+    pub fn has_target_error(&self) -> bool {
+        self.target_error
     }
 
     #[allow(dead_code)]
@@ -326,18 +351,25 @@ impl Render for Composer {
         let mode = self.mode;
         let aria_label = mode.aria_label();
         let saving = self.saving;
+        let sending = self.sending;
         let ambiguous = self.ambiguous;
         let editing = self.editing_note_id.is_some();
         let send_available = self.send_available;
         let has_text = !self.text.read(cx).value().trim().is_empty();
-        let save_label = if saving {
+        let save_label = if saving && !(send_available && sending) {
             "Saving…"
         } else if editing {
             "Save changes"
         } else {
             "Save draft"
         };
-        let send_label = if editing { "Save & Send" } else { "Send" };
+        let send_label = if saving && sending {
+            "Sending…"
+        } else if editing {
+            "Save & Send"
+        } else {
+            "Send"
+        };
 
         v_flex()
             .id("composer")
